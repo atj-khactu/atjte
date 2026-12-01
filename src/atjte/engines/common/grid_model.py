@@ -35,6 +35,17 @@ from typing import Optional
 EPS = 1e-9
 
 
+#: decimals a spread LEVEL keeps (2026-12-01; was 4): a pair priced near 1
+#: (OKX USDC/EUR, tick 0.00001) lost up to half its 0.0001 band to the old
+#: rounding — the order price is put on the venue's tick when it is placed
+LEVEL_DP = 8
+
+
+def _lvl(x: float) -> float:
+    """A spread level, rid of float noise only (``LEVEL_DP``), -0.0 -> 0.0."""
+    return round(x, LEVEL_DP) + 0.0
+
+
 def round_to_step(value: float, step: float) -> float:
     """Round down to the venue's volume step (e.g. 0.01 lot)."""
     if step <= 0:
@@ -76,13 +87,13 @@ def bollinger_orders(inv: float, mean: float, std: float, std_mult: float,
     exit_size = min(inv, clip)
     if exit_size >= floor:
         out.append(DesiredOrder("boll-exit", "sell", "exit", 1,
-                                round(mean + exit_mult * std, 4) + 0.0,
+                                _lvl(mean + exit_mult * std),
                                 round(exit_size, 8)))
     lower = mean - std_mult * std
     entry = clip if max_pos is None else min(clip, max_pos - inv)
     if (lower < 0.0 or not zero_rule) and entry >= floor:
         out.append(DesiredOrder("boll-entry", "buy", "entry", 1,
-                                round(lower, 4) + 0.0, round(entry, 8)))
+                                _lvl(lower), round(entry, 8)))
     return out
 
 
@@ -111,13 +122,13 @@ def bollinger_short_orders(short: float, mean: float, std: float,
     exit_size = min(s, clip)
     if exit_size >= floor:
         out.append(DesiredOrder("boll-exit-S", "buy", "exit", 1,
-                                round(mean - exit_mult * std, 4) + 0.0,
+                                _lvl(mean - exit_mult * std),
                                 round(exit_size, 8)))
     upper = mean + std_mult * std
     entry = clip if max_short is None else min(clip, max_short - s)
     if (upper > 0.0 or not zero_rule) and entry >= floor:
         out.append(DesiredOrder("boll-entry-S", "sell", "entry", 1,
-                                round(upper, 4) + 0.0, round(entry, 8)))
+                                _lvl(upper), round(entry, 8)))
     return out
 
 
@@ -185,7 +196,7 @@ def bollinger_ladder_orders(inv: float, mean: float, std: float, cap: float,
         level = mean + mult * std
         if size >= floor:
             out.append(DesiredOrder(f"boll-exit-L{i + 1}", "sell", "exit",
-                                    i + 1, round(level, 4) + 0.0,
+                                    i + 1, _lvl(level),
                                     round(size, 8)))
     prev = 0.0
     for i, (frac, mult) in enumerate(entry_ladder):
@@ -196,7 +207,7 @@ def bollinger_ladder_orders(inv: float, mean: float, std: float, cap: float,
         level = mean - mult * std
         if (level < 0.0 or not zero_rule) and size >= floor:
             out.append(DesiredOrder(f"boll-entry-L{i + 1}", "buy", "entry",
-                                    i + 1, round(level, 4) + 0.0,
+                                    i + 1, _lvl(level),
                                     round(size, 8)))
     return out
 
@@ -227,7 +238,7 @@ def bollinger_short_ladder_orders(short: float, mean: float, std: float,
         level = mean - mult * std
         if size >= floor:
             out.append(DesiredOrder(f"boll-exit-S{i + 1}", "buy", "exit",
-                                    i + 1, round(level, 4) + 0.0,
+                                    i + 1, _lvl(level),
                                     round(size, 8)))
     prev = 0.0
     for i, (frac, mult) in enumerate(entry_ladder):
@@ -238,7 +249,7 @@ def bollinger_short_ladder_orders(short: float, mean: float, std: float,
         level = mean + mult * std
         if (level > 0.0 or not zero_rule) and size >= floor:
             out.append(DesiredOrder(f"boll-entry-S{i + 1}", "sell", "entry",
-                                    i + 1, round(level, 4) + 0.0,
+                                    i + 1, _lvl(level),
                                     round(size, 8)))
     return out
 
@@ -262,7 +273,7 @@ def dynamic_level_units(cap: Optional[float], levels: int, lot_step: float = 0.0
 
 def held_level_units(kept: Optional[float], fresh: Optional[float],
                      cap: Optional[float], levels: int,
-                     shrink_pct: float) -> Optional[float]:
+                     shrink_pct: float, balanced: bool = False) -> Optional[float]:
     """The dynamic level size held for the day: ``kept`` (the size taken
     earlier today) survives every re-derived ``fresh`` one, so equity noise
     cannot move the boundary between two held levels back and forth — with
@@ -273,11 +284,18 @@ def held_level_units(kept: Optional[float], fresh: Optional[float],
     one lot) holds entries as before (None); nothing kept takes ``fresh``;
     and a cap/levels share more than ``shrink_pct`` % below ``kept`` takes
     ``fresh`` at once — a falling account still shrinks the grid the same
-    day, and the shrunk size is then the one held."""
+    day, and the shrunk size is then the one held. ``balanced`` (2026-12-01):
+    the two legs' equities sit inside the balance band, so a falling cap
+    is the min-of-two-equities following the losing leg of a hedged pair,
+    not a smaller account — the kept size holds whatever the cap says (a
+    shrink there turned 300 oz of a held short into an overflow level,
+    covered one step from its entry instead of at the center)."""
     if fresh is None:
         return None
     if kept is None or cap is None or levels < 1:
         return fresh
+    if balanced:
+        return kept
     if cap / levels < kept * (1.0 - float(shrink_pct) / 100.0):
         return fresh
     return kept
@@ -338,11 +356,11 @@ def grid_long_orders(inv: float, step: float, levels: int, unit: float,
                 if buy_budget is not None:
                     buy_budget -= entry
                 out.append(DesiredOrder(f"grid-entry-L{k}", "buy", "entry", k,
-                                        round(center - step * k, 4) + 0.0,
+                                        _lvl(center - step * k),
                                         round(entry, 8)))
         if filled >= floor:
             out.append(DesiredOrder(f"grid-exit-L{k}", "sell", "exit", k,
-                                    round(center - step * k + tp, 4) + 0.0,
+                                    _lvl(center - step * k + tp),
                                     round(filled, 8)))
     return out
 
@@ -376,11 +394,11 @@ def grid_short_orders(short: float, step: float, levels: int, unit: float,
                 if sell_budget is not None:
                     sell_budget -= entry
                 out.append(DesiredOrder(f"grid-entry-S{k}", "sell", "entry", k,
-                                        round(center + step * k, 4) + 0.0,
+                                        _lvl(center + step * k),
                                         round(entry, 8)))
         if filled >= floor:
             out.append(DesiredOrder(f"grid-exit-S{k}", "buy", "exit", k,
-                                    round(center + step * k - tp, 4) + 0.0,
+                                    _lvl(center + step * k - tp),
                                     round(filled, 8)))
     return out
 
@@ -686,7 +704,7 @@ def smoothed_band_orders(pos: float, x: float, m: float, sd: float, *,
         if back and (hold_beyond is None or abs(x) <= float(hold_beyond) + EPS):
             out.append(DesiredOrder("bsm-exit-L" if long_ else "bsm-exit-S",
                                     "sell" if long_ else "buy", "exit", 1,
-                                    round(lvl, 4) + 0.0, _exit_clip(pos, clip, floor)))
+                                    _lvl(lvl), _exit_clip(pos, clip, floor)))
             return out
 
     def _rung(sign: int) -> Optional[tuple[int, float, float]]:
@@ -707,7 +725,7 @@ def smoothed_band_orders(pos: float, x: float, m: float, sd: float, *,
             size = min(clip, round(frac * cap, 6) - max(pos, 0.0))
             if size >= floor:
                 out.append(DesiredOrder(f"bsm-entry-L{i}", "buy", "entry", i,
-                                        round(lvl, 4) + 0.0, round(size, 8)))
+                                        _lvl(lvl), round(size, 8)))
     s_cap = cap if short_cap is None else short_cap
     if short and s_cap > 0 and pos < floor:              # flat or short: sell side
         r = _rung(+1)
@@ -716,7 +734,7 @@ def smoothed_band_orders(pos: float, x: float, m: float, sd: float, *,
             size = min(clip, round(frac * s_cap, 6) - max(-pos, 0.0))
             if size >= floor:
                 out.append(DesiredOrder(f"bsm-entry-S{i}", "sell", "entry", i,
-                                        round(lvl, 4) + 0.0, round(size, 8)))
+                                        _lvl(lvl), round(size, 8)))
     return out
 
 
@@ -734,7 +752,7 @@ def _smoothed_levels(pos: float, x: float, m: float, sd: float, *, ladder: list,
         if hold_beyond is None or abs(x) <= float(hold_beyond) + EPS:
             out.append(DesiredOrder("bsm-exit-L" if long_ else "bsm-exit-S",
                                     "sell" if long_ else "buy", "exit", 1,
-                                    round(lvl, 4) + 0.0, _exit_clip(pos, clip, floor)))
+                                    _lvl(lvl), _exit_clip(pos, clip, floor)))
 
     def _next(sign: int, held: float, side_cap: float) -> None:
         for i, (frac, k) in enumerate(ladder):
@@ -748,7 +766,7 @@ def _smoothed_levels(pos: float, x: float, m: float, sd: float, *, ladder: list,
             if size >= floor:
                 out.append(DesiredOrder(f"bsm-entry-{'S' if sign > 0 else 'L'}{i + 1}",
                                         "sell" if sign > 0 else "buy", "entry", i + 1,
-                                        round(lvl, 4) + 0.0, round(size, 8)))
+                                        _lvl(lvl), round(size, 8)))
             return
 
     if pos > -floor:                                     # flat or long

@@ -632,6 +632,19 @@ class Venue:
             self.symbol, OrderSide.BUY if side == "buy" else OrderSide.SELL,
             self.to_contracts(units), OrderType.LIMIT, price, params=params)
 
+    def place_ioc(self, side: str, units: float, price: float,
+                  reduce_only: bool = False) -> Order:
+        """One IOC LIMIT (EXECUTION_MODE 'ioc'), sized in BASE UNITS: it
+        takes what the book holds at ``price`` or better and the venue
+        cancels the rest at once. The fills come on the fills stream; the
+        answer need not say what filled."""
+        params: dict[str, Any] = {"time_in_force": "IOC"}
+        if reduce_only and self.supports_reduce_only:
+            params["reduceOnly"] = True
+        return self.client.place_order(
+            self.symbol, OrderSide.BUY if side == "buy" else OrderSide.SELL,
+            self.to_contracts(units), OrderType.LIMIT, price, params=params)
+
     def place_market(self, side: str, units: float) -> Order:
         """One MARKET order, sized in BASE UNITS (EXECUTION_MODE 'market'):
         the connector's answer is the fill (``filled`` in the venue's

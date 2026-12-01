@@ -389,6 +389,25 @@ class EventHedger:
                 self._credits.remove(c)
         return owed
 
+    def _cancel_opposite_credits(self, units: float) -> float:
+        """A parity hedge the OTHER way to an unclaimed credit undoes that
+        credit's hedge: no fill came for it, and the parity read now says
+        so. The two cancel, oldest first; what is left is the new credit.
+        Kept apart, the reversal stood as an advance on fills that never
+        came and swallowed the next real one's hedge (2026-11-23 16:07:47,
+        XAUUSD247: a -1 credit, its +1 reversal, the next exit unhedged)."""
+        for c in list(self._credits):
+            if abs(units) < 1e-9:
+                break
+            if units * c[1] >= 0:           # same way (or empty): not a reversal
+                continue
+            take = min(abs(units), abs(c[1]))
+            units = round(units - take * (1.0 if units > 0 else -1.0), 8)
+            c[1] = round(c[1] - take * (1.0 if c[1] > 0 else -1.0), 8)
+            if abs(c[1]) < 1e-9:
+                self._credits.remove(c)
+        return units
+
     def _apply(self, it) -> None:
         old = self.residue_units
         if isinstance(it, _Rebase):
@@ -401,7 +420,9 @@ class EventHedger:
                           f"units ({it.why})")
         else:
             self._expire_credits()
-            self._credits.append([self._clock(), float(it.units)])
+            units = self._cancel_opposite_credits(float(it.units))
+            if abs(units) > 1e-9:
+                self._credits.append([self._clock(), units])
             self.residue_units = self._claim_credits(old)
             self.counters["parity_sent"] += 1
             left = self.credit_units

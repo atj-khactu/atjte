@@ -47,6 +47,9 @@ MIN_ACCOUNT_DMS_S = 300.0
 class LighterGateway(HlGateway):
     LABEL = "lighter gateway"
     VENUE = "Lighter"
+    SUPPORTS_IOC = False      # its upstream places GTC only
+    #: amends answered in arrival order (HlGateway answers them off-thread)
+    OFF_THREAD_OPS: frozenset = frozenset()
     THREAD_PREFIX = "lt-gw"
     SUPPORTS_AMEND = False
     ACCOUNT_DMS_REARM_S = 60.0

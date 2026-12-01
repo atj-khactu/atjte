@@ -9,8 +9,10 @@ pair, ``*_sample.json``: where ATJ Research runs the pair, the full settings
 form of that strategy (exported 2026-10-05, its real sizes and leverage —
 sized for a live account, not a test); XYZ-EUR's is a small 1x preset.
 
-Neither sets the strategy's symbols, the project's hedge ratio or FX pair
-(the panel's Import keeps those), nor LIVE_TRADING. Loading one only fills
+None sets the strategy's symbols or the project's hedge ratio (the panel's
+Import keeps those), nor LIVE_TRADING. A pair whose legs are priced in
+different currencies carries the project's FX pair (JP225 and JPY:
+``FX_CONVERSION_SYMBOL = 'USDJPY'``), which Import loads. Loading one only fills
 the form; Save writes it, with every check against the market the bot
 reports.
 
@@ -75,7 +77,7 @@ PAIR = ("quote_exchange", "quote_symbol", "hedge_exchange", "hedge_symbol")
 #: (:func:`schedule_of`)
 SCHEDULE = ("BLACKOUT_TZ",
             "SESSION_MON", "SESSION_TUE", "SESSION_WED", "SESSION_THU",
-            "SESSION_FRI", "SESSION_SAT", "SESSION_SUN",
+            "SESSION_FRI", "SESSION_SAT", "SESSION_SUN", "SESSION_EXITS_OUTSIDE",
             "MARKET_OPEN_BREAKS", "MARKET_OPEN_BREAK_MIN",
             "BREAK_MARKETS", "BREAK_ASSET_CLASS", "HOLIDAYS", "MACRO_EVENTS",
             "DAILY_BREAKS", "SESSION_REOPEN_BLACKOUT_MIN",

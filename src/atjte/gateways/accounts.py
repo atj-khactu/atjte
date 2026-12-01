@@ -132,11 +132,12 @@ def ccxt_account(read: Callable[[str, dict], Any], *,
     2026-09-30: xyz positions missing with no bot attached). ``owner_of(order)``
     -> ``(kind, client)``; ``holder_of(symbol)`` names the bot attached there."""
     symbols = sorted({s for s in symbols if s})
-    out: dict = {"balances": None, "positions": None, "orders": None, "errors": {},
-                 "scope": {}}
+    out: dict = {"balances": None, "margin": None, "positions": None, "orders": None,
+                 "errors": {}, "scope": {}}
 
     try:
         out["balances"] = balances_of(read("fetch_balance", args("fetch_balance", None)))
+        out["margin"] = margin_of(out["balances"])
     except Exception as e:                                  # noqa: BLE001
         out["errors"]["balances"] = _err(e)
 
@@ -213,6 +214,33 @@ def positional_args(what: str, symbol: Optional[str]) -> dict:
     if symbol and what == "fetch_open_orders":
         return {"a": [symbol]}
     return {}
+
+
+def margin_of(balances: Optional[list]) -> Optional[dict]:
+    """How much of the account's margin is in USE, in the shape the MT5
+    gateway already publishes (``{used, free, total, level, pct}``) so the
+    panel and the bots read one field name whatever the venue.
+
+    Derived from the settlement balance — the row with the largest total,
+    which on a margin venue is the collateral the positions are held
+    against (Hyperliquid: one USDC row). ``level`` is MT5's convention,
+    equity/used x 100, so "2849%" means the same thing on both sides;
+    ``pct`` is the plain utilisation used/total x 100, which is what a risk
+    display wants. ``None`` when the venue reports no usable balance."""
+    rows = [b for b in (balances or []) if _num(b.get("total"))]
+    if not rows:
+        return None
+    b = max(rows, key=lambda r: _num(r.get("total")) or 0.0)
+    total, free, used = (_num(b.get(k)) for k in ("total", "free", "used"))
+    if used is None and total is not None and free is not None:
+        used = total - free                      # venues that report only free
+    if free is None and total is not None and used is not None:
+        free = total - used
+    if total is None or used is None:
+        return None
+    return {"currency": b.get("currency"), "used": used, "free": free, "total": total,
+            "level": (total / used * 100.0) if used else None,
+            "pct": (used / total * 100.0) if total else None}
 
 
 def summary(acc: dict) -> dict:

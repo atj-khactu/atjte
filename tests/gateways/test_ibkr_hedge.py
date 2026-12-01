@@ -217,6 +217,21 @@ class ConfigTest(unittest.TestCase):
         self.assertIsNone(CFG.parse_hedge({"symbols": []}, network="live", accounts=["main"],
                                           listen_port=5660))
 
+    def test_a_future_names_its_trading_class(self):
+        """SI on COMEX lists the 5,000 oz SI and the 1,000 oz micro SIL under
+        one symbol + expiry: the trading class picks the micro (2026-11-30)."""
+        sym = CFG.parse_hedge_symbol({"sec_type": "FUT", "symbol": "SI", "exchange": "COMEX",
+                                      "expiry": "202703", "trading_class": "sil",
+                                      "name": "SILH7"})
+        self.assertEqual((sym.name, sym.trading_class), ("SILH7", "SIL"))
+        self.assertEqual(H.ib_contract(sym).tradingClass, "SIL")
+        plain = CFG.parse_hedge_symbol({"sec_type": "FUT", "symbol": "MGC",
+                                        "exchange": "COMEX", "expiry": "202612"})
+        self.assertEqual(H.ib_contract(plain).tradingClass, "")
+        with self.assertRaises(CFG.ConfigError):
+            CFG.parse_hedge_symbol({"sec_type": "STK", "symbol": "SPY",
+                                    "trading_class": "SPY"})
+
     def test_what_is_refused(self):
         def bad(block, accounts=("main",)):
             with self.assertRaises(CFG.ConfigError):
@@ -498,6 +513,160 @@ class HedgeTest(unittest.TestCase):
         n = len(self.rig.ib.calls)
         self.assertEqual(self.be.bar_open("USDJPY", "H1"), 149.6)
         self.assertEqual(len(self.rig.ib.calls), n)              # once per bar
+
+
+class FakeDbQuotes:
+    """A DatabentoQuotes stand-in: records subscriptions, serves set bars."""
+
+    def __init__(self):
+        self.subs, self.reads, self.started, self.stopped = [], [], False, False
+        self.bad = ""
+        self.rows = []
+        self.handler = None
+
+    def set_handler(self, fn):
+        self.handler = fn
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+
+    def describe(self):
+        return "EQUS.MINI from the Databento gateway databento_eq (port 5672)"
+
+    def subscribe(self, sym):
+        self.subs.append(sym)
+
+    def problem(self, sym):
+        return self.bad
+
+    def ohlcv(self, sym, tf, since=None, limit=None, max_cost_usd=None):
+        self.reads.append((sym, tf, since, limit, max_cost_usd))
+        return list(self.rows)
+
+
+class DatabentoHedgeQuotesTest(unittest.TestCase):
+    """hedge.quote_source (2026-11-19): SPY (GLD live) priced from Databento —
+    no reqMktData / reqHistoricalData for it; orders stay IB's."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.rig = Rig(Path(self.tmp.name), timeout=0.3)
+        self.q = FakeDbQuotes()
+        cfg = hedge_cfg(0.3, quote_gateway="databento_eq", quote_symbols={"SPY": "SPY"},
+                        quote_max_cost_usd=0.05)
+        self.be = H.IbkrHedgeBackend(self.rig.up, cfg, quote_wait_s=0.5, quotes=self.q)
+        self.be.connect()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_quote_comes_from_the_lease_not_ib(self):
+        self.q.handler("SPY", {"symbol": "SPY", "bid": 431.1, "ask": 431.2,
+                               "timestamp": 1_763_560_000_000})
+        t = self.be.get_ticker("SPY")
+        self.assertEqual((t.bid, t.ask), (431.1, 431.2))
+        self.assertEqual(self.q.subs, ["SPY"])
+        self.assertTrue(self.q.started)
+        self.assertNotIn(SPY_CON, self.rig.ib.mkt)
+
+    def test_a_source_problem_raises(self):
+        self.q.handler("SPY", {"symbol": "SPY", "bid": 431.1, "ask": 431.2})
+        self.q.bad = "the Databento live session is silent or down"
+        with self.assertRaises(ConnectionError):
+            self.be.get_ticker("SPY")
+
+    def test_bars_come_from_databento_with_the_cap(self):
+        h0 = 1_763_510_400
+        self.q.rows = [[(h0 + i * 3600) * 1000, 1, 2, 0.5, 430.0 + i, 0] for i in range(3)]
+        bars = self.be.rates("SPY", datetime.fromtimestamp(h0, tz=timezone.utc),
+                             datetime.fromtimestamp(h0 + 3 * 3600, tz=timezone.utc), "H1")
+        self.assertEqual([b["close"] for b in bars], [430.0, 431.0, 432.0])
+        self.assertEqual(bars[0]["time"], h0)
+        sym, tf, since, limit, cap = self.q.reads[-1]
+        self.assertEqual((sym, tf, since, cap), ("SPY", "1h", h0 * 1000, 0.05))
+        self.assertFalse(any(c[0] == "hist" for c in self.rig.ib.calls))
+
+    def test_other_symbols_stay_on_ib(self):
+        spec = self.be.specs["USDJPY"]
+        self.be.on_ticker(NS(contract=NS(conId=spec.con_id), bid=150.0, ask=150.01,
+                             last=None, time=datetime.now(timezone.utc)))
+        self.assertEqual(self.be.get_ticker("USDJPY").bid, 150.0)
+        self.assertNotIn("USDJPY", self.q.subs)
+
+    def test_the_config_block(self):
+        names = ["GLD", "XAUUSD"]
+        self.assertEqual(CFG.parse_hedge_quote_source(
+            {"gateway": "databento_eq", "symbols": ["gld"], "max_cost_usd": 0.05}, names),
+            ("databento_eq", 0, {"GLD": "gld"}, 0.05))
+        for bad in ({"symbols": ["GLD"]}, {"gateway": "x", "symbols": ["SPY"]},
+                    {"gateway": "x", "symbols": []}, {"gateway": "x", "symbols": ["GLD"],
+                                                       "max_cost_usd": -1},
+                    {"gateway": "x", "symbols": ["GLD"], "dataset": "EQUS.MINI"}):
+            with self.assertRaises(CFG.ConfigError):
+                CFG.parse_hedge_quote_source(bad, names)
+
+
+class LimitHedgeTest(unittest.TestCase):
+    """limit_through_pct / outside_rth (2026-11-19, GLD): a marketable LIMIT
+    priced through the latest quote, allowed outside regular hours."""
+
+    def _rig(self, **sym):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        rig = Rig(Path(self.tmp.name), timeout=0.3)
+        syms = [CFG.parse_hedge_symbol({"sec_type": "STK", "symbol": "SPY", **sym})]
+        rig.be = H.IbkrHedgeBackend(rig.up, CFG.HedgeConfig(listen_port=0, account="main",
+                                                            symbols=syms, fill_timeout_s=0.3),
+                                    quote_wait_s=0.5)
+        rig.be.connect()
+        return rig
+
+    def test_a_buy_is_a_limit_through_the_ask_outside_rth(self):
+        rig = self._rig(limit_through_pct=0.1, outside_rth=True)
+        rig.quote("SPY", 431.10, 431.20)
+        o = rig.be.place_order("SPY", OrderSide.BUY, 109, magic=77021)
+        order = rig.ib._trades[-1].order
+        self.assertEqual(order.orderType, "LMT")
+        self.assertAlmostEqual(order.lmtPrice, 431.64)          # 431.20 x 1.001, up a tick
+        self.assertTrue(order.outsideRth)
+        self.assertEqual(o.raw["limit"], 431.64)
+        self.assertEqual(o.filled, 109)
+
+    def test_a_sell_rounds_down_and_rth_only_by_default(self):
+        rig = self._rig(limit_through_pct=0.1)
+        rig.quote("SPY", 431.10, 431.20)
+        rig.be.place_order("SPY", OrderSide.SELL, 10, magic=77021)
+        order = rig.ib._trades[-1].order
+        self.assertAlmostEqual(order.lmtPrice, 430.66)          # 431.10 x 0.999, down a tick
+        self.assertFalse(order.outsideRth)
+
+    def test_no_fresh_quote_sends_nothing(self):
+        rig = self._rig(limit_through_pct=0.1, outside_rth=True)
+        spec = rig.be.specs["SPY"]
+        rig.be._quotes[spec.con_id] = {"bid": 431.1, "ask": 431.2, "last": None,
+                                       "ms": int((time.time() - 120) * 1000)}
+        with self.assertRaises(ConnectionError):
+            rig.be.place_order("SPY", OrderSide.BUY, 10, magic=77021)
+        self.assertEqual(rig.ib._trades, [])
+
+    def test_market_stays_the_default(self):
+        rig = self._rig()
+        rig.quote("SPY", 431.10, 431.20)
+        rig.be.place_order("SPY", OrderSide.BUY, 10, magic=77021)
+        self.assertEqual(rig.ib._trades[-1].order.orderType, "MKT")
+
+    def test_config(self):
+        with self.assertRaises(CFG.ConfigError):        # outside RTH needs a limit
+            CFG.parse_hedge_symbol({"sec_type": "STK", "symbol": "GLD", "outside_rth": True})
+        with self.assertRaises(CFG.ConfigError):
+            CFG.parse_hedge_symbol({"sec_type": "STK", "symbol": "GLD",
+                                    "limit_through_pct": 10})
+        s = CFG.parse_hedge_symbol({"sec_type": "STK", "symbol": "GLD",
+                                    "limit_through_pct": 0.1, "outside_rth": True})
+        self.assertEqual((s.limit_through_pct, s.outside_rth), (0.1, True))
 
 
 class EndToEndTest(unittest.TestCase):

@@ -19,6 +19,11 @@ key; it leases a gateway (:mod:`atjte.gateways`) over loopback:
   cTrader gateway (the MT5 wire, an MT5GatewayClient subclass);
 - ``IbkrHedgeGatewayClient`` — the hedge on Interactive Brokers through the
   IBKR gateway's hedge side (the MT5 wire, an MT5GatewayClient subclass);
+- ``IbkrHedgeInverseGatewayClient`` — the same, with futures quoted the other
+  way round from the venue presented as a synthetic 1/price instrument (CME
+  yen futures against a USDJPY-style venue market);
+- ``MT5InverseGatewayClient`` — the MT5 hedge with a pair quoted the other
+  way round from the venue (EURUSD against OKX's EUR-quoted USDC/EUR);
 - ``MT5VenueClient`` — an MT5 symbol as the QUOTE leg, through its
   terminal's MT5 gateway (market orders only: ``EXECUTION_MODE = 'market'``).
 
@@ -37,6 +42,8 @@ _LAZY = {"CcxtGatewayClient": ".ccxt_gateway",
          "MT5GatewayClient": ".mt5_gateway",
          "CTraderGatewayClient": ".ctrader_gateway",
          "IbkrHedgeGatewayClient": ".ibkr_hedge_gateway",
+         "IbkrHedgeInverseGatewayClient": ".ibkr_hedge_inverse_gateway",
+         "MT5InverseGatewayClient": ".mt5_inverse_gateway",
          "MT5VenueClient": ".mt5_venue"}
 
 __all__ = [*_LAZY]

@@ -141,6 +141,8 @@ CME_GROUP = frozenset({"CME", "CBOT", "NYMEX", "COMEX"})
 MONTH_CODES = "FGHJKMNQUVXZ"
 #: CME's raw outright symbol: root, month code, last digit of the year
 _CME_RAW_RE = re.compile(r"^[A-Z0-9]{1,6}[FGHJKMNQUVXZ]\d$")
+#: ... and an option's: the outright, a space, C/P and the strike (``OGG7 C3700``)
+_CME_OPT_RE = re.compile(r"^[A-Z0-9]{1,6}[FGHJKMNQUVXZ]\d [CP]\d+(\.\d+)?$")
 _STATUS = {"Filled": "closed", "Cancelled": "canceled", "ApiCancelled": "canceled",
            "Inactive": "canceled"}
 
@@ -191,6 +193,8 @@ def databento_symbol(m: dict, overrides: Optional[dict] = None) -> Optional[str]
     for key in (m.get("symbol"), info.get("localSymbol")):
         if overrides and key and key in overrides:
             return str(overrides[key])
+    if m.get("option"):
+        return _cme_option_symbol(m)
     if not m.get("future") or str(info.get("exchange") or "").upper() not in CME_GROUP:
         return None
     local = str(info.get("localSymbol") or "").replace(" ", "").upper()
@@ -203,6 +207,40 @@ def databento_symbol(m: dict, overrides: Optional[dict] = None) -> Optional[str]
     return None
 
 
+def _cme_option_symbol(m: dict) -> Optional[str]:
+    """CME's raw symbol of an option on a CME Group future: IB's
+    ``localSymbol`` when it has CME's shape (``OGG7 C3700``), else the
+    trading class + the option's month code + the year's last digit, a
+    space, C/P and the strike."""
+    info = m.get("info") or {}
+    if str(info.get("exchange") or "").upper() not in CME_GROUP:
+        return None
+    local = " ".join(str(info.get("localSymbol") or "").upper().split())
+    if _CME_OPT_RE.match(local):
+        return local
+    month = str(info.get("contractMonth") or info.get("lastTradeDate") or "")[:6]
+    root = str(info.get("tradingClass") or "").upper()
+    right = {"call": "C", "put": "P"}.get(str(m.get("optionType") or ""))
+    strike = m.get("strike")
+    if (not root or not right or strike is None or len(month) != 6 or not month.isdigit()
+            or not 1 <= int(month[4:]) <= 12):
+        return None
+    return f"{root}{MONTH_CODES[int(month[4:]) - 1]}{month[3]} {right}{strike_text(strike)}"
+
+
+def strike_text(strike: float) -> str:
+    """A strike as a symbol writes it: ``3700``, ``3712.5``."""
+    f = float(strike)
+    return str(int(f)) if f == int(f) else repr(f)
+
+
+def option_symbol(symbol: str, currency: str, last_trade: str, strike: float,
+                  right: str) -> str:
+    """CCXT's option symbol: ``BASE/QUOTE:SETTLE-YYMMDD-STRIKE-C|P``."""
+    return (f"{market_symbol(symbol, currency, last_trade)}-{strike_text(strike)}-"
+            f"{right[:1].upper()}")
+
+
 def market_symbol(symbol: str, currency: str, last_trade: str) -> str:
     """CCXT's dated-contract symbol: ``BASE/QUOTE:SETTLE-YYMMDD``."""
     ymd = (last_trade or "")[:8]
@@ -210,7 +248,20 @@ def market_symbol(symbol: str, currency: str, last_trade: str) -> str:
         f"{symbol}/{currency}:{currency}-{last_trade}"
 
 
-def market_from_details(cd, spec: ContractSpec) -> dict:
+def future_base(contract, spec: ContractSpec, classes: set) -> str:
+    """The market's base for a listed future: IB's ``symbol``, except a
+    contract whose trading class differs from it when the spec names that
+    class or the symbol lists more than one class — IB files the 1,000 oz
+    micro silver as ``SI`` class ``SIL``, and both sizes under one name
+    (``SI/USD:USD-270329``) would let a bot trade the wrong size."""
+    sym = str(contract.symbol or "").upper()
+    tc = str(getattr(contract, "tradingClass", "") or "").upper()
+    if tc and tc != sym and (spec.trading_class or len(classes) > 1):
+        return tc
+    return sym
+
+
+def market_from_details(cd, spec: ContractSpec, base: Optional[str] = None) -> dict:
     """A CCXT-shaped future market from one ``ContractDetails``. ``info``
     carries the delivery month and its first delivery day (``YYYYMMDD``):
     where a gold future's basis reaches spot, which may be before its last
@@ -221,7 +272,8 @@ def market_from_details(cd, spec: ContractSpec) -> dict:
     first = first_delivery_day(month)
     mult = _num(c.multiplier) or 1.0
     last = str(c.lastTradeDateOrContractMonth or "")
-    sym = market_symbol(c.symbol, c.currency, last)
+    base = base or c.symbol
+    sym = market_symbol(base, c.currency, last)
     expiry = None
     try:
         expiry = int(datetime.strptime(last[:8], "%Y%m%d").replace(
@@ -229,8 +281,8 @@ def market_from_details(cd, spec: ContractSpec) -> dict:
     except ValueError:
         pass
     return {
-        "id": str(c.conId), "symbol": sym, "base": c.symbol, "quote": c.currency,
-        "settle": c.currency, "baseId": c.symbol, "quoteId": c.currency,
+        "id": str(c.conId), "symbol": sym, "base": base, "quote": c.currency,
+        "settle": c.currency, "baseId": base, "quoteId": c.currency,
         "settleId": c.currency, "type": "future", "spot": False, "margin": False,
         "swap": False, "future": True, "option": False, "contract": True,
         "linear": True, "inverse": False, "active": True, "taker": None, "maker": None,
@@ -250,6 +302,26 @@ def market_from_details(cd, spec: ContractSpec) -> dict:
                  "firstDeliveryDate": first.strftime("%Y%m%d") if first else None,
                  "spec": spec.as_dict()},
     }
+
+
+def market_from_option(cd, spec: ContractSpec) -> dict:
+    """A CCXT-shaped OPTION market from one FOP ``ContractDetails``
+    (``GC/USD:USD-270126-3700-C``): ``contractSize`` = the multiplier (an OG
+    option is on one 100 oz GC future), ``strike`` / ``optionType`` set,
+    ``underlying`` = the future's market symbol once that future is listed
+    too (:meth:`IbkrUpstream._install`; ``info.underConId`` either way)."""
+    m = market_from_details(cd, spec)
+    c = cd.contract
+    right = "call" if str(c.right or "").upper().startswith("C") else "put"
+    strike = float(c.strike)
+    last = str(c.lastTradeDateOrContractMonth or "")
+    m.update({"symbol": option_symbol(c.symbol, c.currency, last, strike, right),
+              "type": "option", "future": False, "option": True,
+              "strike": strike, "optionType": right, "underlying": None})
+    m["info"].update({"right": right[0].upper(), "strike": strike,
+                      "underConId": getattr(cd, "underConId", None),
+                      "firstDeliveryDate": None})
+    return m
 
 
 def market_from_commodity(cd, spec: ContractSpec) -> dict:
@@ -275,6 +347,16 @@ def market_from_commodity(cd, spec: ContractSpec) -> dict:
                  "lastTradeDate": None, "contractMonth": None, "firstDeliveryDate": None,
                  "spec": spec.as_dict()},
     }
+
+
+def strike_in(strike, spec: ContractSpec) -> bool:
+    """Whether an option's strike is inside the FOP spec's window."""
+    try:
+        k = float(strike)
+    except (TypeError, ValueError):
+        return False
+    return ((spec.strike_min is None or k >= spec.strike_min - 1e-9)
+            and (spec.strike_max is None or k <= spec.strike_max + 1e-9))
 
 
 class IbkrUpstream:
@@ -573,17 +655,44 @@ class IbkrUpstream:
         """``(market, ib Contract)`` for every expiry TWS lists for one spec;
         raises when it lists none."""
         from ib_async import Commodity, Future
+        if spec.sec_type == "FOP":
+            return await self._list_options(spec)
         cmdty = spec.sec_type == "CMDTY"
         asked = (Commodity(symbol=spec.symbol, exchange=spec.exchange,
                            currency=spec.currency) if cmdty else
-                 Future(symbol=spec.symbol, exchange=spec.exchange, currency=spec.currency))
+                 Future(symbol=spec.symbol, exchange=spec.exchange, currency=spec.currency,
+                        tradingClass=spec.trading_class))
         cds = await self.ib.reqContractDetailsAsync(asked)
         if not cds:
             raise RuntimeError(f"TWS lists no {spec.sec_type} contract for "
-                               f"{spec.symbol} on {spec.exchange} ({spec.currency})")
-        return [((market_from_commodity if cmdty else market_from_details)(cd, spec),
-                 cd.contract)
-                for cd in sorted(cds, key=lambda d: d.contract.lastTradeDateOrContractMonth or "")]
+                               f"{spec.symbol}{' ' + spec.trading_class if spec.trading_class else ''}"
+                               f" on {spec.exchange} ({spec.currency})")
+        cds = sorted(cds, key=lambda d: d.contract.lastTradeDateOrContractMonth or "")
+        if cmdty:
+            return [(market_from_commodity(cd, spec), cd.contract) for cd in cds]
+        classes = {str(cd.contract.tradingClass or "").upper() for cd in cds}
+        return [(market_from_details(cd, spec, future_base(cd.contract, spec, classes)),
+                 cd.contract) for cd in cds]
+
+    async def _list_options(self, spec: ContractSpec) -> list[tuple[dict, Any]]:
+        """Every strike of every expiry the FOP spec names (within its strike
+        window), calls and puts; raises when an expiry lists none."""
+        from ib_async import FuturesOption
+        out: list[tuple[dict, Any]] = []
+        for exp in spec.expiries:
+            asked = FuturesOption(symbol=spec.symbol, lastTradeDateOrContractMonth=exp,
+                                  exchange=spec.exchange, currency=spec.currency,
+                                  tradingClass=spec.trading_class)
+            cds = await self.ib.reqContractDetailsAsync(asked)
+            cds = [cd for cd in cds or [] if strike_in(cd.contract.strike, spec)]
+            if not cds:
+                raise RuntimeError(f"TWS lists no FOP {spec.symbol} "
+                                   f"{spec.trading_class or ''} {exp} on {spec.exchange} "
+                                   f"within the strike window")
+            out += [(market_from_option(cd, spec), cd.contract) for cd in
+                    sorted(cds, key=lambda d: (d.contract.lastTradeDateOrContractMonth or "",
+                                               float(d.contract.strike), d.contract.right))]
+        return out
 
     def _install(self, listed: list[tuple[dict, Any]]) -> None:
         """Add listed markets. Each table is rebound whole, never grown in
@@ -594,6 +703,9 @@ class IbkrUpstream:
             markets[m["symbol"]] = m
             contracts[m["symbol"]] = contract
             sym_of[contract.conId] = m["symbol"]
+        for m in markets.values():          # an option's future, once both are listed
+            if m.get("option") and not m.get("underlying"):
+                m["underlying"] = sym_of.get((m.get("info") or {}).get("underConId"))
         if self.quotes is not None:
             db_of = dict(self._db_of)
             for m, _c in listed:
@@ -613,8 +725,8 @@ class IbkrUpstream:
         markets, while running — ``gateway.json`` gained a contract. Never
         removes one: a bot may trade it until the gateway restarts.
         Returns ``(new market symbols, {spec: why it failed})``."""
-        known = {(s.symbol, s.exchange, s.currency, s.sec_type) for s in self._specs}
-        new = [s for s in specs if (s.symbol, s.exchange, s.currency, s.sec_type) not in known]
+        known = set(self._specs)
+        new = [s for s in specs if s not in known]
         added: list[str] = []
         failed: dict[str, str] = {}
         for spec in new:
@@ -634,7 +746,10 @@ class IbkrUpstream:
         """The loaded contracts, flat, for the gateway folder's
         ``markets.json`` (the panel's catalogue reads it)."""
         return [{"symbol": s, "base": m["base"], "quote": m["quote"],
-                 "kind": "spot" if m.get("spot") else "future",
+                 "kind": ("spot" if m.get("spot") else "option" if m.get("option")
+                          else "future"),
+                 **({"strike": m.get("strike"), "option_type": m.get("optionType"),
+                     "underlying": m.get("underlying")} if m.get("option") else {}),
                  "contract_size": m["contractSize"], "active": True,
                  "venue_name": str(m["info"].get("localSymbol") or ""),
                  "expiry": m["info"].get("lastTradeDate"),
@@ -650,8 +765,9 @@ class IbkrUpstream:
             if sym == symbol:
                 m = dict(m)
                 m["limits"] = {**m["limits"], "leverage": {"min": None, "max": None}}
-                # a spot reference (CMDTY) is not traded: no margin to probe
-                rate = None if m.get("spot") else self._im_rate_of(sym)
+                # a spot reference (CMDTY) is not traded, and a bought option
+                # is paid in full: no margin to probe
+                rate = None if m.get("spot") or m.get("option") else self._im_rate_of(sym)
                 if rate:
                     m["limits"]["leverage"] = {"min": None, "max": 1.0 / rate}
                 out[sym] = jsonable(m)

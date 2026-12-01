@@ -187,15 +187,17 @@ class DatabentoQuotes:
         except Exception:                                   # noqa: BLE001  (not connected yet)
             pass
 
-    def ohlcv(self, db_symbol: str, timeframe: str, since=None, limit=None) -> list:
+    def ohlcv(self, db_symbol: str, timeframe: str, since=None, limit=None,
+              max_cost_usd: Optional[float] = None) -> list:
         """``db_symbol``'s mid candles, CCXT rows: the Databento gateway's
-        live buffer, filled before it at most :data:`HISTORY_MAX_COST_USD`."""
+        live buffer, filled before it at most ``max_cost_usd`` (default
+        :data:`HISTORY_MAX_COST_USD`)."""
         from atjte.gateways.fix.client import request_timeout
+        cap = HISTORY_MAX_COST_USD if max_cost_usd is None else float(max_cost_usd)
         with request_timeout(OHLCV_TIMEOUT_S):
             rows = self.lease.read("fetch_ohlcv", symbol=db_symbol, timeframe=timeframe,
                                    since=since, limit=limit,
-                                   params={"price": "mid",
-                                           "max_cost_usd": HISTORY_MAX_COST_USD})
+                                   params={"price": "mid", "max_cost_usd": cap})
         return list(rows or [])
 
     def _ticker(self, t: dict) -> None:

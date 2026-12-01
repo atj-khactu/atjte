@@ -46,6 +46,7 @@ SPECIAL_CLIENTS = {
     "krakenfutures": (".kraken_futures", "KrakenFuturesClient"),
     "kraken": (".kraken", "KrakenClient"),
     "coinbase": (".coinbase", "CoinbaseClient"),
+    "okx": (".okx", "OkxClient"),
 }
 
 

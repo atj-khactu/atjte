@@ -174,6 +174,26 @@ _VENUE_FUNDING_KEYS = {"hyperliquid": ("funding",)}
 #: ``{"type": "subscribed/<channel>" | "update/<channel>", "channel": ...}``
 #: (Lighter, measured 2026-09-15)
 _FILL_CHANNELS = {"account_all_trades"}
+#: OKX: CCXT's watch_my_trades subscribes the private ``orders`` channel and
+#: turns each order update's ``fillSz`` / ``tradeId`` into a trade
+_OKX_FILL_CHANNELS = {"orders"}
+
+#: Venues that frame the channel INSIDE ``arg`` and ack a subscription with
+#: ``event: "subscribe"`` rather than ``"subscribed"`` (OKX)::
+#:
+#:     {"event": "subscribe", "arg": {"channel": "orders", "instType": "SWAP"}}
+#:     {"arg": {"channel": "orders", ...}, "data": [ ... ]}
+#:
+#: ``orders`` is OKX's own-order channel and carries the fills; CCXT's
+#: ``watch_my_trades`` subscribes to it by ``instType`` and filters the
+#: result by symbol. Without this branch nothing confirms the stream: OKX's
+#: CCXT ``handle_subscription_status`` is a no-op (it resolves no message
+#: hash), so ``watch_my_trades`` does not return until the account's FIRST
+#: order event — and quoting, which is what would produce one, waits on the
+#: stream being confirmed. That is rule 1 in the module docstring broken by
+#: the subscribe itself: the escape hatch would rebuild the private client
+#: every ``subscribe_timeout_s`` for ever and the bot would never quote.
+_ARG_FILL_CHANNELS = {"orders", "orders-algo"}
 
 PUBLIC, PRIVATE = "public", "private"
 
@@ -202,6 +222,40 @@ def _funding(exchange_id: str, info: dict) -> dict:
                 "funding_rate_abs": None}
     return {"funding_rate": rate, "funding_rate_prediction": pred,
             "funding_rate_abs": _f(info.get("funding_rate"))}
+
+
+def okx_funding_info(f: dict) -> Optional[dict]:
+    """OKX's ``funding-rate`` channel (CCXT's ``watch_funding_rate``) as the
+    ticker ``info`` keys :func:`_funding` reads, the rate PER HOUR like every
+    other venue's here (Hyperliquid and Kraken Futures fund hourly; the
+    panel's annualization multiplies by 24 x 365). OKX funds every
+    ``interval`` (measured 2026-11-20, XAU-USDT-SWAP: "8h", fundingRate
+    6.9e-06, fundingTimestamp = the NEXT settlement), so the period's rate is
+    divided by its hours. None without a rate."""
+    rate = _f((f or {}).get("fundingRate"))
+    if rate is None:
+        return None
+    # OKX's X-Perp publishes its CURRENT period's rate as 0 until the period
+    # settles (2026-11-20: 0 all day, while every period settled at up to
+    # +0.022 %): then the last SETTLED rate is what the position pays
+    settled = _f(((f or {}).get("info") or {}).get("settFundingRate"))
+    from_settled = rate == 0.0 and bool(settled)
+    if from_settled:
+        rate = settled
+    iv = str(f.get("interval") or "").strip().lower()
+    try:
+        hours = float(iv[:-1]) if iv.endswith("h") else 8.0
+    except ValueError:
+        hours = 8.0
+    hours = hours if hours > 0 else 8.0
+    nxt = _f(f.get("nextFundingRate"))
+    out = {"fundingRate": rate / hours, "okxFundingRatePerPeriod": rate,
+           "okxFundingIntervalH": hours, "okxFundingFromSettled": from_settled}
+    if nxt is not None:
+        out["nextFundingRate"] = nxt / hours
+    if f.get("fundingTimestamp"):
+        out["nextFundingTime"] = int(f["fundingTimestamp"])
+    return out
 
 
 def _own_order_id(t: dict, client_ids: bool) -> Optional[str]:
@@ -250,6 +304,70 @@ def _ws_class(exchange_id: str, tap: Callable[[str, dict], None]):
             except Exception:
                 pass   # a tap bug must never break CCXT's own dispatch
             return super().handle_message(client, message)
+
+    if exchange_id == "okx":
+        class _TappedOkx(_TappedWs):
+            """Three things CCXT 4.5.85's OKX client gets wrong, measured on
+            OKX's live socket 2026-11-20:
+
+            - it connects on port 8443, which OKX is retiring — and announces
+              that with ``{"event": "notice", "code": "64010", ...}``;
+            - its error handler treats ANY non-zero ``code`` as an error, so
+              that notice REJECTS every pending future on the socket: the
+              ticker watch never resolved. A notice is information, not an
+              error: the tap sees it, CCXT does not;
+            - ``watch_ticker`` looks the market up before loading the
+              markets ("okx markets not loaded")."""
+
+            def __init__(self, config: dict, tag: str) -> None:
+                super().__init__(config, tag)
+                # the entity's websocket hosts follow its REST host
+                # (atjte.venues.OKX_REGIONS: an EEA key logs in only on
+                # wseea.okx.com)
+                ws, demo = _venues.okx_ws_hosts(getattr(self, "hostname", ""))
+                for urls, host in ((self.urls.get("api"), ws), (self.urls.get("test"), demo)):
+                    if isinstance(urls, dict) and isinstance(urls.get("ws"), str):
+                        u = urls["ws"].replace(":8443/", ":443/")
+                        urls["ws"] = u.replace("//ws.okx.com:", f"//{ws}:").replace(
+                            "//wspap.okx.com:", f"//{demo}:") if host else u
+
+            def handle_message(self, client, message):
+                if isinstance(message, dict) and message.get("event") == "notice":
+                    try:
+                        tap(self._feed_tag, message)
+                    except Exception:
+                        pass
+                    return None
+                return super().handle_message(client, message)
+
+            async def watch_ticker(self, symbol, params={}):  # noqa: B006 (CCXT's signature)
+                if self.markets is None:
+                    await self.load_markets()
+                return await super().watch_ticker(symbol, params)
+
+            def order_to_trade(self, order, market=None):
+                """An own fill off the ``orders`` channel, with its fee in
+                CCXT's sign: a COST is positive. OKX's ``fillFee`` is
+                negative when charged and positive when rebated; CCXT's REST
+                parser negates it, this websocket one (4.5.85) passed it
+                through — so every maker fee charged on the socket was
+                booked as a rebate (2026-11-23: OKX gold showed +1.45 USD of
+                commission earned that it had paid)."""
+                trade = super().order_to_trade(order, market)
+                fee = trade.get("fee") if isinstance(trade, dict) else None
+                raw = (trade.get("info") or {}).get("fillFee") if isinstance(trade, dict) else None
+                if isinstance(fee, dict) and fee.get("cost") is not None and raw not in (None, ""):
+                    try:
+                        fee["cost"] = -float(raw)
+                    except (TypeError, ValueError):
+                        pass
+                    for f in trade.get("fees") or []:
+                        if isinstance(f, dict) and f.get("cost") is not None:
+                            f["cost"] = fee["cost"]
+                return trade
+
+        _TappedOkx.__name__ = "_TappedOkx"
+        return _TappedOkx
 
     if exchange_id == "kraken":
         # the one v2 request CCXT Pro lacks: Kraken spot's dead man's switch
@@ -308,7 +426,8 @@ class VenueFeed:
                  on_raw_ticker: Optional[Callable[[dict], None]] = None,
                  on_raw_fill: Optional[Callable[[dict], None]] = None,
                  nonce: Optional[Callable[[], int]] = None,
-                 on_raw_book: Optional[Callable[[dict], None]] = None) -> None:
+                 on_raw_book: Optional[Callable[[dict], None]] = None,
+                 on_raw_trades: Optional[Callable[[list], None]] = None) -> None:
         """``on_raw_ticker`` / ``on_raw_fill``: the CCXT dicts as they came,
         for a GATEWAY that relays them to its bots (each bot parses them with
         :func:`ticker_from_ccxt` / :func:`trade_from_ccxt`, the same numbers
@@ -319,7 +438,9 @@ class VenueFeed:
         ``on_raw_book``: the symbol's CCXT order book on every update (a
         gateway relaying depth for its bots' reports — display only); the
         book is watched only when it is given, and its failures never touch
-        the market-data verdict, which stays the ticker's."""
+        the market-data verdict, which stays the ticker's. ``on_raw_trades``:
+        the symbol's public trades (CCXT ``watch_trades``) for the same
+        gateway's time & sales, on the same terms."""
         self.exchange_id = exchange_id.lower()
         self.name = f"{self.exchange_id}-ws"
         self.symbol = symbol
@@ -329,6 +450,7 @@ class VenueFeed:
         # venues that sign with a private key (Lighter, Hyperliquid): the
         # key, the wallet and the account / key indexes as CCXT config
         self._extra_options: dict = {}
+        self._hostname = ""
         #: the markets this ONE symbol needs, for BOTH clients (Hyperliquid:
         #: only the HIP-3 dex it trades — :func:`atjte.venues.market_scope_options`)
         self._scope_options: dict = _venues.market_scope_options(exchange_id, symbol)
@@ -337,6 +459,10 @@ class VenueFeed:
                 self._extra_options.update(v)
             elif k in ("privateKey", "walletAddress") and v:
                 self._creds[k] = v
+            elif k == "hostname" and v:
+                # OKX: the entity's API host (atjte.venues.OKX_REGIONS) — REST
+                # and, through the tapped class, the websocket hosts
+                self._hostname = str(v)
         self._private = bool((api_key and api_secret) or self._creds.get("privateKey"))
         self._private_x = None      # the live private CCXT Pro client (order ops)
         self._on_fill = on_fill
@@ -346,6 +472,8 @@ class VenueFeed:
         self._on_raw_fill = on_raw_fill
         self._on_raw_book = on_raw_book
         self.book_error: Optional[str] = None
+        self._on_raw_trades = on_raw_trades
+        self.trades_error: Optional[str] = None
         self._nonce = nonce
         self._default_type = default_type
         self.subscribe_timeout_s = float(subscribe_timeout_s)
@@ -373,6 +501,10 @@ class VenueFeed:
         self._ticker: Optional[Ticker] = None
         self._ticker_t: float = 0.0
         self._extra: dict = {}    # mark / index / funding from the ticker feed
+        #: OKX: the latest funding (``okx_funding_info``), merged into every
+        #: ticker's ``info`` — OKX's ticker channel carries none
+        self._okx_funding: Optional[dict] = None
+        self.funding_error: Optional[str] = None
         self.counters = {"tickers": 0, "fills": 0, "errors": 0, "heartbeats": 0,
                          "private_reconnects": 0}
 
@@ -715,6 +847,8 @@ class VenueFeed:
         its own so the escape hatch can rebuild it (no cached subscription to
         serve from) without touching the public ticker connection."""
         cfg: dict = {"enableRateLimit": True}
+        if self._hostname:
+            cfg["hostname"] = self._hostname
         options: dict = {}
         if self._default_type:
             options["defaultType"] = self._default_type
@@ -734,8 +868,12 @@ class VenueFeed:
         public = self._new_exchange(PUBLIC)
         self._started.set()
         tasks = [asyncio.create_task(self._ticker_loop(public))]
+        if self.exchange_id == "okx":
+            tasks.append(asyncio.create_task(self._okx_funding_loop(public)))
         if self._on_raw_book is not None:
             tasks.append(asyncio.create_task(self._book_loop(public)))
+        if self._on_raw_trades is not None:
+            tasks.append(asyncio.create_task(self._trades_loop(public)))
         if self._private:
             tasks.append(asyncio.create_task(self._private_supervisor()))
         await self._stop_evt.wait()
@@ -866,6 +1004,21 @@ class VenueFeed:
                 self._mark_private("subscribed", "fills stream live (frame received)",
                                    now=now)
             return
+        arg = message.get("arg")
+        if self.exchange_id == "okx" and isinstance(arg, dict) and arg.get("channel"):
+            # OKX's framing: {"event": "subscribe", "arg": {"channel":
+            # "orders", ...}} is the subscribe ack, {"arg": {...}, "data":
+            # [...]} a data frame. CCXT's watch_my_trades resolves only on a
+            # FILL (it reads the "orders" channel), so the ack is what lets a
+            # quiet account quote at all (rule 1)
+            if (tag == PRIVATE and arg.get("channel") in _OKX_FILL_CHANNELS
+                    and (message.get("event") == "subscribe" or "data" in message)
+                    and self._private_state != "subscribed"):
+                self._mark_private("subscribed",
+                                   "fills stream live (subscribe acked)"
+                                   if message.get("event") == "subscribe"
+                                   else "fills stream live (frame received)", now=now)
+            return
         kind = message.get("type")
         if isinstance(kind, str) and "/" in kind:
             # Lighter's framing: "subscribed/<channel>" is the subscribe ack,
@@ -890,6 +1043,16 @@ class VenueFeed:
             if tag == PRIVATE and self._private_state != "subscribed":
                 self._mark_private("subscribed", "fills stream live (frame received)",
                                    now=now)
+            return
+        arg = message.get("arg")
+        if isinstance(arg, dict) and arg.get("channel") in _ARG_FILL_CHANNELS:
+            # OKX: the ack and the data frames share this shape (see
+            # _ARG_FILL_CHANNELS); either proves the own-order stream is live
+            if tag == PRIVATE and self._private_state != "subscribed":
+                self._mark_private(
+                    "subscribed",
+                    "fills stream live (subscribe acked)" if event == "subscribe"
+                    else "fills stream live (frame received)", now=now)
             return
         if message.get("channel") == "subscriptionResponse":
             # Hyperliquid's subscribe ack: {"channel": "subscriptionResponse",
@@ -916,7 +1079,9 @@ class VenueFeed:
                 self._mark_private("error", f"subscribe rejected: {text}", now=now)
             return
         if event in ("alert", "error"):
-            text = str(message.get("message") or message.get("errorMessage") or "")
+            # OKX: {"event": "error", "code": "60009", "msg": "Login failed."}
+            text = str(message.get("message") or message.get("errorMessage")
+                       or message.get("msg") or "")
             if "already subscribed" in text.lower():
                 return                              # benign re-request notice
             if tag == PRIVATE:
@@ -976,6 +1141,11 @@ class VenueFeed:
         while not self._stop_evt.is_set():
             try:
                 t = await exchange.watch_ticker(self.symbol)
+                fund = self._okx_funding
+                if fund:
+                    # OKX: its funding rides in the ticker, so a gateway's
+                    # bots read it exactly as this feed does
+                    t = {**t, "info": {**(t.get("info") or {}), **fund}}
                 parsed = ticker_from_ccxt(self.exchange_id, self.symbol, t)
                 if parsed is None:
                     continue
@@ -1005,6 +1175,29 @@ class VenueFeed:
                 self._client_src.pop(PUBLIC, None)
                 await asyncio.sleep(RECONNECT_DELAY_S)
 
+    async def _okx_funding_loop(self, exchange) -> None:
+        """OKX's ``funding-rate`` channel on the public client (the rate is
+        pushed about once a minute). Its failures are its own
+        (``funding_error``): the market-data verdict stays the ticker's."""
+        delay = RECONNECT_DELAY_S
+        while not self._stop_evt.is_set():
+            try:
+                if exchange.markets is None:
+                    await exchange.load_markets()
+                f = await exchange.watch_funding_rate(self.symbol)
+                delay = RECONNECT_DELAY_S
+                info = okx_funding_info(f)
+                if info is not None:
+                    self._okx_funding = info
+                    self.funding_error = None
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.funding_error = f"{type(e).__name__}: {e}"[:300]
+                self.counters["funding_errors"] = self.counters.get("funding_errors", 0) + 1
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, PRIVATE_RETRY_MAX_S)
+
     async def _book_loop(self, exchange) -> None:
         """The order book on the public client, for ``on_raw_book``. Its own
         error channel (``book_error``, ``counters["book_errors"]``) and its
@@ -1025,6 +1218,27 @@ class VenueFeed:
             except Exception as e:
                 self.counters["book_errors"] = self.counters.get("book_errors", 0) + 1
                 self.book_error = f"watch_order_book: {type(e).__name__}: {e}"
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60.0)
+
+    async def _trades_loop(self, exchange) -> None:
+        """Public trades on the public client, for ``on_raw_trades`` - its own
+        error channel and back-off, like the book's."""
+        delay = RECONNECT_DELAY_S
+        while not self._stop_evt.is_set():
+            try:
+                rows = await exchange.watch_trades(self.symbol)
+                delay = RECONNECT_DELAY_S
+                self.counters["trades"] = self.counters.get("trades", 0) + 1
+                try:
+                    self._on_raw_trades(rows)
+                except Exception:
+                    self.counters["trade_errors"] = self.counters.get("trade_errors", 0) + 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.counters["trade_errors"] = self.counters.get("trade_errors", 0) + 1
+                self.trades_error = f"watch_trades: {type(e).__name__}: {e}"
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60.0)
 

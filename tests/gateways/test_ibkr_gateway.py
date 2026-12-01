@@ -467,6 +467,46 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(m["expiryDatetime"], "2026-12-29T00:00:00Z")
         self.assertEqual(m["info"]["localSymbol"], "MGCZ6")
 
+    def test_one_symbol_two_classes_are_two_markets(self):
+        """IB files the 1,000 oz micro silver as symbol SI, class SIL: the
+        SI spec lists both sizes, and one name for both would let a bot trade
+        5,000 oz thinking it trades 1,000. A class other than the symbol's is
+        named by its class; a single-class symbol keeps its name."""
+        from ib_async import ContractDetails, Future
+
+        def si(tc, mult, local):
+            return ContractDetails(contract=Future(
+                symbol="SI", exchange="COMEX", currency="USD", conId=hash(local) & 0xFFFF,
+                lastTradeDateOrContractMonth="20270329", multiplier=mult,
+                localSymbol=local, tradingClass=tc), minTick=0.005)
+        both = {"SI", "SIL"}
+        spec = CFG.ContractSpec("SI", "COMEX")
+        big = U.market_from_details(si("SI", "5000", "SIH7"), spec,
+                                    U.future_base(si("SI", "5000", "SIH7").contract, spec, both))
+        micro_cd = si("SIL", "1000", "SILH7")
+        micro = U.market_from_details(micro_cd, spec, U.future_base(micro_cd.contract, spec, both))
+        self.assertEqual((big["symbol"], big["contractSize"]), ("SI/USD:USD-270329", 5000.0))
+        self.assertEqual((micro["symbol"], micro["base"], micro["contractSize"]),
+                         ("SIL/USD:USD-270329", "SIL", 1000.0))
+        self.assertEqual(U.databento_symbol(micro), "SILH7")
+        # the spec naming the class names its markets by it, alone in the listing
+        only = CFG.ContractSpec("SI", "COMEX", trading_class="SIL")
+        self.assertEqual(U.future_base(micro_cd.contract, only, {"SIL"}), "SIL")
+        # one class whose name differs (MGC is MGC; a lone class) keeps the symbol
+        self.assertEqual(U.future_base(micro_cd.contract, spec, {"SIL"}), "SI")
+
+    def test_a_future_spec_may_name_its_trading_class(self):
+        spec = CFG.parse_contract({"symbol": "si", "exchange": "COMEX", "trading_class": "sil"})
+        self.assertEqual((spec.sec_type, spec.trading_class), ("FUT", "SIL"))
+        self.assertEqual(spec.as_dict()["trading_class"], "SIL")
+        self.assertNotIn("trading_class", CFG.parse_contract(
+            {"symbol": "MGC", "exchange": "COMEX"}).as_dict())
+        for bad in ({"symbol": "SI", "exchange": "COMEX", "expiries": ["202703"]},
+                    {"symbol": "XAUUSD", "exchange": "SMART", "sec_type": "CMDTY",
+                     "trading_class": "X"}):
+            with self.assertRaises(CFG.ConfigError, msg=bad):
+                CFG.parse_contract(bad)
+
     def test_a_market_carries_its_delivery_month_and_first_delivery_day(self):
         """1OZZ6 is the DECEMBER contract and last trades on 25 Nov: its basis
         follows December, which reaches spot on its first delivery day."""
@@ -1469,6 +1509,75 @@ class QuoteSourceConfigTest(unittest.TestCase):
                 mock.patch.object(DC, "listen_port_of", return_value=5670):
             q = CFG.make_quotes(cfg)
         self.assertEqual((q.port, q.dataset, q.gateway), (5670, "GLBX.MDP3", "databento_cme"))
+
+
+class FuturesOptionTest(unittest.TestCase):
+    """``sec_type: FOP`` (2026-11-24): options on futures, only the named
+    expiries within the strike window; each one a CCXT option market priced
+    from Databento by CME's raw option symbol."""
+
+    def _cd(self, strike=3700.0, right="C", con_id=900001, under=551601999,
+            local="OGG7 C3700"):
+        from ib_async import ContractDetails, FuturesOption
+        c = FuturesOption(symbol="GC", exchange="COMEX", currency="USD", conId=con_id,
+                          lastTradeDateOrContractMonth="20270126", strike=strike, right=right,
+                          multiplier="100", localSymbol=local, tradingClass="OG")
+        cd = ContractDetails(contract=c, minTick=0.1, longName="Gold option",
+                             underConId=under)
+        cd.contractMonth = "202702"
+        return cd
+
+    def test_an_fop_spec_needs_its_expiries(self):
+        spec = CFG.parse_contract({"symbol": "GC", "exchange": "COMEX", "sec_type": "FOP",
+                                   "trading_class": "OG", "expiries": ["20270126"],
+                                   "strike_min": 3000, "strike_max": 4500})
+        self.assertEqual((spec.trading_class, spec.expiries, spec.strike_min, spec.strike_max),
+                         ("OG", ("20270126",), 3000.0, 4500.0))
+        self.assertEqual(spec.as_dict()["expiries"], ["20270126"])
+        for bad in ({}, {"expiries": []}, {"expiries": ["2027-01-26"]},
+                    {"expiries": ["20270126"], "strike_min": 5000, "strike_max": 4000},
+                    {"expiries": ["20270126"], "strike_min": "x"}):
+            with self.assertRaises(CFG.ConfigError, msg=bad):
+                CFG.parse_contract({"symbol": "GC", "exchange": "COMEX", "sec_type": "FOP",
+                                    **bad})
+        with self.assertRaises(CFG.ConfigError):        # option keys on a future
+            CFG.parse_contract({"symbol": "GC", "exchange": "COMEX", "expiries": ["202702"]})
+        self.assertEqual(CFG.parse_contract({"symbol": "GC", "exchange": "COMEX"}).as_dict(),
+                         {"symbol": "GC", "exchange": "COMEX", "currency": "USD",
+                          "sec_type": "FUT"})
+
+    def test_an_option_becomes_a_ccxt_option_market(self):
+        spec = CFG.ContractSpec("GC", "COMEX", sec_type="FOP", trading_class="OG",
+                                expiries=("20270126",))
+        m = U.market_from_option(self._cd(), spec)
+        self.assertEqual(m["symbol"], "GC/USD:USD-270126-3700-C")
+        self.assertTrue(m["option"] and not m["future"])
+        self.assertEqual((m["type"], m["strike"], m["optionType"], m["contractSize"]),
+                         ("option", 3700.0, "call", 100.0))
+        p = U.market_from_option(self._cd(3712.5, "P", 900002, local="OGG7 P3712.5"), spec)
+        self.assertEqual(p["symbol"], "GC/USD:USD-270126-3712.5-P")
+        self.assertEqual(U.databento_symbol(m), "OGG7 C3700")
+        # no CME-shaped localSymbol: class + the option's month + strike
+        odd = U.market_from_option(self._cd(local="GC  FEB27 3700 C"), spec)
+        self.assertEqual(U.databento_symbol(odd), "OGG7 C3700")
+
+    def test_the_strike_window_and_the_underlying(self):
+        spec = CFG.ContractSpec("GC", "COMEX", sec_type="FOP", trading_class="OG",
+                                expiries=("20270126",), strike_min=3600, strike_max=3800)
+        self.assertTrue(U.strike_in(3600, spec) and U.strike_in(3800, spec))
+        self.assertFalse(U.strike_in(3599.9, spec) or U.strike_in(4000, spec))
+        up = U.IbkrUpstream({"main": ACCOUNT_ID}, [spec], network="paper")
+        fut = U.market_from_details(_details(con_id=551601999), CFG.ContractSpec("MGC", "COMEX"))
+        opt = U.market_from_option(self._cd(), spec)
+        up._install([(fut, mock.Mock(conId=551601999)), (opt, mock.Mock(conId=900001))])
+        self.assertEqual(up._markets[opt["symbol"]]["underlying"], fut["symbol"])
+        row = next(r for r in up.market_rows() if r["symbol"] == opt["symbol"])
+        self.assertEqual((row["kind"], row["strike"], row["option_type"], row["underlying"]),
+                         ("option", 3700.0, "call", fut["symbol"]))
+        with mock.patch.object(up, "_im_rate_of") as probe:
+            payload = up.markets(opt["symbol"])
+        probe.assert_not_called()                       # a bought option is paid in full
+        self.assertEqual(payload["markets"][opt["symbol"]]["limits"]["leverage"]["max"], None)
 
 
 if __name__ == "__main__":

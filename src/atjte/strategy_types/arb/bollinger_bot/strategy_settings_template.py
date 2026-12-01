@@ -37,12 +37,27 @@ CLOSE_ONLY = False
 # it fills, until the long is gone. Short side (BB_SHORT): the mirror — SELL
 # at mean + BB_STD_MULT·σ, buy back at mean − BB_EXIT_STD_MULT·σ. On a PERPETUAL the short side is outright; on SPOT it can only sell
 # BASE_INVENTORY_UNITS, so keep MAX_SHORT_UNITS at or below that (0 =
-# long-only).
+# long-only). One band in and one band out: to scale in and out in slices of
+# the cap, run the Bollinger LADDER type (bollinger_ladder_bot) instead.
 BB_PERIOD_MIN = 60           # band window: 60 minutes
 BB_STD_MULT = 1.0            # entry band: buy at mean − this many σ / sell at mean + this many σ
 BB_EXIT_STD_MULT = 1       # exit band: long exits at mean + this many σ / short covers at mean − this many σ
 BB_MIN_STD = None           # floor under σ (spread points; None = off): a quiet window's bands never sit closer
                             # than this many points per σ to the mean (0.35 -> a 1σ band >= 0.35, 2σ >= 0.70)
+# Band window over a closed market. False: data older than the window + 90 min
+# of CLOCK time is dropped, so after a weekend the bands warm up for
+# BB_PERIOD_MIN minutes. True: the window is counted in TRADED time - a gap in
+# the data (the weekend, the daily break) does not age it - and Monday starts
+# from Friday's last window. A single gap over BB_BRIDGE_MAX_GAP_H still restarts it.
+BB_BRIDGE_GAPS = False
+BB_BRIDGE_MAX_GAP_H = 96.0
+# Startup backfill of the 1-min closes: None = the venue gateway's candles;
+# 'databento' = a Databento gateway's FREE 1 m mid bars only (never a paid
+# fetch, no venue fallback) on BB_DATABENTO_PORT, for the market's CME symbol
+# (BB_DATABENTO_SYMBOL overrides it, e.g. 'GCG7').
+BB_BACKFILL_SOURCE = None
+BB_DATABENTO_PORT = 5670
+BB_DATABENTO_SYMBOL = None
 ORDER_SIZE_UNITS = 1.0          # entry AND exit clip (base units); >= one MT5 min lot so every fill can be hedged
 
 # Hard caps on the position (base units), each side: the entry clip is trimmed
@@ -58,16 +73,6 @@ MAX_SHORT_UNITS = 5          # short cap; None = MAX_POSITION_UNITS
 # a discount and spot cannot go negative). A perp needs neither rule: False
 # = enter at mean ± σ·mult wherever the bands sit; True = the spot rules.
 BB_ZERO_RULE = False
-
-# --- σ-ladders (None = the single BB_STD_MULT/BB_EXIT_STD_MULT bands) ---
-# [(cumulative fraction of the cap, σ multiplier), ...] — fractions strictly
-# rising to 1.0, applied to BOTH sides. Entries fill bottom-up (the next
-# slice is only quoted once the previous is full); exits unwind TOP-DOWN.
-# Example: BB_ENTRY_LADDER = [(0.5, 1.0), (1.0, 2.0)] and BB_EXIT_LADDER =
-# [(0.5, 1.0), (1.0, 0.0)] — first half of the cap in at ±1σ / out at ∓1σ,
-# the rest in at ±2σ / out at the mean.
-BB_ENTRY_LADDER = [(0.5, 1.0), (1.0, 2.0)]   # 50% of the cap at 1s, the rest at 2s
-BB_EXIT_LADDER = [(1.0, 0.0)]    # 2s slice out at the mean first, 1s slice out at 1s
 
 # --- Engine overrides (optional) ---
 # Any name from atjte.engines.arb.base_settings redefined here wins for THIS

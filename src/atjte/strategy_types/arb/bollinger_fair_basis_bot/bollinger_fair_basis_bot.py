@@ -38,6 +38,7 @@ import time
 from datetime import date, datetime, timezone
 from typing import Optional
 
+from atjte.engines.common.bollinger_signal import fair_basis, filter_orders     # noqa: E402,F401  (re-exported)
 from atjte.engines.common.delivery import first_delivery_day                    # noqa: E402
 from atjte.engines.common.grid_model import DesiredOrder                       # noqa: E402
 from atjte.engines.arb.arb_bot import _log                                       # noqa: E402
@@ -57,35 +58,6 @@ BB_EXIT_HOLD_DISTANCE = getattr(_S, "BB_EXIT_HOLD_DISTANCE", None)
 CARRY_ANNUAL_PCT = getattr(_S, "CARRY_ANNUAL_PCT", None)
 CONVERGENCE_DATE = getattr(_S, "CONVERGENCE_DATE", None)
 CARRY_OFFSET = float(getattr(_S, "CARRY_OFFSET", 0.0) or 0.0)
-
-
-def fair_basis(ref: float, annual_pct: float, days: float, offset: float = 0.0) -> float:
-    """``offset + ref × annual_pct/100 × days / 365`` (spread points)."""
-    return offset + float(ref) * float(annual_pct) / 100.0 * max(float(days), 0.0) / 365.0
-
-
-def filter_orders(orders: list[DesiredOrder], center: float, spread: Optional[float],
-                  gate: bool, hold_distance,
-                  tolerance: float = 0.0) -> tuple[list[DesiredOrder], bool]:
-    """``(orders kept, exits held)`` — pure. ``gate``: a buy entry only at a
-    level below ``center + tolerance``, a sell entry only above ``center -
-    tolerance`` (spread points; 0 = strictly either side of it).
-    ``hold_distance``: every exit dropped while ``|spread − center|``
-    exceeds it."""
-    tol = max(float(tolerance or 0.0), 0.0)
-    out = []
-    for d in orders:
-        if gate and d.purpose == "entry":
-            if d.side == "buy" and not d.level < center + tol:
-                continue
-            if d.side == "sell" and not d.level > center - tol:
-                continue
-        out.append(d)
-    held = bool(hold_distance and spread is not None
-                and abs(float(spread) - center) > float(hold_distance))
-    if held:
-        out = [d for d in out if d.purpose != "exit"]
-    return out, held
 
 
 class BollingerFairBasisBot(BollingerBot):

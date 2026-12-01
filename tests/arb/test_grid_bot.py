@@ -284,6 +284,24 @@ class GridWiringTest(unittest.TestCase):
         self.assertEqual(bot._level_units(), 121000.0)
         self.assertEqual(bot._extra_state()["grid"]["level_units_day"], "2026-10-20")
 
+    def test_balanced_legs_never_shrink_the_held_level(self):
+        """GRID_LEVEL_HOLD_BAND (2026-12-01): while the venue leg holds
+        35-65 % of the two equities, a cap 10 % lower keeps the day's size;
+        outside the band (or unknown) it shrinks as before."""
+        saved = (grid_bot.GRID_LEVEL_DAILY, grid_bot._day)
+        self.addCleanup(lambda: setattr(grid_bot, "GRID_LEVEL_DAILY", saved[0]))
+        self.addCleanup(lambda: setattr(grid_bot, "_day", saved[1]))
+        grid_bot.GRID_LEVEL_DAILY = True
+        grid_bot._day = lambda: "2026-12-01"
+        bot = self._dyn(363000.0, step=1000.0, min_lot=1000.0)
+        self.assertEqual(bot._level_units(), 121000.0)
+        bot.dyn_cap_detail = {"quoting_equity": 45000.0, "hedging_equity_usd": 55000.0}
+        bot.dyn_cap_units = 320000.0                               # -12 %, balanced 45/55
+        self.assertEqual(bot._level_units(), 121000.0)
+        bot.dyn_cap_detail = {"quoting_equity": 31000.0, "hedging_equity_usd": 69000.0}
+        bot.dyn_cap_units = 319000.0                               # 31/69: out of band
+        self.assertEqual(bot._level_units(), 106000.0)
+
     def test_dynamic_level_follows_every_cap_when_not_daily(self):
         saved = grid_bot.GRID_LEVEL_DAILY
         self.addCleanup(lambda: setattr(grid_bot, "GRID_LEVEL_DAILY", saved))

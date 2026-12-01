@@ -22,9 +22,14 @@ generalised to any pair, and the rules ``bollinger_bot`` has no setting for:
 - No stop-loss, no time stop; the engine's EOD close is off by default
   (``EOD_CLOSE_AT = None`` in the template).
 
-Executed at the market: it needs ``EXECUTION_MODE = 'market'`` (a market
-order on BOTH legs when a rule fires) and refuses to start otherwise. What
-fires a pair is ``BASIS_TRIGGER``:
+Executed at the market (``EXECUTION_MODE = 'market'``: a market order on
+BOTH legs when a rule fires), or as resting post-only MAKER quotes hedged
+at market (``EXECUTION_MODE = 'limit'``, ``BASIS_MODE = 'limit-market'``) —
+these need ``BASIS_TRIGGER = True``: each level is quoted only while the
+basis window is through it and pulled ``BASIS_RELEASE`` back inside, as the
+grid's triggered quotes are. A venue whose connector cannot fill a market
+order at once (Kraken Futures over FIX) runs this way. What fires a pair is
+``BASIS_TRIGGER``:
 
 - **False — the average**: the rules above on X itself (the backtest): a
   pair goes out in the minute X is through a rung (or back at M).
@@ -64,7 +69,7 @@ from atjte.engines.common.grid_model import (                                   
 )
 from atjte.engines.arb import arb_bot as _engine                              # noqa: E402
 from atjte.engines.arb.arb_bot import (                                      # noqa: E402
-    HEDGE_RATIO, POS_EPS, UNIT_LABEL, ArbBot, _log,
+    POS_EPS, UNIT_LABEL, ArbBot, _log,
 )
 import strategy_settings as _S                                      # noqa: E402
 from strategy_settings import (                                     # noqa: E402
@@ -83,6 +88,17 @@ BB_ZERO_RULE = bool(getattr(_S, "BB_ZERO_RULE", True))
 #: how far back the startup backfill reads (minutes): long enough to find a
 #: full window across a weekend or the daily break
 BACKFILL_MIN = int(getattr(_S, "BACKFILL_MIN", 4 * 24 * 60))
+
+
+def _check_execution(market_pair: bool, basis_trigger: bool) -> None:
+    """Market pairs, either trigger; or resting MAKER quotes, which need the
+    live-price trigger: the levels are then the quotes' spread levels and the
+    engine submits each only while the basis window is through it. Without
+    it a limit order would rest at a signal's band all day."""
+    if not market_pair and not basis_trigger:
+        raise RuntimeError("bollinger_smooth runs as market pairs (EXECUTION_MODE = "
+                           "'market') or as maker quotes armed by the basis trigger "
+                           "(EXECUTION_MODE = 'limit' with BASIS_TRIGGER = True)")
 
 
 def _check() -> None:
@@ -105,10 +121,7 @@ def _check() -> None:
         raise RuntimeError("SIGNAL_SMA_MIN must be >= 1 and BB_PERIOD_MIN >= 2")
     if EXIT_HOLD_BEYOND is not None and float(EXIT_HOLD_BEYOND) < 0:
         raise RuntimeError("EXIT_HOLD_BEYOND must be >= 0 or None")
-    if not _engine.MARKET_PAIR:
-        raise RuntimeError("bollinger_smooth is a signal, executed at the market: it needs "
-                           "EXECUTION_MODE = 'market' (in this strategy's settings or the "
-                           "project's)")
+    _check_execution(_engine.MARKET_PAIR, bool(_engine.BASIS_TRIGGER))
 
 
 _check()
@@ -184,7 +197,7 @@ class BollingerSmoothBot(ArbBot):
             prev_m = float(m)
             if frozen or not since <= float(ts) < current:
                 continue
-            out[float(ts)] = float(v) - HEDGE_RATIO * float(m)
+            out[float(ts)] = float(v) - _engine.HEDGE_RATIO * float(m)
         return out
 
     def _backfill_bars(self) -> None:
@@ -198,7 +211,7 @@ class BollingerSmoothBot(ArbBot):
             since = now - BACKFILL_MIN * 60.0
             measured = self._measured_bars(since, current)
             kr, xa = self.history_closes(since, now)
-            closes = {float(ts): kr[ts] - HEDGE_RATIO * xa[ts]
+            closes = {float(ts): kr[ts] - _engine.HEDGE_RATIO * xa[ts]
                       for ts in kr if ts in xa and float(ts) < current}
             filled = sum(1 for ts in closes if ts not in measured)
             closes.update(measured)                    # a measured minute always wins

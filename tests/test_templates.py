@@ -14,11 +14,16 @@ from atjte.literals import read_literals
 
 class TestEngines(unittest.TestCase):
     def test_files_exist_per_engine(self):
-        self.assertEqual(T.ENGINES, ("arb",))
+        self.assertEqual(T.ENGINES, ("arb", "gamma"))
         for eng in T.ENGINES:
             self.assertTrue(T.engine_settings_file(eng).is_file(), eng)
             self.assertTrue(T.project_settings_template(eng).is_file(), eng)
-            self.assertEqual(T.engine_module_name(eng), "atjte.engines.arb.arb_bot")
+        self.assertEqual(T.engine_module_name("arb"), "atjte.engines.arb.arb_bot")
+        self.assertEqual(T.engine_module_name("gamma"), "atjte.engines.gamma.gamma_bot")
+        # the catalogue offers only the engines with a panel dialog
+        self.assertEqual(T.LISTED_ENGINES, ("arb",))
+        self.assertEqual({t["engine"] for t in T.strategy_types().values()}, {"arb"})
+        self.assertIn("gamma_gamma_scalp", T.strategy_types("gamma"))
         with self.assertRaises(ValueError):
             T.engine_dir("futures")
 
@@ -58,7 +63,7 @@ class TestEngines(unittest.TestCase):
 class TestTypes(unittest.TestCase):
     def test_listing(self):
         types = T.strategy_types()
-        self.assertEqual(set(types), {"grid", "grid_futures", "bollinger", "fixed",
+        self.assertEqual(set(types), {"grid", "grid_futures", "grid_futures_spot", "bollinger", "bollinger_ladder", "bollinger_ladder_spot", "fixed",
                                       "fixed_entry_exit", "grid_stock",
                                       "bollinger_fair_basis", "bollinger_smooth"})
         self.assertEqual(types["bollinger_fair_basis"]["label"],

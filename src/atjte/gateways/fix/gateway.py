@@ -1205,7 +1205,11 @@ _OTHER_VENUES = {"ctrader": "atjte.gateways.ctrader.config",
                  "ccxt": "atjte.gateways.ccxt.config",
                  "ibkr": "atjte.gateways.ibkr.config",
                  "mt5": "atjte.gateways.mt5.config",
-                 "databento": "atjte.gateways.databento.config"}
+                 "databento": "atjte.gateways.databento.config",
+                 "sim": "atjte.gateways.sim.config"}
+#: ``--venue`` values that are a CCXT gateway on one exchange (no daemon of
+#: their own): ``atjte-gateway --new NAME --venue okx``
+_CCXT_EXCHANGE_VENUES = ("okx",)
 
 
 def _other_venue(argv: list):
@@ -1216,6 +1220,8 @@ def _other_venue(argv: list):
         v = argv[i + 1] if a == "--venue" and i + 1 < len(argv) else (
             a.split("=", 1)[1] if a.startswith("--venue=") else None)
         if v is not None:
+            if v in _CCXT_EXCHANGE_VENUES:
+                return "ccxt"       # ``--venue okx`` = the CCXT gateway on OKX
             return v if v in _OTHER_VENUES else None
     names = [a for a in argv if not a.startswith("-")]
     if not names:
@@ -1274,6 +1280,9 @@ def main(argv=None) -> int:
     if other == "databento":
         from atjte.gateways.databento.daemon import main as db_main
         return db_main(args_in)
+    if other == "sim":
+        from atjte.gateways.sim.daemon import main as sim_main
+        return sim_main([a for a in args_in if a not in ("--venue", "sim", "--venue=sim")])
     if other == "exante":
         from atjte.gateways.exante.daemon import main as ex_main
         return ex_main(args_in)

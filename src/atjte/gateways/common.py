@@ -15,7 +15,8 @@ import json
 import os
 import threading
 import time
-from typing import Any, Callable, Optional
+from collections import deque
+from typing import Any, Callable, Iterable, Optional
 
 
 #: how often / how long :func:`replace_retrying` tries: 10 x 25 ms
@@ -116,6 +117,66 @@ def book_payload(symbol: str, ob: Any, levels: int = BOOK_LEVELS) -> Optional[di
     if not bids or not asks:
         return None
     return {"symbol": symbol, "bids": bids, "asks": asks, "ts": time.time()}
+
+
+#: the public trades (time & sales) a gateway keeps per symbol: what a bot
+#: attaching gets at once, and what the bot reports
+TAPE_LEN = 100
+
+
+def _print_key(p: dict) -> tuple:
+    """A print's identity: the venue's trade id, else its whole content."""
+    return (p["id"],) if p.get("id") else (p["ts"], p["price"], p["amount"], p["side"])
+
+
+def trades_payload(trades: Any) -> list[dict]:
+    """CCXT public trades as the wire carries them, oldest first:
+    ``{"id", "ts" (s), "price", "amount" (the venue's unit: contracts where
+    it counts them), "side" (the TAKER's: buy = lifted the ask)}``. Rows
+    without a price or size are dropped."""
+    out = []
+    for t in list(trades or []):
+        if not isinstance(t, dict):
+            continue
+        try:
+            price, amount = float(t["price"]), float(t["amount"])
+            ts = float(t.get("timestamp") or 0) / 1000.0 or time.time()
+        except (KeyError, TypeError, ValueError):
+            continue
+        side = str(t.get("side") or "").lower()
+        out.append({"id": str(t["id"]) if t.get("id") is not None else "", "ts": ts,
+                    "price": price, "amount": amount,
+                    "side": side if side in ("buy", "sell") else ""})
+    out.sort(key=lambda p: p["ts"])
+    return out
+
+
+class Tape:
+    """The last :data:`TAPE_LEN` prints, deduplicated (a websocket replays
+    what it already sent after a reconnect, and CCXT's cache may hand the
+    same print twice). Not thread-safe: one per owner, under its lock."""
+
+    def __init__(self, maxlen: int = TAPE_LEN) -> None:
+        self.maxlen = int(maxlen)
+        self._rows = deque(maxlen=self.maxlen)
+        self._keys: set = set()
+
+    def add(self, prints: Iterable[dict]) -> list[dict]:
+        """Keep the new prints; returns those not seen before, oldest first."""
+        new = []
+        for p in sorted(prints or (), key=lambda p: p.get("ts") or 0.0):
+            k = _print_key(p)
+            if k in self._keys:
+                continue
+            if len(self._rows) == self.maxlen:
+                self._keys.discard(_print_key(self._rows[0]))
+            self._rows.append(p)
+            self._keys.add(k)
+            new.append(p)
+        return new
+
+    def rows(self) -> list[dict]:
+        return list(self._rows)
 
 
 class BookThrottle:

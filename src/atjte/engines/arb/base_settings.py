@@ -90,6 +90,29 @@ HEDGE_RATIO_TOLERANCE = 0.10
 # lapses the moment k changes. Written by the panel's "start anyway" box,
 # never needed for a k that matches. PROJECT file only, like HEDGE_RATIO.
 HEDGE_RATIO_OVERRIDE = None
+# The ratio FITTED from the prices instead of typed (a future vs an ETF: MGC
+# vs GLD, whose shares-per-ounce drifts with the fund's fees and its premium).
+# With HEDGE_RATIO_FIT_SYMBOL set — a symbol on the HEDGE gateway priced like
+# the venue (per venue unit: 'XAUUSD' for an ounce future) — k is the linear
+# regression of that symbol's closes on SYMBOL_MT5's, THROUGH THE ORIGIN
+# (k = Σxy / Σx²: no intercept, so a new fit moves the spread by Δk × the
+# hedge price — cents a day — never by the slope/intercept trade-off an
+# intercept brings on a narrow price range). Both from the hedge gateway's
+# bars (HEDGE_RATIO_FIT_TIMEFRAME, the last HEDGE_RATIO_FIT_DAYS days, joined
+# by bar time). Fitted at start (a fit of the same UTC day is reused from
+# ratio_fit.json) and again each day at HEDGE_RATIO_FIT_UTC; a new k re-sizes
+# the hedge at the next parity check, like an FX re-size. No fit at start =
+# the bot refuses to start; a failed daily fit keeps the last k. A fit
+# further than HEDGE_RATIO_FIT_MAX_CHANGE from the running k is NOT taken (a
+# bad bar, a split): the bot logs it and keeps its k. HEDGE_RATIO stays the
+# operator's expected k, and the HEDGE_RATIO_TOLERANCE guard checks the
+# fitted one. PROJECT file only, like HEDGE_RATIO. None = off (k = HEDGE_RATIO).
+HEDGE_RATIO_FIT_SYMBOL = None
+HEDGE_RATIO_FIT_DAYS = 30
+HEDGE_RATIO_FIT_TIMEFRAME = 'H1'
+HEDGE_RATIO_FIT_UTC = '21:15'        # HH:MM UTC, after the US cash close
+HEDGE_RATIO_FIT_MAX_CHANGE = 0.02    # a fraction of k
+HEDGE_RATIO_FIT_MIN_BARS = 50        # fewer joined bars = no fit
 # --- Quote currency: legs priced in DIFFERENT currencies ---------------------
 # Hyperliquid xyz:JP225 is priced in USD (1 point = $1 a contract), the
 # broker's JP225 in JPY (1 point = JPY 1 a unit): the same NUMBER, so the
@@ -114,6 +137,19 @@ BASE_INVENTORY_UNITS = 0.0
 # manual holding the bot must ignore entirely): excluded from the position
 # the bot quotes around and reconciles, on top of BASE_INVENTORY_UNITS.
 POSITION_BASE_UNITS = 0.0
+# SPOT ONLY, with DYNAMIC_ALLOCATION on — "Base inventory %" (2026-12-01):
+# the base inventory is not BASE_INVENTORY_UNITS but this % of the account's
+# value in base units, V = base held + quote held / mid (50 = flat is an even
+# split between the two currencies). Taken at EVERY START from the account
+# as it is (before the startup hedge check: a deposit or withdrawal made
+# with the bot stopped is hedged there, once) and at each risk-day roll,
+# then HELD in between (a running bot never re-sizes on a balance change).
+# Recorded in inventory_state.json. The caps replace the
+# fixed MAX_* ones: short = the inventory x ALLOCATION_PCT / 100 (a short
+# sells the base held), long = (V - the inventory) x ALLOCATION_PCT / 100
+# (a long spends the quote). With dynamic allocation off: the typed
+# BASE_INVENTORY_UNITS and the fixed caps; None = the typed value always.
+BASE_INVENTORY_PCT = 50.0
 
 # --- The gateways: how this bot reaches every platform ----------------------
 # A bot holds NO venue key and NO terminal login, and opens no venue or
@@ -175,6 +211,25 @@ TICK_INTERVAL_S = 2.0        # slow housekeeping (polls, reconcile, margin, stat
 # re-reads it on change, every couple of seconds). 1 s = live; the write is
 # compact JSON, ~170 KB for three hours of samples.
 SAMPLES_PERSIST_S = 1.0
+# Spread SAMPLE filter: what the RECORDED spread keeps out — the 1 s samples
+# (spread_1s.json: the chart, the Bollinger bands), a Bollinger strategy's
+# 1-min closes and the report's 1 m bars. It never touches the live spread
+# the quotes are priced off. Each is off at None / 0.
+# - LEG_FRESH_S: a sample only while BOTH legs ticked within this many
+#   seconds. At a close one leg freezes while the other still moves (the CME
+#   17:00 ET close: GC printed a closing mid against a frozen XAUUSD — a
+#   +14 spike, 2026-11-19), and a frozen leg is carried into the bars.
+#   Off, a closed market's bars carry the last prices forward.
+# - REOPEN_S: no sample for this long after the MT5 quote starts moving
+#   again (the first prints of a reopen: one leg updates before the other).
+# - SPIKE_MAX (spread points): a sample further than this from the median of
+#   the last SPREAD_SPIKE_WINDOW kept samples is dropped — unless the move
+#   lasts SPREAD_SPIKE_CONFIRM_S, which makes it a new level, kept from then.
+SPREAD_SAMPLE_LEG_FRESH_S = None
+SPREAD_SAMPLE_REOPEN_S = None
+SPREAD_SPIKE_MAX = None
+SPREAD_SPIKE_WINDOW = 60          # kept 1 s samples the median is taken over
+SPREAD_SPIKE_CONFIRM_S = 30.0
 QUOTE_REFRESH_INTERVAL_S = 0.1  # fallback pass cadence in a quiet market (s)
 QUOTE_THROTTLE_S = 0.05         # min spacing between event-driven passes (s)
 MT5_TICK_POLL_S = 0.01          # MT5 tick poll between events (s, local IPC)
@@ -186,6 +241,19 @@ MT5_TICK_POLL_S = 0.01          # MT5 tick poll between events (s, local IPC)
 # not (Kraken Futures: cancel + place, the quote briefly off the book) --
 # size ORDER_OPS_PER_S below, and a gateway's ops_per_s, for the tick rate.
 REQUOTE_MIN_MOVE = 0.25
+# Amends sent WITHOUT waiting for the venue's reply (2026-11-30, OKX: each
+# amend took ~345 ms there and back, and nothing else went out meanwhile, so
+# a quote ran up to two round trips behind the reference and was picked off).
+# The reply is applied when it arrives: the order's confirmed price moves only
+# on the venue's OK, a refusal leaves it where it was, "gone" settles it, and
+# a reply for an order already settled is dropped. At most AMEND_MAX_INFLIGHT
+# amends per order wait for a reply at once; the next re-price waits for one to
+# come back. A venue whose amend REPLACES the order (Hyperliquid: a new id) is
+# held to ONE in flight per order: the replacement rests only the unfilled
+# part, a fill under the new id is held until the reply names it, and a
+# replacement of an order settled meanwhile is cancelled at once.
+AMEND_NONBLOCKING = False
+AMEND_MAX_INFLIGHT = 2
 ORDER_OPS_BURST = 10.0       # token bucket: max burst of order API calls
 # sustained order-call rate (amend=1, cancel/replace=2). None = by venue:
 # 20/s on IBKR and on a Kraken FIX gateway, 10/s elsewhere; a number wins.
@@ -299,6 +367,16 @@ HEDGE_MODE = 'event'
 # Dry run (LIVE_TRADING = False) PAPER-TRADES: each fire is simulated at both
 # legs' touch, the paper position drives the grid, and every paper pair is
 # logged and appended to report/paper_trades.jsonl.
+# 'ioc' (2026-11-30) rests nothing either: when an order's basis trigger
+# arms, the bot sends an IOC LIMIT at the level's OWN price (k x hedge bid +
+# level for a buy) for what the level still needs. It takes every depth of
+# the book at that price or better, never past it, and the venue cancels the
+# rest. Nothing is hedged at the fire: each fill reaches the event hedger
+# from the fills stream, like a resting order's (a hedge with a big minimum
+# - one SIL contract - carries fills until HEDGE_THRESHOLD_UNITS is owed).
+# A level fires again only once its last IOC is settled and the trigger
+# re-arms. Needs a gateway that sends IOC (Hyperliquid, the CCXT gateway).
+# A dry run paper-trades the book's depth at the level price or better.
 EXECUTION_MODE = 'limit'
 
 # --- End-of-day close (EXECUTION_MODE 'market'; None = off) ---
@@ -509,6 +587,15 @@ REF_SYMBOL = 'XAUUSD/USD'
 REF_OFFSET_WINDOW_S = 300.0
 REF_OFFSET_MIN_S = 60.0
 REF_STALE_S = 30.0
+# 'databento' (2026-12-01): the quotes are priced off a DATABENTO gateway's
+# quote of REF_SYMBOL (a CME contract, e.g. '6EH7'), on any Quote exchange,
+# through a read-only lease on that gateway (REF_GATEWAY_PORT; the bot reads
+# only its loopback token, db_gateway_token). The same offset, warm-up and
+# staleness rules as 'ibkr'; the offset also absorbs a future's carry.
+# REF_INVERSE = True prices off 1 / the quote, bid and ask swapped (CME's
+# euro future is USD per EUR; OKX's USDC/EUR is EUR per USD).
+REF_GATEWAY_PORT = 5670
+REF_INVERSE = False
 
 # --- Spread entry window (absolute; None on an edge = that edge open) ---
 # NEW entries on BOTH sides rest only while the live mid-spread (venue mid −
@@ -571,6 +658,26 @@ MARGIN_MODE = "isolated"         # "isolated" | "cross"
 DYNAMIC_ALLOCATION = False       # True = the dynamic caps below are in force
 ALLOCATION_PCT = None            # e.g. 25 = a quarter of the smaller account
 ALLOCATION_REFRESH_S = 60.0
+# The ACCOUNT-WIDE ceiling, as a % of the QUOTING venue account's margin
+# equity. ALLOCATION_PCT is per STRATEGY and each bot computes it in its own
+# process from the same equity figures, knowing nothing of the others: four
+# strategies at 70% each are entitled to 280% of the account, and nothing
+# summed them (measured 2026-12-01: 290% allocated across four bots, the
+# Hyperliquid account 92% margin-utilised). This caps the TOTAL.
+#
+# An ENTRY GATE, not a smaller allowance: before each entry the bot reads the
+# account's margin ALREADY IN USE by every strategy on it (the quoting venue's
+# own account-wide figure, so no cross-process coordination) and the entry is
+# NOT SENT when
+#
+#   margin in use + this entry's margin (size x price / LEVERAGE)
+#       > min(quoting equity, hedging equity USD) x ACCOUNT_ALLOCATION_PCT/100
+#
+# An entry that fits goes out whole; nothing is resized. Exits always run and
+# an open position is never force-reduced. Independent of DYNAMIC_ALLOCATION.
+# A figure the venues do not report leaves it unenforced (logged once).
+# None = off. 100 = the account may be fully used but not over-used.
+ACCOUNT_ALLOCATION_PCT = 100.0
 
 # --- Session / staleness gate ---
 # A CFD stops ticking when its market is closed (nights/weekends). If the
@@ -655,6 +762,14 @@ MARGIN_REJECT_PAUSE_S = 60.0
 # Manual master switch: True = the bot only reduces existing exposure. Flip
 # it in a strategy's own settings file to wind that strategy down.
 CLOSE_ONLY = False
+# Fee guard (2026-12-01): True = the first Quote-exchange fill that carries a
+# FEE (any amount above 0, maker or taker) turns the bot close-only — it
+# writes close_only.signal with the fill and the fee as the reason: no new
+# entries, exits / hedging / reconcile go on, and it holds across restarts
+# until the file is deleted (the panel shows it). For a pair traded only
+# while it is fee-free (OKX USDC/EUR maker). A rebate (fee below 0) is not a
+# commission and passes. False = off.
+CLOSE_ONLY_ON_VENUE_FEE = False
 
 # --- Daily limits (sticky for the rest of the day; None/0 = off) ---
 # REQUIRED for a LIVE start (2026-10-19): the max daily loss and a volume cap
@@ -739,6 +854,15 @@ SESSION_THU = None
 SESSION_FRI = None
 SESSION_SAT = None
 SESSION_SUN = None
+#    SESSION_EXITS_OUTSIDE — outside the sessions above the bot is CLOSE-ONLY
+#    instead of quiet: its exits keep resting (and fill, and are hedged), no
+#    entry is placed. True = whenever outside the sessions; a string of
+#    ranges "HH:MM-HH:MM, ..." = only then, Monday to Friday, in BLACKOUT_TZ
+#    — the hours the HEDGE can still trade (GLD's extended hours with
+#    outside-RTH limit hedges: '04:05-19:55' New York). Outside them it is
+#    quiet as before. Every other blackout (a daily break, an event, a
+#    holiday, a market open) still takes every quote down.
+SESSION_EXITS_OUTSIDE = False
 # 5) HOLIDAYS — dates the market is closed, in BLACKOUT_TZ: "YYYY-MM-DD"
 #    (the whole day) or "YYYY-MM-DD HH:MM-HH:MM" (those hours), optionally
 #    as (…, "label"): [("2026-12-25", "Christmas"), "2026-12-24 18:00-24:00"]

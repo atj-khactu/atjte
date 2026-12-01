@@ -26,6 +26,8 @@ workspace's ``env/.env``: the gateway's keys are the gateway's). Account
     coinbase_key = ...                 # kraken: kraken_apikey / kraken_secret
     coinbase_secret = ...              # krakenfutures: kraken_fut_key / kraken_fut_secret
     coinbase_password = ...            # only where the venue has a passphrase
+                                       # (okx: okx_key / okx_secret / okx_password,
+                                       # the passphrase REQUIRED)
     coinbase_key_sub1 = ...            # account "sub1"
     ccxt_gateway_token = ...           # the loopback handshake secret
 
@@ -58,13 +60,20 @@ PORT_RANGE = range(5650, 5660)
 TOKEN_NAME = "ccxt_gateway_token"
 MAIN = "main"
 ORDER_TRANSPORTS = ("auto", "ws", "rest")
+#: exchanges whose key is unusable without its passphrase: a gateway on one is
+#: not complete until ``<id>_password`` is set (Coinbase's passphrase is
+#: optional — its Advanced Trade keys have none)
+PASSWORD_REQUIRED = ("okx",)
+#: a new gateway's CCXT ``defaultType`` per exchange (OKX: its swaps, the
+#: only markets the gateway loads there — :data:`atjte.venues.OKX_MARKETS`)
+DEFAULT_TYPES = {"okx": "swap"}
 #: the venues with a gateway of their own: a CCXT gateway refuses them
 OWN_GATEWAY = {"hyperliquid": "--venue hyperliquid", "lighter": "--venue lighter"}
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 _KNOWN = {"name", "venue", "exchange", "listen_port", "accounts", "order_transport",
           "default_type", "msgs_per_min", "max_inflight", "account_dms_s", "clients",
-          "_comment"}
+          "region", "_comment"}
 _KNOWN |= _A.KEYS       # publish_accounts, accounts_every_s
 
 
@@ -85,12 +94,27 @@ class GatewayConfig:
     max_inflight: int = 40
     account_dms_s: float = 60.0
     clients: list = field(default_factory=list)
+    #: OKX: the legal entity whose API host the keys belong to — global
+    #: (www.okx.com), eea (eea.okx.com) or us (us.okx.com);
+    #: atjte.venues.OKX_REGIONS. "" elsewhere
+    region: str = ""
     #: account_state.json (:mod:`atjte.gateways.accounts`)
     publish_accounts: bool = True
     accounts_every_s: float = _A.EVERY_S
     #: account -> {"apiKey", "secret", "password"} (never logged)
     keys: dict = field(default_factory=dict)
     token: str = ""
+
+    @property
+    def hostname(self) -> str:
+        """The REST host the keys live on: the OKX region's, "" (CCXT's own)
+        for any other exchange."""
+        return _venues.okx_hostname(self.region) if self.exchange == "okx" else ""
+
+    @property
+    def needs_password(self) -> bool:
+        """The exchange signs with a passphrase as well (OKX)."""
+        return self.exchange in PASSWORD_REQUIRED
 
     def key_names_for(self, account: str) -> tuple[str, str, str]:
         return key_names(self.exchange, "" if account == MAIN else account)
@@ -100,11 +124,13 @@ class GatewayConfig:
         out = []
         for a in self.accounts:
             k = self.keys.get(a) or {}
-            kn, sn, _pn = self.key_names_for(a)
+            kn, sn, pn = self.key_names_for(a)
             if not k.get("apiKey"):
                 out.append(kn)
             if not k.get("secret"):
                 out.append(sn)
+            if self.needs_password and not k.get("password"):
+                out.append(pn)
         return out
 
     @property
@@ -119,6 +145,8 @@ class GatewayConfig:
         return {"name": self.name, "venue": "ccxt", "exchange": self.exchange,
                 "listen_port": self.listen_port, "accounts": list(self.accounts),
                 "order_transport": self.order_transport,
+                **({"region": self.region or "global", "host": self.hostname}
+                   if self.exchange == "okx" else {}),
                 "complete": self.complete, "missing": self.missing,
                 "token_set": bool(self.token), "clients_allowed": list(self.clients),
                 "msgs_per_min": self.msgs_per_min, "account_dms_s": self.account_dms_s}
@@ -194,6 +222,13 @@ def load(name_or_path: str, env_file: Optional[Path] = None) -> GatewayConfig:
         max_inflight=int(raw.get("max_inflight") or 40),
         account_dms_s=float(raw.get("account_dms_s", 60.0)),
         clients=[str(c) for c in (raw.get("clients") or [])])
+    if raw.get("region") not in (None, ""):
+        if exchange != "okx":
+            raise ConfigError(f"{CONFIG_NAME}: region is an OKX setting")
+        try:
+            cfg.region = _venues.okx_region(str(raw["region"]))
+        except ValueError as e:
+            raise ConfigError(f"{CONFIG_NAME}: {e}") from None
     cfg.publish_accounts, cfg.accounts_every_s = _A.settings(raw, ConfigError)
     envp = Path(env_file) if env_file else d / ENV_NAME
     try:
@@ -232,9 +267,16 @@ def scaffold(name: str, exchange: str) -> Path:
     p = d / CONFIG_NAME
     raw = json.loads(p.read_text(encoding="utf-8"))
     raw.update({"name": name, "exchange": exchange, "listen_port": port})
+    if DEFAULT_TYPES.get(exchange):
+        raw["default_type"] = DEFAULT_TYPES[exchange]
     p.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
     kn, sn, pn = key_names(exchange)
     ex = d / "gateway.env.example"
-    ex.write_text(ex.read_text(encoding="utf-8").replace("{key}", kn)
-                  .replace("{secret}", sn).replace("{password}", pn), encoding="utf-8")
+    text = ex.read_text(encoding="utf-8")
+    if exchange in PASSWORD_REQUIRED:
+        text = (text.replace("# Only where the exchange has a passphrase:",
+                             "# The key's passphrase (required on this exchange):")
+                .replace("# {password} =", "{password} ="))
+    ex.write_text(text.replace("{key}", kn).replace("{secret}", sn)
+                  .replace("{password}", pn), encoding="utf-8")
     return d

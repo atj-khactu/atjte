@@ -57,6 +57,7 @@ class CCXTClient(UniversalClient):
         self.name = self.exchange_id
         self.quote_currency = quote_currency
         self._creds = {"apiKey": api_key, "secret": api_secret}
+        self._hostname = ""
         if password:
             self._creds["password"] = password
         self._options = dict(options or {})
@@ -65,6 +66,9 @@ class CCXTClient(UniversalClient):
                 self._options.update(v)
             elif k in ("privateKey", "walletAddress", "uid", "token") and v:
                 self._creds[k] = v
+            elif k == "hostname" and v:
+                # a venue with several API hosts (OKX: one per legal entity)
+                self._hostname = str(v)
         self._nonce = nonce
         self._x: Optional[ccxt.Exchange] = None
 
@@ -77,6 +81,8 @@ class CCXTClient(UniversalClient):
         them once for every account it serves)."""
         cls = getattr(ccxt, self.exchange_id)
         cfg: dict[str, Any] = {"enableRateLimit": True, **self._creds}
+        if self._hostname:
+            cfg["hostname"] = self._hostname
         if self._options:
             cfg["options"] = self._options
         self._x = cls(cfg)

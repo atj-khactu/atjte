@@ -83,3 +83,49 @@ def describe(k, implied_k: Optional[float]) -> str:
         return f"k {float(k):g} (no prices to compare)"
     return (f"k {float(k):g} vs implied {implied_k:.4g} "
             f"({deviation(k, implied_k) * 100:+.1f}%)")
+
+
+# ── the FITTED ratio (HEDGE_RATIO_FIT_SYMBOL) ────────────────────────────────
+def _closes(bars) -> dict:
+    """``{bar time: close}`` of MT5-shaped bars (``time`` in s, ``close``),
+    keeping only finite, positive closes."""
+    out = {}
+    for b in bars or ():
+        try:
+            t, c = int(b["time"]), float(b["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(c) and c > 0:
+            out[t] = c
+    return out
+
+
+def fit_through_origin(y_bars, x_bars, min_points: int = 2) -> Optional[dict]:
+    """The least-squares k in ``y ≈ k × x`` over the bars both series have
+    (joined by bar time): ``k = Σxy / Σx²``. Returns ``{"k", "n", "rmse",
+    "rel_rmse", "first", "last"}`` (rmse in y's units, rel_rmse = rmse / mean
+    y, first / last the joined bar times), or None with fewer than
+    ``min_points`` joined bars."""
+    ys, xs = _closes(y_bars), _closes(x_bars)
+    ts = sorted(set(ys) & set(xs))
+    if len(ts) < max(2, int(min_points)):
+        return None
+    sxy = sum(ys[t] * xs[t] for t in ts)
+    sxx = sum(xs[t] * xs[t] for t in ts)
+    if not sxx > 0:
+        return None
+    k = sxy / sxx
+    sse = sum((ys[t] - k * xs[t]) ** 2 for t in ts)
+    rmse = math.sqrt(sse / len(ts))
+    mean_y = sum(ys[t] for t in ts) / len(ts)
+    return {"k": k, "n": len(ts), "rmse": rmse,
+            "rel_rmse": rmse / mean_y if mean_y > 0 else None,
+            "first": ts[0], "last": ts[-1]}
+
+
+def fit_change_ok(new_k: float, old_k: float, max_change: Optional[float]) -> bool:
+    """True when a new fit is within ``max_change`` (a fraction) of the
+    running k — or the check is off (None / 0)."""
+    if not max_change:
+        return True
+    return abs(float(new_k) / float(old_k) - 1.0) <= float(max_change)

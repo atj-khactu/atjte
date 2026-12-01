@@ -26,7 +26,11 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
-ENGINES = ("arb",)
+ENGINES = ("arb", "gamma")
+#: the engines whose types the control panel's catalogue ("+ New strategy")
+#: offers when no engine is named: the gamma engine runs, but has no panel
+#: dialog or strategy page yet (2026-11-24, phase 1)
+LISTED_ENGINES = ("arb",)
 #: ``ENGINE`` literals older projects carry, each read as the one engine.
 #: ``perp`` / ``spot`` were the Kraken Futures / Kraken engines (merged into
 #: one on 2026-09-13; the literal still names the exchange such a project
@@ -35,14 +39,17 @@ ENGINES = ("arb",)
 #: them to ``arb``.
 LEGACY_ENGINES = {"perp": "arb", "spot": "arb", "ccxt": "arb"}
 #: the engine module (the bot base class lives there) per engine
-ENGINE_MODULES = {"arb": "atjte.engines.arb.arb_bot"}
+ENGINE_MODULES = {"arb": "atjte.engines.arb.arb_bot",
+                  "gamma": "atjte.engines.gamma.gamma_bot"}
 #: what each engine trades — the crypto leg's exchange(s) (CCXT ids; None =
 #: any exchange in :mod:`atjte.venues`)
-ENGINE_VENUES = {"arb": None}
+ENGINE_VENUES = {"arb": None, "gamma": ("ibkr",)}
 #: the project IDENTITY per engine — the settings with no engine default,
 #: written into ``project_settings.py`` by whoever makes a project (the
 #: exchange, the crypto-leg symbol, the MT5 symbol, the hedge magic)
-IDENTITY_NAMES = {"arb": ("EXCHANGE_ID", "SYMBOL_VENUE", "SYMBOL_MT5", "MT5_MAGIC")}
+IDENTITY_NAMES = {"arb": ("EXCHANGE_ID", "SYMBOL_VENUE", "SYMBOL_MT5", "MT5_MAGIC"),
+                  "gamma": ("EXCHANGE_ID", "SIGNAL_SYMBOL", "OPTION_PREFIX", "SYMBOL_MT5",
+                            "MT5_MAGIC")}
 #: the engine whose types get the bare key (``grid``); any other would be
 #: prefixed (``<engine>_grid``) — the control panel's generator convention
 GENERATOR_ENGINE = "arb"
@@ -64,10 +71,22 @@ _TYPE_LABELS: dict[str, tuple[str, str]] = {
                    "The grid whose center follows a dated future's fair basis — "
                    "reference price × cost of carry (%/day) × days to expiry — "
                    "recomputed once a day; for a listed future (IBKR) against a "
-                   "spot CFD."),
+                   "spot CFD. Perpetuals and dated futures only."),
+    "grid_futures_spot": ("Grid-futures spot",
+                          "The grid-futures grid on a SPOT pair: entries sized to the "
+                          "free balance it spends, the carry off unless set (a spot "
+                          "pair has no expiry). Spot pairs only."),
+    "bollinger_ladder_spot": ("Bollinger ladder spot",
+                              "The Bollinger ladder on a SPOT pair: long only, entries "
+                              "sized to the free balance they spend. Spot pairs only."),
     "bollinger": ("Bollinger bands",
                   "Quotes off the rolling mean ± kσ of the spread, so the bands "
-                  "widen and narrow with the spread's own volatility."),
+                  "widen and narrow with the spread's own volatility: one entry "
+                  "band and one exit band, one clip at a time."),
+    "bollinger_ladder": ("Bollinger ladder",
+                         "The Bollinger bands in slices of the position cap: an entry "
+                         "ladder scales in at deeper σ levels (half the cap at 1σ, "
+                         "the rest at 2σ), an exit ladder scales out."),
     "bollinger_fair_basis": ("Bollinger Ladder - Fair Basis Filter",
                              "The Bollinger ladder kept on the right side of a dated future's fair basis (reference x cost of carry x days to convergence): longs enter only below it, shorts only above it, and exits wait while the spread is far from it."),
     "bollinger_smooth": ("Bollinger smooth (ladder)",
@@ -196,7 +215,7 @@ def strategy_types(engine: Optional[str] = None,
     other. *engine* narrows the result to one engine."""
     engine = None if engine is None else _check_engine(engine)
     out: dict[str, dict] = {}
-    for eng in ENGINES:
+    for eng in (ENGINES if engine is not None else LISTED_ENGINES):
         if engine is not None and eng != engine:
             continue
         try:

@@ -341,6 +341,32 @@ class EventHedgerTest(unittest.TestCase):
         self.assertAlmostEqual(h.residue_units, 0.0)
         self.assertAlmostEqual(h.credit_units, 0.0)
 
+    def test_a_reversed_reconciler_fix_cancels_its_credit(self):
+        """2026-11-23 16:07, XAUUSD247 (1 oz = 0.01 lot): the reconciler sold
+        0.01 lot on a stale read (fix 1, credit -1), then bought it back
+        (fix 2). Kept as a +1 credit, the reversal swallowed the next exit
+        fill's hedge and fix 3 halted the bot. The two now cancel, and the
+        next fill is hedged as any other."""
+        mt5 = FakeMt5()
+        h, _r, failures, logs = self.hedger(mt5)
+        h.parity_sent(-1.0, "reconcile hedge")          # fix 1: a sell nothing owed
+        self.assertTrue(wait_for(lambda: h.counters["parity_sent"] == 1))
+        self.assertAlmostEqual(h.credit_units, -1.0)
+        h.parity_sent(+1.0, "reconcile hedge")          # fix 2: bought back
+        self.assertTrue(wait_for(lambda: h.counters["parity_sent"] == 2))
+        self.assertAlmostEqual(h.credit_units, 0.0)     # cancelled, not +1 ahead
+        self.assertAlmostEqual(h.residue_units, 0.0)
+        h.submit(fill("exit", "sell", 1.0))             # the next exit: MT5 buys 0.01
+        self.assertTrue(wait_for(lambda: mt5.orders))
+        self.assertEqual(mt5.orders, [(OrderSide.BUY, 0.01)])
+        self.assertFalse(any("already sent by a parity hedge" in l for l in logs), logs)
+        # a reversal larger than the credit leaves the rest as a credit its way
+        h.parity_sent(-1.0, "reconcile hedge")
+        h.parity_sent(+3.0, "reconcile hedge")
+        self.assertTrue(wait_for(lambda: h.counters["parity_sent"] == 4))
+        self.assertAlmostEqual(h.credit_units, 2.0)
+        self.assertEqual(failures, [])
+
     def test_dry_run_sends_nothing_but_says_what_it_would(self):
         mt5 = FakeMt5()
         h, results, _f, logs = self.hedger(mt5, live=False)

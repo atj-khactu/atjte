@@ -27,6 +27,11 @@ The spread (crypto mid − MT5 mid, USD per base unit) is summarised by a
 - **Zero rule** (``BB_ZERO_RULE``): "buy only below 0 / sell only above 0" —
   the rule a spot bot needs when the venue structurally trades at a
   discount. Off by default: quote around the mean wherever it sits.
+- **Ladders**: this type is the two single bands. The σ-LADDERS are the
+  Bollinger ladder type (``bollinger_ladder_bot``, 2026-11-26), which runs
+  this same class. A file written before the split may still set
+  ``BB_ENTRY_LADDER`` / ``BB_EXIT_LADDER``: it keeps running them unchanged
+  (the panel shows that strategy as a Bollinger ladder).
 - Band levels re-price every fast pass, so the resting quotes chase the
   bands through the same amend machinery and ops token bucket.
 - **Submission** (``BASIS_TRIGGER``, engine feature): when on, orders are
@@ -51,7 +56,17 @@ Band inputs, in preference order:
 Either way, samples/closes that have aged out of the window (plus grace) are
 ignored. The grace is sized ABOVE the ~1 h daily MT5 maintenance break
 but far below the weekend gap, after which the window rebuilds from live
-samples rather than mixing Friday's prices into Monday's bands.
+samples rather than mixing Friday's prices into Monday's bands — unless
+``BB_BRIDGE_GAPS``: the window is then counted in TRADED time, a gap in the
+data (a weekend, the daily break; up to ``BB_BRIDGE_MAX_GAP_H``) does not
+age it, and Monday's bands start from Friday's last window.
+
+``BB_BACKFILL_SOURCE = 'databento'``: the startup backfill of the venue
+leg's 1-min closes comes from a Databento gateway's free 1 m MID bars
+(``BB_DATABENTO_PORT``, the market's CME symbol or ``BB_DATABENTO_SYMBOL``;
+never a paid fetch), never the venue gateway's candles. With the engine's
+``SPREAD_SPIKE_MAX`` set, a backfilled close that far from its neighbours'
+median is left out.
 
 Shares the position and the MT5 hedge book (``MT5_MAGIC``) with every
 sibling under ``strategies/``: **run ONE bot at a time** — the engine refuses
@@ -77,16 +92,25 @@ from atjte.engines.common.grid_model import (                                   
     DesiredOrder, bollinger_ladder_orders, bollinger_short_ladder_orders,
     bollinger_two_sided,
 )
+from atjte.engines.arb import arb_bot as _engine                              # noqa: E402
+from atjte.engines.common.spread_filter import bridged_cutoff, drop_spikes      # noqa: E402
 from atjte.engines.arb.arb_bot import (                                      # noqa: E402
-    HEDGE_RATIO, POS_EPS, SYMBOL_MT5, SYMBOL_VENUE, UNIT_LABEL, ArbBot, _log,
+    POS_EPS, SYMBOL_MT5, SYMBOL_VENUE, UNIT_LABEL, ArbBot, _log,
 )
 import strategy_settings as _S                                      # noqa: E402
 from strategy_settings import (                                     # noqa: E402
-    BB_EXIT_STD_MULT, BB_PERIOD_MIN, BB_STD_MULT, MAX_POSITION_UNITS, ORDER_SIZE_UNITS,
+    BB_PERIOD_MIN, MAX_POSITION_UNITS, ORDER_SIZE_UNITS,
 )
 
-# Optional σ-ladders (defensive: settings files written before this feature
-# simply run the single-band behaviour). [(cum_fraction_of_cap, σ_mult), ...]
+# The single bands. A Bollinger LADDER file names no band (its ladders
+# replace both), so they are optional here: 1σ when unset, never read while
+# both ladders are set.
+BB_STD_MULT = float(getattr(_S, "BB_STD_MULT", 1.0))
+BB_EXIT_STD_MULT = float(getattr(_S, "BB_EXIT_STD_MULT", 1.0))
+
+# The σ-ladders: the Bollinger ladder type's (bollinger_ladder_bot); a
+# bands file written before the split may set them too, and keeps running
+# them. [(cum_fraction_of_cap, σ_mult), ...]
 # with fractions strictly rising to 1.0 — see grid_model.bollinger_ladder_orders.
 BB_ENTRY_LADDER = getattr(_S, "BB_ENTRY_LADDER", None)
 BB_EXIT_LADDER = getattr(_S, "BB_EXIT_LADDER", None)
@@ -131,6 +155,10 @@ if BB_ENTRY_LADDER is not None or BB_EXIT_LADDER is not None:
         if _lad is not None:
             _check_ladder(_nm, _lad)
 
+def _laddered() -> bool:
+    """A ladder replaces the single bands (read at call time: tests patch)."""
+    return BB_ENTRY_LADDER is not None or BB_EXIT_LADDER is not None
+
 BAR_GRACE_MIN = 90   # samples/closes older than BB_PERIOD_MIN + this many
                      # minutes no longer count toward the bands. Must exceed
                      # the ~64 min daily MT5 maintenance break yet stay
@@ -138,10 +166,31 @@ BAR_GRACE_MIN = 90   # samples/closes older than BB_PERIOD_MIN + this many
 
 SAMPLES_PER_WINDOW = BB_PERIOD_MIN * 60   # full band window in 1 s samples
 
+# Traded-time window: a gap in the data longer than BRIDGE_GAP_S (the market
+# closed, a feed outage) does not count toward the window's age; a single
+# gap longer than BB_BRIDGE_MAX_GAP_H still restarts it.
+BB_BRIDGE_GAPS = bool(getattr(_S, "BB_BRIDGE_GAPS", False))
+BB_BRIDGE_MAX_GAP_H = float(getattr(_S, "BB_BRIDGE_MAX_GAP_H", 96.0) or 96.0)
+BRIDGE_GAP_S = 300.0
+# Where the startup backfill's venue closes come from: None = the venue
+# gateway's candles (history_closes); 'databento' = a Databento gateway's
+# free 1 m mid bars only (no paid fetch, no venue fallback)
+BB_BACKFILL_SOURCE = (str(getattr(_S, "BB_BACKFILL_SOURCE", None) or "").strip().lower()
+                      or None)
+if BB_BACKFILL_SOURCE not in (None, "databento"):
+    raise RuntimeError(f"BB_BACKFILL_SOURCE must be None or 'databento', "
+                       f"not {BB_BACKFILL_SOURCE!r}")
+BB_DATABENTO_PORT = int(getattr(_S, "BB_DATABENTO_PORT", 5670) or 5670)
+BB_DATABENTO_SYMBOL = getattr(_S, "BB_DATABENTO_SYMBOL", None)
+
 
 class BollingerBot(ArbBot):
     STRATEGY_KEY = "bollinger"
     STRATEGY_LABEL = "Bollinger MM bot"
+    #: spot and futures are separate types (2026-12-01): a spot pair runs
+    #: bollinger_ladder_spot
+    MARKET_ONLY = "futures"
+    MARKET_ALT_TYPE = "bollinger_ladder_spot"
     # what SIZE_UNIT = 'contracts' multiplies by the contract size
     SIZE_SETTINGS = ("ORDER_SIZE_UNITS", "MAX_POSITION_UNITS", "MAX_SHORT_UNITS")
 
@@ -158,6 +207,34 @@ class BollingerBot(ArbBot):
     # the engine's 1 s spread sampler (which owns spread_1s.json) must keep
     # the full band window + grace for _bands
     SAMPLES_KEEP_S = (BB_PERIOD_MIN + BAR_GRACE_MIN) * 60.0 + 300.0
+
+    # ── the band window's reach ──────────────────────────────────────────────
+    def _cutoff(self, series, now: Optional[float] = None) -> float:
+        """The oldest timestamp of ``series`` (``(ts, ...)`` rows, oldest
+        first) that still counts toward the bands: the window + grace of
+        wall-clock time, or of TRADED time with ``BB_BRIDGE_GAPS`` (walked
+        at most once a second per series: the fast pass asks every pass)."""
+        now = time.time() if now is None else now
+        span = (BB_PERIOD_MIN + BAR_GRACE_MIN) * 60.0
+        if not BB_BRIDGE_GAPS:
+            return now - span
+        key = (int(now), len(series), series[-1][0] if series else None)
+        cache = self.__dict__.setdefault("_cutoff_cache", {})
+        hit = cache.get(id(series))
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        c = bridged_cutoff((p[0] for p in reversed(series)), now, span,
+                           BRIDGE_GAP_S, BB_BRIDGE_MAX_GAP_H * 3600.0)
+        cache[id(series)] = (key, c)
+        return c
+
+    def _samples_keep_cutoff(self, now: float, stamps_newest_first) -> float:
+        # with BB_BRIDGE_GAPS spread_1s.json keeps Friday's window over the
+        # weekend: pruned by traded time, not the clock
+        if not BB_BRIDGE_GAPS:
+            return super()._samples_keep_cutoff(now, stamps_newest_first)
+        return bridged_cutoff(stamps_newest_first, now, self.SAMPLES_KEEP_S,
+                              BRIDGE_GAP_S, BB_BRIDGE_MAX_GAP_H * 3600.0)
 
     def __init__(self) -> None:
         super().__init__()
@@ -220,24 +297,87 @@ class BollingerBot(ArbBot):
         warming up from live samples instead (~BB_PERIOD_MIN minutes)."""
         try:
             now = time.time()
-            since = now - self._bars.maxlen * 60.0
-            kr, xa = self.history_closes(since, now)
+            # bridged: reach back over a closed market for the last window
+            since = now - self._bars.maxlen * 60.0 \
+                - (BB_BRIDGE_MAX_GAP_H * 3600.0 if BB_BRIDGE_GAPS else 0.0)
+            if BB_BACKFILL_SOURCE == "databento":
+                kr = self._databento_closes(since, now)
+                xa = self.mt5_history_closes(since, now) if kr else {}
+            else:
+                kr, xa = self.history_closes(since, now)
             # the engine's spread: venue − HEDGE_RATIO × MT5
-            merged = [(ts, kr[ts] - HEDGE_RATIO * xa[ts]) for ts in sorted(kr) if ts in xa]
+            merged = [(ts, kr[ts] - _engine.HEDGE_RATIO * xa[ts]) for ts in sorted(kr) if ts in xa]
+            merged, dropped = drop_spikes(merged, _engine.SPREAD_SPIKE_MAX)
             for ts, close in merged[-self._bars.maxlen:]:
                 self._bars.append([float(ts), close])
             live = self._bands() is not None
-            _log(f"bollinger backfill: {len(merged)} one-minute spread closes "
-                 f"({'bands live' if live else 'still warming up'})")
+            _log(f"bollinger backfill: {len(merged)} one-minute spread closes"
+                 + (f" from {BB_BACKFILL_SOURCE}" if BB_BACKFILL_SOURCE else "")
+                 + (f", {dropped} spike(s) left out" if dropped else "")
+                 + f" ({'bands live' if live else 'still warming up'})")
         except Exception as e:
             _log(f"WARNING: bollinger backfill failed ({e}) — warming up from "
                  f"live samples (~{BB_PERIOD_MIN} min)")
+
+    def _databento_symbol(self) -> Optional[str]:
+        """The venue market's CME raw symbol (``GCG7``): BB_DATABENTO_SYMBOL,
+        else the IBKR market's own (IB's localSymbol, the gateway's rule)."""
+        if BB_DATABENTO_SYMBOL:
+            return str(BB_DATABENTO_SYMBOL)
+        try:
+            from atjte.gateways.ibkr.upstream import databento_symbol
+            m = self.venue.exchange.market(self.venue.symbol) or {}
+            return databento_symbol(m) or (m.get("info") or {}).get("localSymbol")
+        except Exception:                                   # noqa: BLE001
+            return None
+
+    def _databento_closes(self, since: float, now: float) -> dict:
+        """``{minute UTC: close}`` of the venue leg from the Databento gateway
+        on ``BB_DATABENTO_PORT``, over a READ-ONLY lease: its free 1 m MID
+        bars only (``max_cost_usd`` 0 — the gateway never buys history for
+        this). Empty, said in the log, when it serves none: the bands then
+        warm up from live samples — there is no venue-candle fallback."""
+        sym = self._databento_symbol()
+        if not sym:
+            _log(f"bollinger backfill: no Databento symbol for {SYMBOL_VENUE} — set "
+                 f"BB_DATABENTO_SYMBOL; warming up from live samples")
+            return {}
+        from atjte.clients.gateway.base import gateway_token_from_env
+        from atjte.gateways.exante.quotes import DatabentoQuotes
+        token = gateway_token_from_env("db_gateway_token")
+        if not token:
+            _log("bollinger backfill: db_gateway_token is not set in env/.env — "
+                 "warming up from live samples")
+            return {}
+        q = DatabentoQuotes(port=BB_DATABENTO_PORT, token=token,
+                            client=f"bot:{self.STRATEGY_KEY}", gateway="databento",
+                            log=lambda _m: None)
+        try:
+            if not q.lease.start(wait_s=15.0):
+                _log(f"bollinger backfill: the Databento gateway on port "
+                     f"{BB_DATABENTO_PORT} did not answer — warming up from live samples")
+                return {}
+            rows = q.ohlcv(sym, "1m", since=int(since * 1000),
+                           limit=int((now - since) // 60) + 2, max_cost_usd=0.0)
+        except Exception as e:                              # noqa: BLE001
+            _log(f"bollinger backfill: Databento {sym} 1 m bars failed "
+                 f"({type(e).__name__}: {e}) — warming up from live samples")
+            return {}
+        finally:
+            q.stop()
+        out = {int(float(r[0]) // 1000): float(r[4])
+               for r in rows if r and len(r) > 4 and r[4] is not None}
+        _log(f"bollinger backfill: {len(out)} {sym} 1 m mid closes from the Databento "
+             f"gateway (port {BB_DATABENTO_PORT}, free bars only)")
+        return out
 
     def fast_pass(self, now: float, xau=None) -> None:
         # ``xau``: the MT5 tick the loop already polled (the engine's own
         # signature; without it every pass raised TypeError, 2026-11-16)
         super().fast_pass(now, xau)  # (also feeds the engine's 1 s samples)
-        if self.session_open and self.spread_now is not None:
+        if self.session_open and self.spread_now is not None \
+                and self.__dict__.get("sample_reject") is None:
+            # (a spread the engine's sample filter leaves out is no close)
             minute = float(int(now // 60) * 60)
             if self._bars and self._bars[-1][0] == minute:
                 self._bars[-1][1] = self.spread_now   # forming bar's close
@@ -250,11 +390,12 @@ class BollingerBot(ArbBot):
         window of them exists. Until then: the last ``BB_PERIOD_MIN`` fresh
         1-min closes, backfilled at startup. Data older than the window plus
         ``BAR_GRACE_MIN`` doesn't count."""
-        cutoff = time.time() - (BB_PERIOD_MIN + BAR_GRACE_MIN) * 60.0
+        cutoff = self._cutoff(self._samples)
         vals = [v for ts, v in self._samples if ts >= cutoff][-SAMPLES_PER_WINDOW:]
         if len(vals) >= SAMPLES_PER_WINDOW:
             self.bb_source = "1s"
         else:
+            cutoff = self._cutoff(self._bars)
             vals = [c for ts, c in self._bars if ts >= cutoff][-BB_PERIOD_MIN:]
             if len(vals) < BB_PERIOD_MIN:
                 self.bb_source = None
@@ -273,9 +414,9 @@ class BollingerBot(ArbBot):
     def _target_orders(self) -> list[DesiredOrder]:
         bands = self._bands()
         if bands is None:
-            cutoff = time.time() - (BB_PERIOD_MIN + BAR_GRACE_MIN) * 60.0
-            f1s = sum(1 for ts, _ in self._samples if ts >= cutoff)
-            f1m = sum(1 for ts, _ in self._bars if ts >= cutoff)
+            c1s, c1m = self._cutoff(self._samples), self._cutoff(self._bars)
+            f1s = sum(1 for ts, _ in self._samples if ts >= c1s)
+            f1m = sum(1 for ts, _ in self._bars if ts >= c1m)
             self._log_once("bb_warm",
                            f"bollinger warm-up: {f1s}/{SAMPLES_PER_WINDOW} "
                            f"fresh 1 s samples, {f1m}/{BB_PERIOD_MIN} fresh "
@@ -287,16 +428,22 @@ class BollingerBot(ArbBot):
         # sizes hard-clamped to the caps so no fill can breach them
         pos = self._position_units()
         floor = max(self.amount_min, POS_EPS)
+        cap_long, cap_short = MAX_POSITION_UNITS, MAX_SHORT_EFFECTIVE
+        inv_caps = self._inventory_caps()
+        if inv_caps is not None:
+            # spot + dynamic allocation: the day's inventory split replaces
+            # the fixed caps (BASE_INVENTORY_PCT, 2026-12-01)
+            cap_long, cap_short = inv_caps
         if BB_ENTRY_LADDER is not None or BB_EXIT_LADDER is not None:
             out = bollinger_ladder_orders(
-                max(pos, 0.0), mean, std, cap=MAX_POSITION_UNITS,
+                max(pos, 0.0), mean, std, cap=cap_long,
                 clip=ORDER_SIZE_UNITS,
                 entry_ladder=BB_ENTRY_LADDER or [(1.0, BB_STD_MULT)],
                 exit_ladder=BB_EXIT_LADDER or [(1.0, BB_EXIT_STD_MULT)],
                 min_size=floor, zero_rule=BB_ZERO_RULE)
-            if BB_SHORT and (MAX_SHORT_EFFECTIVE or 0) > 0:
+            if BB_SHORT and (cap_short or 0) > 0:
                 out += bollinger_short_ladder_orders(
-                    max(-pos, 0.0), mean, std, cap=MAX_SHORT_EFFECTIVE,
+                    max(-pos, 0.0), mean, std, cap=cap_short,
                     clip=ORDER_SIZE_UNITS,
                     entry_ladder=BB_ENTRY_LADDER or [(1.0, BB_STD_MULT)],
                     exit_ladder=BB_EXIT_LADDER or [(1.0, BB_EXIT_STD_MULT)],
@@ -304,16 +451,17 @@ class BollingerBot(ArbBot):
             return out
         return bollinger_two_sided(pos, mean, std, BB_STD_MULT,
                                    ORDER_SIZE_UNITS, min_size=floor,
-                                   max_pos=MAX_POSITION_UNITS,
+                                   max_pos=cap_long,
                                    exit_mult=BB_EXIT_STD_MULT,
                                    short=BB_SHORT,
-                                   max_short=MAX_SHORT_EFFECTIVE,
+                                   max_short=cap_short,
                                    zero_rule=BB_ZERO_RULE)
 
     # ── monitoring ───────────────────────────────────────────────────────────
     def _extra_state(self) -> dict:
         m, s = self.bb_mean, self.bb_std
-        cutoff = time.time() - (BB_PERIOD_MIN + BAR_GRACE_MIN) * 60.0
+        lad = _laddered()
+        cutoff = self._cutoff(self._samples)
         return {"bollinger": {
             "period_min": BB_PERIOD_MIN, "std_mult": BB_STD_MULT,
             "exit_std_mult": BB_EXIT_STD_MULT,
@@ -327,23 +475,28 @@ class BollingerBot(ArbBot):
             "bars": len(self._bars),
             "samples_1s": sum(1 for ts, _ in self._samples if ts >= cutoff),
             "samples_1s_need": SAMPLES_PER_WINDOW,
-            "mean": None if m is None else round(m, 4),
-            "std": None if s is None else round(s, 4),
+            "bridge_gaps": BB_BRIDGE_GAPS,
+            "backfill_source": BB_BACKFILL_SOURCE,
+            "samples_dropped": int(self.__dict__.get("samples_dropped") or 0),
+            "sample_reject": self.__dict__.get("sample_reject"),
+            "mean": None if m is None else round(m, 8),
+            "std": None if s is None else round(s, 8),
             "std_raw": (None if getattr(self, "bb_std_raw", None) is None
-                        else round(self.bb_std_raw, 4)),
+                        else round(self.bb_std_raw, 8)),
             "min_std": BB_MIN_STD,
-            "entry_level": None if m is None else round(m - BB_STD_MULT * s, 4),
-            "exit_level": None if m is None else round(m + BB_EXIT_STD_MULT * s, 4),
-            "short_entry_level": None if (m is None or not BB_SHORT)
-            else round(m + BB_STD_MULT * s, 4),
-            "short_exit_level": None if (m is None or not BB_SHORT)
-            else round(m - BB_EXIT_STD_MULT * s, 4),
+            # the single bands' levels; None on a ladder (ladder_levels)
+            "entry_level": None if (m is None or lad) else round(m - BB_STD_MULT * s, 8),
+            "exit_level": None if (m is None or lad) else round(m + BB_EXIT_STD_MULT * s, 8),
+            "short_entry_level": None if (m is None or not BB_SHORT or lad)
+            else round(m + BB_STD_MULT * s, 8),
+            "short_exit_level": None if (m is None or not BB_SHORT or lad)
+            else round(m - BB_EXIT_STD_MULT * s, 8),
             "ladder_levels": None if (m is None or (BB_ENTRY_LADDER is None
                                                     and BB_EXIT_LADDER is None))
-            else {"entries": [[f, round(m - mm * s, 4)]
+            else {"entries": [[f, round(m - mm * s, 8)]
                               for f, mm in (BB_ENTRY_LADDER
                                             or [(1.0, BB_STD_MULT)])],
-                  "exits": [[f, round(m + mm * s, 4)]
+                  "exits": [[f, round(m + mm * s, 8)]
                             for f, mm in (BB_EXIT_LADDER
                                           or [(1.0, BB_EXIT_STD_MULT)])]},
         }}

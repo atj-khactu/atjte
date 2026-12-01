@@ -50,7 +50,9 @@ from typing import Optional
 # geometry; this module adds the carry on top.
 from atjte.engines.common.grid_model import DesiredOrder                             # noqa: E402
 from atjte.engines.common.delivery import first_delivery_day                        # noqa: E402
-from atjte.engines.arb.arb_bot import UNIT_LABEL, _log                              # noqa: E402
+from atjte.engines.arb.arb_bot import (                                              # noqa: E402
+    EXCHANGE_ID, STATE_FILE, SYMBOL_VENUE, UNIT_LABEL, _log,
+)
 from atjte.strategy_types.arb.grid_bot import grid_bot as _grid                     # noqa: E402
 from atjte.strategy_types.arb.grid_bot.grid_bot import GridBot                      # noqa: E402
 import strategy_settings as _S                                                       # noqa: E402
@@ -89,6 +91,14 @@ CONVERGENCE_DATE = getattr(_S, "CONVERGENCE_DATE", getattr(_S, "CARRY_DELIVERY",
 CARRY_UPDATE_UTC = getattr(_S, "CARRY_UPDATE_UTC", "00:05")
 #: no new entries inside this many days of expiry (exits keep quoting)
 CARRY_LAST_ENTRY_DTE = getattr(_S, "CARRY_LAST_ENTRY_DTE", 1.0)
+#: how the days to delivery are counted (2026-11-24): 'calendar' = every
+#: calendar day (the center steps 1 day each weeknight, 3 over the weekend);
+#: 'swap' = as an MT5 broker charges swap — Wednesday -> Thursday counts 3,
+#: Saturday and Sunday 0 (so Friday -> Monday counts 1), every other night 1.
+#: Seven a week either way: the yearly rate is unchanged, only WHEN the
+#: center steps moves (onto the hedge's own swap days)
+CARRY_DAY_COUNT = str(getattr(_S, "CARRY_DAY_COUNT", "calendar") or "calendar").strip().lower()
+DAY_COUNTS = ("calendar", "swap")
 
 
 def _check_settings() -> None:
@@ -115,6 +125,9 @@ def _check_settings() -> None:
     except ValueError as e:
         raise RuntimeError(f"CARRY_UPDATE_UTC must be 'HH:MM' (UTC) or 'HH:MM Area/City' "
                            f"(e.g. '23:05 Europe/Prague') — got {CARRY_UPDATE_UTC!r} ({e})") from None
+    if CARRY_DAY_COUNT not in DAY_COUNTS:
+        raise RuntimeError(f"CARRY_DAY_COUNT must be one of {', '.join(DAY_COUNTS)} — got "
+                           f"{CARRY_DAY_COUNT!r}")
     if not (num(CARRY_LAST_ENTRY_DTE) and CARRY_LAST_ENTRY_DTE >= 0):
         raise RuntimeError(f"CARRY_LAST_ENTRY_DTE must be a number >= 0 (days) — got "
                            f"{CARRY_LAST_ENTRY_DTE!r}")
@@ -150,6 +163,33 @@ def parse_hhmm(s: str) -> tuple[int, int]:
 def days_to_expiry(now: datetime, expiry: datetime) -> float:
     """Calendar days from ``now`` to ``expiry`` (fractional), never below 0."""
     return max((expiry - now).total_seconds() / 86400.0, 0.0)
+
+
+#: the swap day count: how many days the night AFTER each weekday carries
+#: (Monday = 0): Wednesday's triple, nothing for Saturday / Sunday
+SWAP_NIGHT_WEIGHT = (1.0, 1.0, 3.0, 1.0, 1.0, 0.0, 0.0)
+
+
+def swap_days(now: datetime, until: datetime) -> float:
+    """The nights of carry from ``now`` to ``until`` counted as swap is
+    charged: every night from tonight to the eve of ``until`` (UTC dates),
+    each weighing :data:`SWAP_NIGHT_WEIGHT` of the day it leaves. Whole
+    nights only — the center is set once a day, and a step must be exactly
+    one night's weight (3 on Wednesday, none on the weekend). 0 from the
+    day of ``until`` on."""
+    d = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+    end = datetime(until.year, until.month, until.day, tzinfo=timezone.utc)
+    total = 0.0
+    while d < end:
+        total += SWAP_NIGHT_WEIGHT[d.weekday()]
+        d += timedelta(days=1)
+    return total
+
+
+def carry_days(now: datetime, until: datetime, count: str = "calendar") -> float:
+    """Days of carry from ``now`` to ``until``: calendar days, or swap days
+    (:func:`swap_days`)."""
+    return swap_days(now, until) if count == "swap" else days_to_expiry(now, until)
 
 
 def fair_center(ref_price: float, carry_annual_pct: float, dte: float,
@@ -197,12 +237,56 @@ def next_update(now: datetime, hhmm: str) -> datetime:
     raise ValueError(f"no next update after {now} for {hhmm!r}")
 
 
+def saved_center(state: object, now: datetime, delivery: str, *, annual_pct, offset,
+                 day_count: str, update_utc: str) -> Optional[dict]:
+    """The center a previous run of this bot set and that is still in force
+    (2026-11-25): its ``carry`` block from ``bot_state.json``, when its next
+    update is still ahead and it was set under the same carry settings
+    (rate, offset, day count, update time, delivery date). A restart keeps
+    the day's center instead of re-centering on the price of the moment —
+    the units already held were bought on that grid. None = compute anew."""
+    c = state.get("carry") if isinstance(state, dict) else None
+    if not isinstance(c, dict):
+        return None
+    try:
+        center, ref, dte = float(c["center_usd"]), float(c["ref_price"]), float(c["dte_at_update"])
+        t = datetime.fromisoformat(c["updated_utc"])
+        nxt = datetime.fromisoformat(c["next_update_utc"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if t.tzinfo is None or nxt.tzinfo is None or not (t <= now < nxt):
+        return None
+    same = (c.get("annual_pct") == annual_pct and c.get("offset_usd") == offset
+            and str(c.get("day_count") or "calendar") == day_count
+            and c.get("update_utc") == update_utc and c.get("delivery_utc") == delivery)
+    if not same:
+        return None
+    return {"center": center, "ref": ref, "dte": dte, "t": t, "next": nxt}
+
+
+def _read_saved_state() -> object:
+    """The previous run's ``bot_state.json``, read at import — before this
+    run's first heartbeat overwrites it. None when absent or unreadable."""
+    import json
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+_SAVED_STATE = _read_saved_state()
+
+
 _check_settings()
 
 
 class GridFuturesBot(GridBot):
     STRATEGY_KEY = "grid_futures"
     STRATEGY_LABEL = "grid futures bot"
+    #: spot and futures are separate types (2026-12-01): this one trades a
+    #: perpetual or a dated future only (ArbBot._check_market_kind)
+    MARKET_ONLY = "futures"
+    MARKET_ALT_TYPE = "grid_futures_spot"
 
     #: the live center (None until the first reference price), and its parts
     center: Optional[float] = None
@@ -278,8 +362,9 @@ class GridFuturesBot(GridBot):
         return self._delivery_cached
 
     def _carry_days(self, now: Optional[datetime] = None) -> float:
-        """Days the carry still has to run: to the delivery date."""
-        return days_to_expiry(now or self._now(), self._delivery()[0])
+        """Days the carry still has to run: to the delivery date, counted
+        as ``CARRY_DAY_COUNT`` says."""
+        return carry_days(now or self._now(), self._delivery()[0], CARRY_DAY_COUNT)
 
     # ── the center ───────────────────────────────────────────────────────────
     def _refresh_center(self, now: Optional[datetime] = None) -> bool:
@@ -288,6 +373,8 @@ class GridFuturesBot(GridBot):
         yet (nothing to center on)."""
         now = now or self._now()
         if self.center is not None and self._center_next is not None and now < self._center_next:
+            return True
+        if self.center is None and self._restore_center(now):
             return True
         ref = self.ref_mid
         if ref is None or ref <= 0:
@@ -298,9 +385,30 @@ class GridFuturesBot(GridBot):
         self.center, self._center_ref, self._center_dte = new, float(ref), dte
         self._center_t, self._center_next = now, next_update(now, CARRY_UPDATE_UTC)
         _log(f"carry: center {new:+.4f} USD/{UNIT_LABEL} = {_grid.GRID_CENTER:+g} offset + "
-             f"{float(ref):.2f} ref x {CARRY_ANNUAL_PCT:g}%/yr x {dte:.2f}/365 days to delivery"
+             f"{float(ref):.2f} ref x {CARRY_ANNUAL_PCT:g}%/yr x {dte:.2f}/365 "
+             f"{'swap ' if CARRY_DAY_COUNT == 'swap' else ''}days to delivery"
              + ("" if old is None else f" (was {old:+.4f})")
              + f"; next update {self._center_next.strftime('%Y-%m-%d %H:%M')} UTC")
+        return True
+
+    def _restore_center(self, now: datetime) -> bool:
+        """At startup: take the previous run's center while its day is not
+        over (:func:`saved_center`). True = restored."""
+        try:
+            delivery = self._delivery()[0].date().isoformat()
+        except Exception:                                   # noqa: BLE001
+            return False
+        got = saved_center(_SAVED_STATE, now, delivery, annual_pct=CARRY_ANNUAL_PCT,
+                           offset=_grid.GRID_CENTER, day_count=CARRY_DAY_COUNT,
+                           update_utc=CARRY_UPDATE_UTC)
+        if got is None:
+            return False
+        self.center, self._center_ref, self._center_dte = got["center"], got["ref"], got["dte"]
+        self._center_t, self._center_next = got["t"], got["next"]
+        _log(f"carry: center {self.center:+.4f} USD/{UNIT_LABEL} KEPT from the previous run "
+             f"(set {got['t'].strftime('%Y-%m-%d %H:%M')} UTC on {got['ref']:.2f} ref x "
+             f"{got['dte']:.2f} days; the day's center, not the price of this restart); "
+             f"next update {got['next'].strftime('%Y-%m-%d %H:%M')} UTC")
         return True
 
     # ── startup ──────────────────────────────────────────────────────────────
@@ -333,12 +441,12 @@ class GridFuturesBot(GridBot):
     # ── monitoring ───────────────────────────────────────────────────────────
     def _lvl(self, k: int, sign: int) -> float:
         return round((self.center or 0.0)
-                     + sign * (_grid.GRID_STEP * k - _grid._shift()), 4) + 0.0
+                     + sign * (_grid.GRID_STEP * k - _grid._shift()), 8) + 0.0
 
     def _tp_lvl(self, k: int, sign: int) -> float:
         return round((self.center or 0.0)
                      + sign * (_grid.GRID_STEP * k - _grid._shift()
-                               - _grid.TAKE_PROFIT_EFFECTIVE), 4) + 0.0
+                               - _grid.TAKE_PROFIT_EFFECTIVE), 8) + 0.0
 
     def _extra_state(self) -> dict:
         st = super()._extra_state()
@@ -361,6 +469,7 @@ class GridFuturesBot(GridBot):
         st["carry"] = {
             "annual_pct": CARRY_ANNUAL_PCT,
             "daily_pct": CARRY_ANNUAL_PCT / DAYS_PER_YEAR, "offset_usd": _grid.GRID_CENTER,
+            "day_count": CARRY_DAY_COUNT,
             "center_usd": self.center, "ref_price": self._center_ref,
             # days to DELIVERY at the update (what the center used); dte_now
             # is to the last trade date (the entry cutoff)

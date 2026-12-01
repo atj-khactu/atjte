@@ -129,14 +129,6 @@ BASIS_MODE = 'limit-market'  # basis prices: 'limit-market' | 'market-market' (m
 # never past the level itself, so every fill is at/better than its level.
 OPTIMIZE_LIMIT_OFFSET = 0.25
 
-# --- Spread entry window (engine feature; both None = off) ---
-# NEW entries on BOTH sides rest only while the live mid-spread sits inside
-#     BUY_MAX_SPREAD <= spread <= SELL_MIN_SPREAD
-# Outside it no new exposure is added either way; exits are never gated.
-# Mind the grid depth: a window narrower than the grid pulls its deep levels.
-BUY_MAX_SPREAD = None
-SELL_MIN_SPREAD = None
-
 # --- Funding gate (engine feature; None = off) ---
 # Drop NEW entries on the side that would PAY funding while the relative
 # hourly funding rate exceeds this in magnitude (longs pay when positive).

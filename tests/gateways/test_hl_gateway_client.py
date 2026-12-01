@@ -182,6 +182,18 @@ class FeedTest(ClientCase):
         self.assertEqual(self.feed.get_book()["bids"][1], [1.1402, 9000.0])
         self.assertFalse(self.wakes)          # display only: never wakes the loop
 
+    def test_public_trades_reach_the_feed_for_the_report(self):
+        """Time & sales: the gateway's prints are kept by the feed (display
+        only), a replayed one once."""
+        rows = [{"id": "1", "ts": 1.0, "price": 1.1404, "amount": 3.0, "side": "buy"},
+                {"id": "2", "ts": 2.0, "price": 1.1403, "amount": 1.0, "side": "sell"}]
+        self.up.h["on_trades"](EUR, rows)
+        self.assertTrue(wait_for(lambda: len(self.feed.get_trades()) == 2))
+        self.up.h["on_trades"](EUR, rows[1:] + [dict(rows[0], id="3", ts=3.0)])
+        self.assertTrue(wait_for(lambda: len(self.feed.get_trades()) == 3))
+        self.assertEqual([p["id"] for p in self.feed.get_trades()], ["1", "2", "3"])
+        self.assertFalse(self.wakes)
+
     def test_a_ticker_push_reaches_the_engine(self):
         self.up.push_ticker(EUR, {"symbol": EUR, "bid": 1.1403, "ask": 1.1405,
                                   "info": {"markPx": "1.1404", "funding": "0.0000125"}})

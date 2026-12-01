@@ -35,6 +35,20 @@ BB_STD_MULT = 1.0            # entry band: buy at mean − this many σ / sell a
 BB_EXIT_STD_MULT = 1       # exit band: long exits at mean + this many σ / short covers at mean − this many σ
 BB_MIN_STD = None           # floor under σ (spread points; None = off): a quiet window's bands never sit closer
                             # than this many points per σ to the mean (0.35 -> a 1σ band >= 0.35, 2σ >= 0.70)
+# Band window over a closed market. False: data older than the window + 90 min
+# of CLOCK time is dropped, so after a weekend the bands warm up for
+# BB_PERIOD_MIN minutes. True: the window is counted in TRADED time - a gap in
+# the data (the weekend, the daily break) does not age it - and Monday starts
+# from Friday's last window. A single gap over BB_BRIDGE_MAX_GAP_H still restarts it.
+BB_BRIDGE_GAPS = False
+BB_BRIDGE_MAX_GAP_H = 96.0
+# Startup backfill of the 1-min closes: None = the venue gateway's candles;
+# 'databento' = a Databento gateway's FREE 1 m mid bars only (never a paid
+# fetch, no venue fallback) on BB_DATABENTO_PORT, for the market's CME symbol
+# (BB_DATABENTO_SYMBOL overrides it, e.g. 'GCG7').
+BB_BACKFILL_SOURCE = None
+BB_DATABENTO_PORT = 5670
+BB_DATABENTO_SYMBOL = None
 ORDER_SIZE_UNITS = 1.0          # entry AND exit clip (base units); >= one MT5 min lot so every fill can be hedged
 
 # Hard caps on the position (base units), each side: the entry clip is trimmed

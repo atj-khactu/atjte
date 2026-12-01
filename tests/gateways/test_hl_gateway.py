@@ -51,6 +51,9 @@ class FakeUpstream:
     def set_handlers(self, **h):
         self.h = h
 
+    def set_trades_handler(self, fn):
+        self.h["on_trades"] = fn
+
     def accounts(self):
         return list(self._accounts)
 
@@ -150,6 +153,95 @@ class GatewayCase(unittest.TestCase):
         self.clients.append(c)
         c.start(wait_s=3.0)
         return c
+
+
+class SlowAmendUpstream(FakeUpstream):
+    """A modify that waits on a gate the test opens."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.gate = threading.Event()
+        self.amending = 0
+
+    def amend(self, *a, **kw):
+        with self._lock:
+            self.amending += 1
+        self.gate.wait(5)
+        return super().amend(*a, **kw)
+
+
+class ConcurrentAmendTest(GatewayCase):
+    """AMEND_NONBLOCKING on Hyperliquid (2026-11-30): the gateway answers
+    amends on threads of their own, so a bot's bid and ask amends wait on
+    the venue together and a cancel is not held behind them."""
+
+    def make_upstream(self):
+        return SlowAmendUpstream()
+
+    def test_two_amends_wait_on_the_venue_at_once(self):
+        c = self.client()
+        a = c.place("sell", 1000.0, 1.1406, post_only=True)
+        b = c.place("buy", 1000.0, 1.1400, post_only=True)
+        out = []
+        ths = [threading.Thread(target=lambda o=o, p=p: out.append(c.amend(o["id"], o["side"], p)))
+               for o, p in ((a, 1.1407), (b, 1.1401))]
+        for th in ths:
+            th.start()
+        self.assertTrue(wait_for(lambda: self.up.amending == 2))
+        self.up.gate.set()
+        for th in ths:
+            th.join(5)
+        self.assertEqual(len(out), 2)
+
+    def test_a_replacement_answered_after_a_cancel_stays_owned(self):
+        """A cancel of the old id that overtakes the modify finds nothing to
+        cancel; the replacement the venue then reports is still the bot's
+        own, so the bot's orphan cancel of it is accepted."""
+        c = self.client()
+        o = c.place("sell", 1000.0, 1.1406, post_only=True)
+        res = []
+        th = threading.Thread(target=lambda: res.append(c.amend(o["id"], "sell", 1.1407)))
+        th.start()
+        self.assertTrue(wait_for(lambda: self.up.amending == 1))
+        c.cancel(o["id"])                               # answered while the modify waits
+        self.up.gate.set()
+        th.join(5)
+        new_id = str(res[0]["id"])
+        self.assertIn(new_id, self.gw._owned)
+        c.cancel(new_id)
+        self.assertEqual(self.up.calls[-1][:2], ("cancel", "sub1"))
+
+
+class IocUpstream(FakeUpstream):
+    def place(self, account, symbol, side, amount, price, *, post_only, reduce_only, cloid,
+              time_in_force=None):
+        self.tifs = getattr(self, "tifs", []) + [time_in_force]
+        return super().place(account, symbol, side, amount, price, post_only=post_only,
+                             reduce_only=reduce_only, cloid=cloid)
+
+
+class IocPlaceTest(GatewayCase):
+    """EXECUTION_MODE 'ioc' (2026-11-30): a place may ask for an IOC; the
+    upstream sends it with tif Ioc. A plain place is GTC as before."""
+
+    def make_upstream(self):
+        return IocUpstream()
+
+    def test_an_ioc_place_reaches_the_upstream_and_a_plain_one_does_not(self):
+        from atjte.gateways.hyperliquid import protocol as P
+        c = self.client()
+        c.request(lambda r: {**P.place(r, "buy", 1000.0, 1.14, post_only=False,
+                                       reduce_only=False), "time_in_force": "IOC"})
+        c.place("sell", 1000.0, 1.15, post_only=True)
+        self.assertEqual(self.up.tifs, ["IOC", None])
+
+    def test_another_time_in_force_is_refused(self):
+        from atjte.gateways.hyperliquid import protocol as P
+        c = self.client()
+        with self.assertRaises(Exception):
+            c.request(lambda r: {**P.place(r, "buy", 1000.0, 1.14, post_only=False,
+                                           reduce_only=False), "time_in_force": "FOK"})
+        self.assertFalse(getattr(self.up, "tifs", []))
 
 
 class AttributionTest(GatewayCase):
@@ -367,6 +459,42 @@ class BookTest(GatewayCase):
         late = []
         self.client("c_grid", symbol=EUR, account="main", on_book=late.append)
         self.assertTrue(wait_for(lambda: late and late[0]["bids"][0][0] == 1.1402))
+
+    def test_public_trades_fan_out_once_and_a_new_client_gets_the_tape(self):
+        """Time & sales: each print reaches the symbol's clients once (a
+        replayed one is not sent again), and a client attaching later gets
+        the whole tape as one snapshot."""
+        from atjte.gateways.common import trades_payload
+        seen, other = [], []
+        self.client("a_grid", symbol=EUR, on_trades=seen.append)
+        self.client("b_grid", symbol=BTC, on_trades=other.append)
+        rows = [{"id": "1", "timestamp": 1000, "price": 1.1404, "amount": 3, "side": "buy"},
+                {"id": "2", "timestamp": 2000, "price": 1.1403, "amount": 1, "side": "sell"}]
+        self.up.h["on_trades"](EUR, trades_payload(rows))
+        self.assertTrue(wait_for(lambda: len(seen) == 1))
+        self.assertEqual([p["id"] for p in seen[0]["trades"]], ["1", "2"])
+        self.up.h["on_trades"](EUR, trades_payload(rows[1:] + [
+            {"id": "3", "timestamp": 3000, "price": 1.1405, "amount": 2, "side": "buy"}]))
+        self.assertTrue(wait_for(lambda: len(seen) == 2))
+        self.assertEqual([p["id"] for p in seen[1]["trades"]], ["3"])   # "2" not again
+        self.assertEqual(other, [])
+        late = []
+        self.client("c_grid", symbol=EUR, account="main", on_trades=late.append)
+        self.assertTrue(wait_for(lambda: late and late[0]["snapshot"]))
+        self.assertEqual([p["id"] for p in late[0]["trades"]], ["1", "2", "3"])
+
+    def test_the_tape_keeps_the_last_prints_and_drops_bad_rows(self):
+        from atjte.gateways.common import Tape, trades_payload
+        p = trades_payload([{"id": None, "timestamp": 5000, "price": "2", "amount": "1",
+                             "side": "SELL"}, {"price": None, "amount": 1},
+                            {"id": "a", "timestamp": 1000, "price": 1, "amount": 1}])
+        self.assertEqual([(x["ts"], x["side"]) for x in p], [(1.0, ""), (5.0, "sell")])
+        t = Tape(maxlen=2)
+        self.assertEqual(len(t.add(p)), 2)
+        self.assertEqual(t.add(p), [])                       # an id-less print too
+        t.add([{"id": "z", "ts": 9.0, "price": 1.0, "amount": 1.0, "side": "buy"}])
+        self.assertEqual([x["ts"] for x in t.rows()], [5.0, 9.0])
+        self.assertEqual(len(t.add(p[:1])), 1)               # evicted: new again
 
     def test_book_payload_trims_and_refuses_a_one_sided_book(self):
         from atjte.gateways.common import BookThrottle, book_payload

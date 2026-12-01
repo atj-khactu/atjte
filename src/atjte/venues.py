@@ -10,8 +10,10 @@ engine's math is the same)::
     kraken         Kraken spot                 krakenfutures   Kraken Futures (perpetuals)
     coinbase       Coinbase (Advanced Trade)
     binance        Binance spot                binanceusdm     Binance USDⓈ-M (perpetuals)
+    okx            OKX (perpetuals + spot; one id, the gateway's default_type picks)
     hyperliquid    Hyperliquid (perpetuals + spot)
     lighter        Lighter (perpetuals)
+    okx            OKX (perpetual swaps; futures incl. the EEA's X-Perps)
     ibkr           Interactive Brokers (listed futures, through TWS / IB Gateway)
     exante         EXANTE (FX, CFDs, stocks, futures; FIX orders, REST reads)
     mt5            an MT5 broker's CFD as the QUOTE leg (market orders only)
@@ -28,8 +30,8 @@ from dataclasses import dataclass
 from typing import Optional
 
 #: The exchanges, in the order the panel lists them.
-FAMILIES = ("kraken", "coinbase", "binance", "hyperliquid", "lighter", "ibkr", "exante",
-            "mt5")
+FAMILIES = ("kraken", "coinbase", "binance", "okx", "hyperliquid", "lighter", "ibkr",
+            "exante", "mt5")
 
 #: The ids that are NOT CCXT exchanges: their gateway speaks the platform's
 #: own API and hands the bot CCXT-SHAPED markets, tickers and fills, so the
@@ -101,6 +103,16 @@ SUPPORTED: dict[str, Venue] = {
                          private_key=True, wallet=True, ws_orders=True, ws_amend=True),
     "lighter": Venue("lighter", "lighter", "Lighter (perpetuals)", "perp", private_key=True,
                      ws_orders=True, client_order_ids=True),
+    # OKX's swaps through the CCXT gateway: an API key, its secret AND its
+    # passphrase; orders on the private socket (createOrderWs / editOrderWs /
+    # cancelOrderWs), the account-wide cancel-all-after as the gateway's
+    # backstop. Swaps and futures (OKX_MARKETS): an EEA account trades no
+    # swap, its gold is the X-Perp, a 5-year future (traded as a perpetual);
+    # and spot since 2026-12-01 (USDC/EUR against EURUSD). ONE CCXT id for
+    # every market type (unlike binance / binanceusdm); the third credential
+    # is the API passphrase set when the key is created (``okx_password``)
+    "okx": Venue("okx", "okx", "OKX (perpetuals, X-Perps, spot)", "both", passphrase=True,
+                 ws_orders=True, ws_amend=True),
     # not a CCXT exchange: the IBKR gateway (atjte.gateways.ibkr) speaks TWS's
     # API and hands the bot CCXT-shaped markets, tickers and fills. The keys
     # live in TWS itself (the gateway knows only the account id).
@@ -286,6 +298,26 @@ def label(exchange_id: Optional[str]) -> str:
 #: holds, and they need no quote.
 STABLE_USD = ("USD", "USDT", "USDC", "ZUSD", "DAI")
 
+
+def pair_usd_hints(base: str, quote: str, mid) -> dict:
+    """USD prices the traded pair's own mid gives (2026-12-01): a pair
+    quoted in a USD stablecoin prices its base (``PAXG/USD`` -> PAXG = mid);
+    a USD stablecoin quoted in another currency prices that currency
+    (``USDC/EUR`` at 0.918 -> EUR = 1 / 0.918 USD — OKX lists no EUR/USD to
+    fetch). Neither: ``{}`` (the caller fetches). Pure."""
+    try:
+        m = float(mid)
+    except (TypeError, ValueError):
+        return {}
+    if m <= 0:
+        return {}
+    b, q = spot_asset_code(base or ""), spot_asset_code(quote or "")
+    if q in STABLE_USD and b not in STABLE_USD:
+        return {b: m}
+    if b in STABLE_USD and q not in STABLE_USD:
+        return {q: 1.0 / m}
+    return {}
+
 #: Below this an amount is dust: a rounding remnant that would otherwise put
 #: a meaningless row in every balance listing.
 SPOT_DUST = 1e-8
@@ -301,6 +333,52 @@ def spot_asset_code(balance_code: str) -> str:
     return (balance_code or "").split(".")[0].upper()
 
 
+#: OKX: the SWAP, FUTURES and SPOT markets (spot since 2026-12-01: USDC/EUR).
+#: CCXT loads options too by default (thousands of option series nobody
+#: here trades). Futures because
+#: an OKX EEA account trades NO swap (its account instruments, measured
+#: 2026-11-20: 0 SWAP, 281 FUTURES): its gold is the X-Perp
+#: ``XAU-USD_UM_XPERP-310502`` (``XAU/USD:USD-310502``, expiring 2031, funded
+#: every 8 h), settled in USDC for that account. An option symbol is missing
+#: from the markets and the engine refuses to start — loud, not silent.
+OKX_MARKETS = {"fetchMarkets": {"types": ["swap", "futures", "spot"]}}
+
+#: OKX's legal entities, each with its OWN API host: a key exists only on the
+#: entity's host — another answers 50119 "API key doesn't exist" (measured
+#: 2026-11-20: an EEA account's key, unknown on www.okx.com and us.okx.com,
+#: known on eea.okx.com). The public data is the same on all three.
+#: region -> (REST host, websocket host, demo websocket host); the websocket
+#: hosts are CCXT's own for ``okx`` / ``myokx`` / ``okxus``.
+OKX_REGIONS = {
+    "global": ("www.okx.com", "ws.okx.com", "wspap.okx.com"),
+    "eea": ("eea.okx.com", "wseea.okx.com", "wseeapap.okx.com"),
+    "us": ("us.okx.com", "wsus.okx.com", "wsuspap.okx.com"),
+}
+
+
+def okx_region(region: Optional[str]) -> str:
+    """The region's name (``""`` -> ``global``); ``ValueError`` naming the
+    known ones for anything else."""
+    r = (region or "global").strip().lower()
+    if r not in OKX_REGIONS:
+        raise ValueError(f"OKX region {region!r}: one of {', '.join(OKX_REGIONS)}")
+    return r
+
+
+def okx_hostname(region: Optional[str]) -> str:
+    """The REST host of an OKX region (``eea`` -> ``eea.okx.com``)."""
+    return OKX_REGIONS[okx_region(region)][0]
+
+
+def okx_ws_hosts(hostname: Optional[str]) -> tuple[str, str]:
+    """``(websocket host, demo websocket host)`` for an OKX REST host; the
+    global pair for an unknown one."""
+    for rest, ws, demo in OKX_REGIONS.values():
+        if rest == (hostname or "").lower():
+            return ws, demo
+    return OKX_REGIONS["global"][1:]
+
+
 def market_scope_options(exchange_id: Optional[str], symbol: str) -> dict:
     """CCXT ``options`` that load only the markets a ONE-symbol process needs.
 
@@ -313,7 +391,10 @@ def market_scope_options(exchange_id: Optional[str], symbol: str) -> dict:
     ``xyz:EUR`` with a dash) loads its own dex; any other loads none. A
     wrong guess is loud, not silent: the symbol is then missing from the
     markets and the engine refuses to start. ``{}`` for every other venue."""
-    if normalise(exchange_id) != "hyperliquid":
+    vid = normalise(exchange_id)
+    if vid == "okx":
+        return {"fetchMarkets": {"types": list(OKX_MARKETS["fetchMarkets"]["types"])}}
+    if vid != "hyperliquid":
         return {}
     base = (symbol or "").split("/")[0]
     if "-" in base:

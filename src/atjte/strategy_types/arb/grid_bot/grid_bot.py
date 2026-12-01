@@ -119,6 +119,11 @@ GRID_LEVEL_DAILY = bool(getattr(_S, "GRID_LEVEL_DAILY", True))
 #: a cap/levels share this % below the held size shrinks the level the same
 #: day (a falling account must still shrink the grid); it never grows intraday
 GRID_LEVEL_SHRINK_PCT = 10.0
+#: ... except while the venue leg's share of the two accounts' combined
+#: equity (USD) sits inside this band (%, the panel's Balance ratio band,
+#: 2026-12-01): there a falling cap is the losing leg of a hedged pair (the
+#: cap takes the SMALLER equity), so the held size stays for the day
+GRID_LEVEL_HOLD_BAND = (35.0, 65.0)
 #: the level size as a count of the MT5 symbol's MINIMUM lot (an int >= 1),
 #: converted to venue units once the MT5 specs are read (_mt5_ready) — the
 #: same file then fits any symbol, and every fill is hedgeable. None =
@@ -233,7 +238,7 @@ def _lvl(k: int, sign: int) -> float:
     """Spread level of grid index ``k`` (>= 1) on the long (sign −1) or
     short (sign +1) side: GRID_FIRST_OFFSET from the center for k = 1, one
     step further for each next one."""
-    return round(GRID_CENTER + sign * (GRID_STEP * k - _shift()), 4) + 0.0
+    return round(GRID_CENTER + sign * (GRID_STEP * k - _shift()), 8) + 0.0
 
 
 def _tp_lvl(k: int, sign: int) -> float:
@@ -340,9 +345,19 @@ class GridBot(ArbBot):
             unit = self.venue.amount_to_precision(unit)
             if unit < floor:
                 unit = None
+        fresh_unit = unit
         if GRID_LEVEL_DAILY:
             kept = self._dyn_level if self._dyn_level_day == day else None
-            unit = held_level_units(kept, unit, cap, GRID_LEVELS, GRID_LEVEL_SHRINK_PCT)
+            balanced = self._legs_balanced()
+            unit = held_level_units(kept, unit, cap, GRID_LEVELS, GRID_LEVEL_SHRINK_PCT,
+                                    balanced=balanced)
+            holding = (balanced and kept is not None and fresh_unit is not None
+                       and fresh_unit < kept * (1.0 - GRID_LEVEL_SHRINK_PCT / 100.0))
+            if holding and not getattr(self, "_level_hold_logged", False):
+                _log(f"grid level size: held at {kept:g} {UNIT_LABEL} (dynamic cap / "
+                     f"levels {fresh_unit:g} would shrink it): the balance ratio is "
+                     f"inside {GRID_LEVEL_HOLD_BAND[0]:g}-{GRID_LEVEL_HOLD_BAND[1]:g} %")
+            self._level_hold_logged = holding
         self._dyn_level_day = day
         if unit != self._dyn_level and cap is not None:
             _log(f"grid level size: {unit:g} {UNIT_LABEL} = dynamic cap {cap:g} / "
@@ -356,6 +371,21 @@ class GridBot(ArbBot):
         if unit is not None:
             self._dyn_level_last = unit
         return unit
+
+    def _legs_balanced(self) -> bool:
+        """The venue leg's share of the two accounts' combined equity (the
+        cap's own figures, ``dyn_cap_detail``) is inside
+        :data:`GRID_LEVEL_HOLD_BAND`. Unknown = False (the shrink rule)."""
+        d = getattr(self, "dyn_cap_detail", None) or {}
+        try:
+            q, h = float(d["quoting_equity"]), float(d["hedging_equity_usd"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if q < 0 or h < 0 or q + h <= 0:
+            return False
+        pct = 100.0 * q / (q + h)
+        lo, hi = GRID_LEVEL_HOLD_BAND
+        return lo <= pct <= hi
 
     def _exposure_cap(self) -> Optional[float]:
         """The dynamic gate's cap: the grid's own depth, GRID_LEVELS × the

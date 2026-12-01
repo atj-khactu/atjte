@@ -104,5 +104,29 @@ class FastPassSignatureTest(unittest.TestCase):
         self.assertEqual(mine, base)
 
 
+@unittest.skipIf(bb is None or not hasattr(sys.modules.get("strategy_settings"),
+                                           "BB_PERIOD_MIN"),
+                 "another strategy's settings are bound in this interpreter")
+class MarketKindTest(unittest.TestCase):
+    """2026-12-01: spot and futures are separate types — bollinger trades a
+    perpetual or a dated future only, bollinger_ladder_spot a spot pair
+    only; each refuses the other's market at start."""
+
+    def _bot(self, cls, perp):
+        bot = cls.__new__(cls)
+        bot.venue = types.SimpleNamespace(is_perp=perp)
+        return bot
+
+    def test_each_refuses_the_other_kind(self):
+        from atjte.strategy_types.arb.bollinger_ladder_spot_bot import (
+            bollinger_ladder_spot_bot as bls)
+        self._bot(bb.BollingerBot, True)._check_market_kind()
+        with self.assertRaisesRegex(RuntimeError, "use the bollinger_ladder_spot"):
+            self._bot(bb.BollingerBot, False)._check_market_kind()
+        self._bot(bls.BollingerLadderSpotBot, False)._check_market_kind()
+        with self.assertRaisesRegex(RuntimeError, "spot pairs only.*use the bollinger "):
+            self._bot(bls.BollingerLadderSpotBot, True)._check_market_kind()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

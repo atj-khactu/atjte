@@ -46,6 +46,9 @@ Snapshot schema (``schema`` 1)::
                "top": {"bid", "ask", "mid", "ts", "bid_size"?, "ask_size"?} | None,
                "book": {"bids": [[price, size]], "asks": [...], "ts"} | None
                        (absent from older bots; ts = when the gateway got it),
+               "tape": [{"id", "ts", "price", "amount", "side"}] (the venue's
+                       latest public trades, oldest first, amount in the
+                       venue's unit; absent where the gateway has no tape),
                "position": {"size", "entry_price", "unrealized_pnl",
                             "unrealized_funding", "liquidation_price", "mark",
                             "holdings", "base_inventory", "ts"} | None,
@@ -568,6 +571,7 @@ def venue_block(*, venue_id: str, symbol: str, market_kind: str, unit_label: str
                 funding: Optional[dict] = None,
                 open_orders: Iterable[dict] = (),
                 book: Optional[dict] = None,
+                tape: Optional[list] = None,
                 magic: Optional[int] = None,
                 swap: Optional[dict] = None) -> dict:
     """The snapshot's ``venue`` block. A leg that has NOT been read is
@@ -580,12 +584,32 @@ def venue_block(*, venue_id: str, symbol: str, market_kind: str, unit_label: str
            "top": top, "book": book, "position": position, "margin": margin,
            "balances": balances, "funding": funding,
            "open_orders": list(open_orders)}
+    if tape:
+        out["tape"] = tape_block(tape)
     if magic is not None:
         out["magic"] = int(magic)
     if swap:
         # an MT5 quote leg's overnight swap terms (:func:`swap_terms`): the
         # panel annualizes them as it does the hedge's
         out["swap"] = dict(swap)
+    return out
+
+
+#: the public trades a snapshot carries (the panel's time & sales)
+TAPE_REPORT_LEN = 50
+
+
+def tape_block(prints, n: int = TAPE_REPORT_LEN) -> list:
+    """The newest ``n`` public trades, oldest first, as plain numbers; a
+    malformed row is dropped."""
+    out = []
+    for p in list(prints or [])[-int(n):]:
+        try:
+            out.append({"id": str(p.get("id") or ""), "ts": float(p["ts"]),
+                        "price": float(p["price"]), "amount": float(p["amount"]),
+                        "side": str(p.get("side") or "")})
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
     return out
 
 
@@ -992,7 +1016,8 @@ class Reporter:
 
     # ── 1 m bars ─────────────────────────────────────────────────────────────
     def mark(self, now: float, venue_mid: Optional[float],
-             mt5_mid: Optional[float], venue_live: bool = True) -> None:
+             mt5_mid: Optional[float], venue_live: bool = True,
+             mt5_live: bool = True) -> None:
         """Feed the current mids; the previous minute's last values become a
         bar when the minute rolls. Call as often as you like.
 
@@ -1001,7 +1026,9 @@ class Reporter:
         backfill may fill it from the gateway's own closes) instead of
         carrying it forward. Carried, it drew a 46-minute spike to +35 on
         MGC: TWS was down after the Sunday reopen (2026-10-11 22:00-22:46
-        UTC) and Friday's close was recorded against live MT5 prices."""
+        UTC) and Friday's close was recorded against live MT5 prices.
+        ``mt5_live=False`` likewise for the MT5 leg (a frozen quote: the
+        engine's sample filter, ``SPREAD_SAMPLE_LEG_FRESH_S``)."""
         m = minute(now)
         if self._bar_minute is not None and m != self._bar_minute:
             self._flush_bar()
@@ -1011,7 +1038,9 @@ class Reporter:
         elif venue_mid is not None:
             self._bar_venue = float(venue_mid)
             self._mark_venue_t = now
-        if mt5_mid is not None:
+        if not mt5_live:
+            self._bar_mt5 = self._mark_mt5_t = None
+        elif mt5_mid is not None:
             self._bar_mt5 = float(mt5_mid)
             self._mark_mt5_t = now
         self._prune_bars(now)

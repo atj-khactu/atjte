@@ -60,5 +60,40 @@ class MismatchTest(unittest.TestCase):
         self.assertIn("no prices", ratio.describe(0.0916, None))
 
 
+class FitThroughOriginTest(unittest.TestCase):
+    """HEDGE_RATIO_FIT_SYMBOL: k = Σxy / Σx² over the bars both series have."""
+
+    @staticmethod
+    def bars(pairs):
+        return [{"time": t, "close": c} for t, c in pairs]
+
+    def test_an_exact_ratio_is_recovered_on_joined_bars_only(self):
+        x = self.bars([(t, 340.0 + t % 7) for t in range(0, 100 * 3600, 3600)])
+        y = self.bars([(b["time"], 10.9 * b["close"]) for b in x
+                       if b["time"] % 7200 == 0])            # half the bars
+        y.append({"time": 999_999_999, "close": 1.0})       # no partner: ignored
+        fit = ratio.fit_through_origin(y, x, 10)
+        self.assertAlmostEqual(fit["k"], 10.9, places=9)
+        self.assertEqual(fit["n"], 50)
+        self.assertAlmostEqual(fit["rmse"], 0.0, places=6)
+
+    def test_noise_gives_the_least_squares_slope(self):
+        x = self.bars([(1, 100.0), (2, 200.0)])
+        y = self.bars([(1, 1100.0), (2, 2150.0)])
+        fit = ratio.fit_through_origin(y, x, 2)
+        self.assertAlmostEqual(fit["k"], (110000 + 430000) / 50000)
+
+    def test_too_few_bars_and_bad_closes_are_no_fit(self):
+        x = self.bars([(1, 100.0), (2, 0.0), (3, float("nan"))])
+        y = self.bars([(1, 1090.0), (2, 1090.0), (3, 1090.0)])
+        self.assertIsNone(ratio.fit_through_origin(y, x, 2))
+        self.assertIsNone(ratio.fit_through_origin([], [], 2))
+
+    def test_change_guard(self):
+        self.assertTrue(ratio.fit_change_ok(10.95, 10.9, 0.02))
+        self.assertFalse(ratio.fit_change_ok(11.2, 10.9, 0.02))
+        self.assertTrue(ratio.fit_change_ok(20.0, 10.9, None))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

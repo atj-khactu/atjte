@@ -111,6 +111,19 @@ class BollingerSmoothWiringTest(unittest.TestCase):
         self.assertEqual(st["bars_need"], 124)
 
 
+class ExecutionCheckTest(unittest.TestCase):
+    """Market pairs with either trigger, or maker quotes armed by the basis
+    trigger (a venue without instant market fills: Kraken Futures FIX);
+    never a resting limit with no trigger."""
+
+    def test_market_or_triggered_limit(self):
+        bsm._check_execution(True, False)
+        bsm._check_execution(True, True)
+        bsm._check_execution(False, True)
+        with self.assertRaises(RuntimeError):
+            bsm._check_execution(False, False)
+
+
 class MeasuredFirstBackfillTest(unittest.TestCase):
     """The startup series: the bot's own measured minutes (the report's live
     bars) win, the gateways' history fills only the minutes with none, and a

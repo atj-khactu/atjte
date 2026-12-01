@@ -161,6 +161,7 @@ by name. Never print it — this project is livestreamed.
 
 from __future__ import annotations
 
+import concurrent.futures
 import csv
 import json
 import math
@@ -253,6 +254,7 @@ from ..common import blackout as _blackout                             # noqa: E
 from ..common import ratio as _ratio                                   # noqa: E402
 from .tick_log import FILE_NAME as _TICK_FILE, TickLog as _TickLog       # noqa: E402
 from ..common import fx as _fx                                         # noqa: E402
+from ..common.spread_filter import SpikeFilter                          # noqa: E402
 from .venue import KIND_SPOT, KIND_SWAP, Venue                         # noqa: E402
 
 # ── settings ─────────────────────────────────────────────────────────────────
@@ -269,7 +271,7 @@ IDENTITY_SETTING_NAMES = ("EXCHANGE_ID", "SYMBOL_VENUE", "SYMBOL_MT5", "MT5_MAGI
 # engine default (every project would otherwise have to repeat it), which
 # is why they are a separate list rather than identity.
 PROJECT_CHOICE_NAMES = ("ORDER_TRANSPORT", "HEDGE_RATIO", "HEDGE_RATIO_OVERRIDE",
-                        "FX_CONVERSION_SYMBOL", "VENUE_CLIENT", "VENUE_CLIENT_OPTIONS",
+                        "HEDGE_RATIO_FIT_SYMBOL", "FX_CONVERSION_SYMBOL", "VENUE_CLIENT", "VENUE_CLIENT_OPTIONS",
                         "MT5_CLIENT", "MT5_CLIENT_OPTIONS")
 ENGINE_SETTING_NAMES = sorted({n for n in dir(_base) if n.isupper()}
                               | set(IDENTITY_SETTING_NAMES))
@@ -382,7 +384,9 @@ if SIZE_UNIT not in ("units", "contracts"):
 # The instrument PAIR's, like the symbols: every strategy of the project
 # shares the one MT5 hedge book, so a strategy of its own k would re-size the
 # hedge its siblings left — the project file is the only place it may be set.
-for _n in ("HEDGE_RATIO", "HEDGE_RATIO_OVERRIDE", "FX_CONVERSION_SYMBOL"):
+for _n in ("HEDGE_RATIO", "HEDGE_RATIO_OVERRIDE", "FX_CONVERSION_SYMBOL",
+           "HEDGE_RATIO_FIT_SYMBOL", "HEDGE_RATIO_FIT_DAYS", "HEDGE_RATIO_FIT_TIMEFRAME",
+           "HEDGE_RATIO_FIT_UTC", "HEDGE_RATIO_FIT_MAX_CHANGE", "HEDGE_RATIO_FIT_MIN_BARS"):
     if hasattr(_settings, _n):
         raise RuntimeError(f"strategies/{STRATEGY_DIR.name}/strategy_settings.py defines "
                            f"{_n} — it belongs in {PROJECT_SETTINGS_FILE.name} "
@@ -408,8 +412,37 @@ HEDGE_RATIO_OVERRIDE = _cfg("HEDGE_RATIO_OVERRIDE")
 RATIO_OVERRIDDEN = (isinstance(HEDGE_RATIO_OVERRIDE, (int, float))
                     and not isinstance(HEDGE_RATIO_OVERRIDE, bool)
                     and abs(float(HEDGE_RATIO_OVERRIDE) - HEDGE_RATIO) <= 1e-12 * HEDGE_RATIO)
+# k FITTED from the prices (base_settings: HEDGE_RATIO_FIT_SYMBOL); None = off
+HEDGE_RATIO_FIT_SYMBOL = (str(_cfg("HEDGE_RATIO_FIT_SYMBOL") or "").strip() or None)
+HEDGE_RATIO_FIT_DAYS = float(_cfg("HEDGE_RATIO_FIT_DAYS") or 30)
+HEDGE_RATIO_FIT_TIMEFRAME = str(_cfg("HEDGE_RATIO_FIT_TIMEFRAME") or "H1").upper()
+HEDGE_RATIO_FIT_UTC = str(_cfg("HEDGE_RATIO_FIT_UTC") or "21:15")
+HEDGE_RATIO_FIT_MAX_CHANGE = _cfg("HEDGE_RATIO_FIT_MAX_CHANGE")
+HEDGE_RATIO_FIT_MIN_BARS = int(_cfg("HEDGE_RATIO_FIT_MIN_BARS") or 50)
+HEDGE_RATIO_FIT_MIN = 21 * 60 + 15      # minute of the UTC day, set below
+# outside the trading sessions: close-only (exits rest) instead of quiet —
+# True = at any time, a "HH:MM-HH:MM, ..." string = only then, Monday to
+# Friday (BLACKOUT_TZ): the hours the HEDGE can still trade
+_seo = _cfg("SESSION_EXITS_OUTSIDE")
+SESSION_EXITS_OUTSIDE = bool(_seo)
+SESSION_EXITS_RANGES = None          # None = whenever outside the sessions
+if HEDGE_RATIO_FIT_SYMBOL:
+    _m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", HEDGE_RATIO_FIT_UTC)
+    if not _m:
+        raise RuntimeError(f"HEDGE_RATIO_FIT_UTC must be 'HH:MM' (UTC) — got "
+                           f"{HEDGE_RATIO_FIT_UTC!r}")
+    HEDGE_RATIO_FIT_MIN = int(_m[1]) * 60 + int(_m[2])
+    if not HEDGE_RATIO_FIT_DAYS > 0:
+        raise RuntimeError("HEDGE_RATIO_FIT_DAYS must be more than 0")
+    del _m
 BASE_INVENTORY_UNITS = float(_cfg("BASE_INVENTORY_UNITS") or 0.0)
 POSITION_BASE_UNITS = float(_cfg("POSITION_BASE_UNITS") or 0.0)
+BASE_INVENTORY_PCT = _cfg("BASE_INVENTORY_PCT")
+if BASE_INVENTORY_PCT is not None and (isinstance(BASE_INVENTORY_PCT, bool)
+                                       or not isinstance(BASE_INVENTORY_PCT, (int, float))
+                                       or not 0 <= BASE_INVENTORY_PCT <= 100):
+    raise RuntimeError(f"BASE_INVENTORY_PCT must be None or a % from 0 to 100 - got "
+                       f"{BASE_INVENTORY_PCT!r}")
 VENUE_LEVERAGE = _cfg("VENUE_LEVERAGE")
 MIN_QUOTE_FREE_OPEN = float(_cfg("MIN_QUOTE_FREE_OPEN") or 0.0)
 _lease = _cfg("PANEL_LEASE_S")
@@ -421,6 +454,8 @@ QUOTE_REFRESH_INTERVAL_S = _cfg("QUOTE_REFRESH_INTERVAL_S")
 QUOTE_THROTTLE_S = _cfg("QUOTE_THROTTLE_S")
 MT5_TICK_POLL_S = _cfg("MT5_TICK_POLL_S")
 REQUOTE_MIN_MOVE = _cfg("REQUOTE_MIN_MOVE")
+AMEND_NONBLOCKING = bool(_cfg("AMEND_NONBLOCKING"))
+AMEND_MAX_INFLIGHT = max(int(_cfg("AMEND_MAX_INFLIGHT") or 1), 1)
 ORDER_OPS_BURST = _cfg("ORDER_OPS_BURST")
 ORDER_OPS_PER_S = _cfg("ORDER_OPS_PER_S")
 ORDERS_SAFETY_POLL_S = _cfg("ORDERS_SAFETY_POLL_S")
@@ -483,10 +518,13 @@ MT5_COMMENT_MAX = _HO_COMMENT_MAX
 #: the strategy key as the DEFAULT comment writes it: short, so "hedge
 #: <market> <key>" fits MT5_COMMENT_MAX ("hedge XYZ-SP500 fixed_entry_exit"
 #: was 32 characters)
-COMMENT_KEYS = {"fixed_entry_exit": "fee", "grid_futures": "gridf", "bollinger": "boll",
+COMMENT_KEYS = {"fixed_entry_exit": "fee", "grid_futures": "gridf",
+                "grid_futures_spot": "gridfs", "bollinger": "boll",
+                "bollinger_ladder": "boll",
                 "bollinger_fair_basis": "bollf", "bollinger_smooth": "bsm"}
 HEDGE_THRESHOLD_UNITS = _cfg("HEDGE_THRESHOLD_UNITS")
 from ..common.hedge_orders import hedge_lots as _hedge_lots  # noqa: E402
+from ..common.grid_model import _lvl as _grid_lvl  # noqa: E402
 from ..common.hedge_orders import valid_round_fraction as _valid_round_fraction  # noqa: E402
 
 #: the share of an MT5 lot step a hedge's leftover must reach to be sent as a
@@ -501,9 +539,19 @@ if HEDGE_MODE not in ("event", "parity"):
     raise RuntimeError(f"HEDGE_MODE = {HEDGE_MODE!r} is not 'event' or 'parity'")
 # 'limit' (resting quotes) | 'market' (a market PAIR on both legs at once)
 EXECUTION_MODE = str(_cfg("EXECUTION_MODE") or "limit").strip().lower()
-if EXECUTION_MODE not in ("limit", "market"):
-    raise RuntimeError(f"EXECUTION_MODE = {EXECUTION_MODE!r} is not 'limit' or 'market'")
-MARKET_PAIR = EXECUTION_MODE == "market"
+if EXECUTION_MODE not in ("limit", "market", "ioc"):
+    raise RuntimeError(f"EXECUTION_MODE = {EXECUTION_MODE!r} is not 'limit', 'market' or "
+                       f"'ioc'")
+#: 'ioc' (2026-11-30): an armed level fires an IOC LIMIT at the level's own
+#: price for what the level still needs — it takes every depth of the book at
+#: that price or better and cancels the rest — and each fill is hedged at
+#: market by the event hedger as it arrives. A firing mode like 'market'
+#: (nothing rests; a dry run paper-trades), so MARKET_PAIR covers both
+IOC_MODE = EXECUTION_MODE == "ioc"
+MARKET_PAIR = EXECUTION_MODE in ("market", "ioc")
+#: an IOC order is over once the venue answers; its record is settled (the
+#: final filled read, the fills booked, the key freed) this long after
+IOC_SETTLE_S = 0.5
 #: a market-mode DRY RUN is a PAPER run (:meth:`ArbBot._paper_fire`): it sends
 #: nothing, so it attaches READ-ONLY to both gateways and keeps the account's
 #: own book out of everything it reads and reports - its position and hedge
@@ -724,8 +772,14 @@ REF_SYMBOL = str(_cfg("REF_SYMBOL") or "").strip()
 REF_OFFSET_WINDOW_S = float(_cfg("REF_OFFSET_WINDOW_S") or 300.0)
 REF_OFFSET_MIN_S = float(_cfg("REF_OFFSET_MIN_S") or 60.0)
 REF_STALE_S = float(_cfg("REF_STALE_S") or 30.0)
-if PRICE_REFERENCE not in ("mt5", "ibkr"):
-    raise RuntimeError(f"PRICE_REFERENCE must be 'mt5' or 'ibkr' - got {PRICE_REFERENCE!r}")
+#: PRICE_REFERENCE 'databento' (2026-12-01): the Databento gateway's port and
+#: whether its quote is inverted (CME's 6E, USD per EUR, for a EUR-per-USD
+#: pair such as OKX's USDC/EUR)
+REF_GATEWAY_PORT = int(_cfg("REF_GATEWAY_PORT") or 5670)
+REF_INVERSE = bool(_cfg("REF_INVERSE") or False)
+if PRICE_REFERENCE not in ("mt5", "ibkr", "databento"):
+    raise RuntimeError(f"PRICE_REFERENCE must be 'mt5', 'ibkr' or 'databento' - got "
+                       f"{PRICE_REFERENCE!r}")
 if MIN_TOB_SPREAD is not None and (isinstance(MIN_TOB_SPREAD, bool)
                                    or not isinstance(MIN_TOB_SPREAD, (int, float))
                                    or MIN_TOB_SPREAD < 0):
@@ -737,9 +791,10 @@ REPORT_DEALS_S = float(_cfg("REPORT_DEALS_S"))
 #: how far back the report's 1 m bars are filled from the gateways' history
 #: at startup — the control panel's chart window
 REPORT_HISTORY_S = 24 * 3600.0
-#: candles per venue request, and the most requests one history read makes
-#: (an EMPTY page — a closed market, a weekend — is skipped, not the end, so
-#: a 24 h window can take a few more than its two full pages)
+#: candles per venue request, and the requests one history read may make
+#: beyond the window's own full pages (an EMPTY page — a closed market, a
+#: weekend — is skipped, not the end, so a window takes a few more): a 24 h
+#: window up to 2 + 8, a 7-day one (bollinger_smooth's BACKFILL_MIN) 14 + 8
 HISTORY_PAGE = 720
 HISTORY_PAGES = 8
 #: a leg whose history came back EMPTY is asked again this long after, up
@@ -803,6 +858,7 @@ MARGIN_REJECT_PAUSE_S = float(_cfg("MARGIN_REJECT_PAUSE_S") or 0.0)
 #: without one
 FEE_WAIT_S = 10.0
 CLOSE_ONLY = _cfg("CLOSE_ONLY")
+CLOSE_ONLY_ON_VENUE_FEE = bool(_cfg("CLOSE_ONLY_ON_VENUE_FEE") or False)
 RISK_DAY_UTC = bool(_cfg("RISK_DAY_UTC"))
 
 
@@ -985,6 +1041,9 @@ EVENT_SPECS = _blackout.parse_events(MACRO_EVENTS, BLACKOUT_BEFORE_MIN,
 REOPEN_BLACKOUT_S = max(0.0, float(SESSION_REOPEN_BLACKOUT_MIN or 0.0)) * 60.0
 # the trading sessions (Mon..Sun) and the market holidays, same zone
 SESSIONS = _blackout.parse_sessions([_cfg(n) for n in _blackout.SESSION_NAMES])
+if isinstance(_seo, str) and _seo.strip():
+    SESSION_EXITS_RANGES = _blackout.parse_ranges(_seo, "SESSION_EXITS_OUTSIDE")
+del _seo
 HOLIDAY_SPECS = _blackout.parse_holidays(HOLIDAYS, BLACKOUT_ZONE)
 # the shared events calendar, for this strategy's markets (read once, at start)
 BREAK_MARKETS = (_events.split_markets(_cfg("BREAK_MARKETS"))
@@ -1017,6 +1076,7 @@ LEVERAGE = _cfg("LEVERAGE")
 MARGIN_MODE = str(_cfg("MARGIN_MODE") or "isolated").lower()
 DYNAMIC_ALLOCATION = bool(_cfg("DYNAMIC_ALLOCATION"))
 ALLOCATION_PCT = _cfg("ALLOCATION_PCT")
+ACCOUNT_ALLOCATION_PCT = _cfg("ACCOUNT_ALLOCATION_PCT")
 
 
 def _dyn_alloc_on() -> bool:
@@ -1065,6 +1125,17 @@ HEARTBEAT_FRESH_S = 15.0            # a bot_state.json younger than this (and no
                                     # the same window
 STATE_FILE = STRATEGY_DIR / "bot_state.json"          # heartbeat, rewritten every tick
 POSITION_FILE = STRATEGY_DIR / "position_state.json"  # tracked position + orders
+#: the price reference's offset samples (2026-12-01): a restart within
+#: REF_OFFSET_WINDOW_S reloads them instead of measuring the offset again
+REF_OFFSETS_FILE = STRATEGY_DIR / "ref_offsets.json"
+#: 1-min equity snapshots (2026-12-01): report/<this>, one row a minute —
+#: both accounts' value in USD and their total; kept EQUITY_KEEP_DAYS
+EQUITY_1M_FILE = "equity_1m.jsonl"
+EQUITY_KEEP_DAYS = 30
+#: the day's base inventory (BASE_INVENTORY_PCT), held for the risk day
+INVENTORY_FILE = STRATEGY_DIR / "inventory_state.json"
+#: how often the samples are written (s)
+REF_OFFSETS_SAVE_S = 5.0
 FILL_MARKS_FILE = STRATEGY_DIR / "fill_marks.csv"      # every perp fill + the MT5 tick at that moment
 FILL_MARK_LATE_S = 1.0              # ... and the tick this long after it
 # a fill booked with no venue trade behind it (REST cumulative, a cancel's
@@ -1085,7 +1156,15 @@ BASIS_SAMPLE_FRESH_S = 5.0
 # how often the 1 s samples are written for the dashboard (base_settings;
 # every second by default -- the chart is only as live as this file)
 SAMPLES_PERSIST_S = float(_cfg("SAMPLES_PERSIST_S") or 1.0)
+# the spread SAMPLE filter (base_settings): what the recorded series keep out
+SPREAD_SAMPLE_LEG_FRESH_S = float(_cfg("SPREAD_SAMPLE_LEG_FRESH_S") or 0.0)
+SPREAD_SAMPLE_REOPEN_S = float(_cfg("SPREAD_SAMPLE_REOPEN_S") or 0.0)
+SPREAD_SPIKE_MAX = float(_cfg("SPREAD_SPIKE_MAX") or 0.0)
+SPREAD_SPIKE_WINDOW = max(int(_cfg("SPREAD_SPIKE_WINDOW") or 60), 3)
+SPREAD_SPIKE_CONFIRM_S = float(_cfg("SPREAD_SPIKE_CONFIRM_S") or 30.0)
+SPREAD_FILTER_ON = bool(SPREAD_SAMPLE_LEG_FRESH_S or SPREAD_SAMPLE_REOPEN_S or SPREAD_SPIKE_MAX)
 SAMPLES_FILE = STRATEGY_DIR / "spread_1s.json"
+RATIO_FIT_FILE = STRATEGY_DIR / "ratio_fit.json"     # the last FITTED k (HEDGE_RATIO_FIT_SYMBOL)
 # every MT5 tick this bot SAW (when the gateway's push reached it), for the
 # panel's tick analysis of the fills: [receive time, bid, ask, server ms],
 # the last MT5_TICKS_KEEP_S, written every MT5_TICKS_PERSIST_S
@@ -1215,6 +1294,12 @@ def _reload_mt5_ticks() -> list:
     return out
 
 
+def _median(values) -> float:
+    vals = sorted(values)
+    n = len(vals)
+    return vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2.0
+
+
 def _atomic_write(path: Path, obj: dict, indent: Optional[int] = 2) -> None:
     """The state files, through the library's one atomic writer.
 
@@ -1312,7 +1397,12 @@ def _classify_order_error(exc: Exception) -> str:
             or "due to filled" in msg or "invalid order id" in msg
             # Hyperliquid, captured 2026-09-25 (amend / cancel of a gone oid)
             or "cannot modify canceled or filled order" in msg
-            or "order was never placed, already canceled, or filled" in msg):
+            or "order was never placed, already canceled, or filled" in msg
+            # OKX sCode 51503 on an amend / cancel, captured 2026-11-30 (ccxt
+            # raises it as a bare ExchangeError: 362 amends of dead orders
+            # were retried as 'other' in one gold session)
+            or '"scode":"51503"' in msg.replace(" ", "")
+            or "your order has already been filled or canceled" in msg):
         return "gone"
     flat = re.sub(r"[^a-z0-9]", "", msg)
     if ("postwouldexecute" in flat or "postonly" in flat
@@ -1344,6 +1434,7 @@ class OrderRec:
     placed_t: float = 0.0
     last_fill_t: float = 0.0
     taker: bool = False      # placed WITHOUT post-only (ALLOW_TAKER_*)
+    ioc: bool = False        # an IOC (EXECUTION_MODE 'ioc'): settled IOC_SETTLE_S after
     grid_level: Optional[float] = None   # the strategy's own level while the
                                          # quote is priced off the basis avg
     prior_ids: set = field(default_factory=set)   # ids an AMEND replaced: a fill
@@ -1358,6 +1449,18 @@ class OrderRec:
     trades_checked_f: float = -1.0
     trades_checked_units: float = 0.0
     trades_checked_t: float = 0.0
+    #: AMEND_NONBLOCKING: the amends sent and not answered yet, oldest first
+    #: (``{"seq", "price", "level", "grid_level", "order_id", ...}``); ``price``
+    #: above stays the venue-CONFIRMED price until one is answered OK
+    amends: list = field(default_factory=list)
+    amend_seq: int = 0       # the last amend sent
+    amend_ok_seq: int = 0    # the newest amend the venue confirmed
+
+    @property
+    def quoted_price(self) -> float:
+        """Where the order is going: the newest amend in flight, else the
+        confirmed price — what a re-price is judged against."""
+        return self.amends[-1]["price"] if self.amends else self.price
 
     @property
     def remaining(self) -> float:
@@ -1401,10 +1504,14 @@ class ArbBot:
 
     # ``hedge_ok`` is set True again from a dozen places (a booked hedge, a
     # clean parity read); a latched HALT must outlast all of them, so the
-    # attribute reads False while ``hedge_halt`` is set
+    # attribute reads False while ``hedge_halt`` is set - and while the
+    # reconciler could not read both legs from their gateways
+    # (``parity_unread``), which only the reconciler's own read clears
     @property
     def hedge_ok(self) -> bool:
-        return bool(self.__dict__.get("_hedge_ok", True)) and not self.__dict__.get("hedge_halt")
+        return (bool(self.__dict__.get("_hedge_ok", True))
+                and not self.__dict__.get("hedge_halt")
+                and not self.__dict__.get("parity_unread"))
 
     @hedge_ok.setter
     def hedge_ok(self, value: bool) -> None:
@@ -1663,6 +1770,13 @@ class ArbBot:
         self._basis_now: Optional[tuple[float, float, float]] = None   # (ts, bid, ask)
         self._sample_t = 0.0           # last 1 s sample time
         self._samples_persist_t = 0.0  # last spread_1s.json write
+        # the spread SAMPLE filter (SPREAD_SAMPLE_* / SPREAD_SPIKE_*): why the
+        # live spread is not recorded right now (None = recorded), and the
+        # current run of left-out samples for the log
+        self._spike = SpikeFilter(SPREAD_SPIKE_MAX, SPREAD_SPIKE_WINDOW, SPREAD_SPIKE_CONFIRM_S)
+        self.sample_reject: Optional[str] = None
+        self._reject_run: Optional[list] = None     # [reason, first t, count]
+        self.samples_dropped = 0
         # basis trigger (BASIS_TRIGGER): rolling window of side-aware basis
         # samples (ts, perp_bid − ref_bid, perp_ask − ref_ask), one per fast
         # pass, time-evicted; the averages gate order submission and
@@ -2022,12 +2136,35 @@ class ArbBot:
                     f"this account; stop it first (or wait "
                     f"{HEARTBEAT_FRESH_S:.0f} s)")
 
+    #: the market kind a strategy TYPE trades (2026-12-01): None = either;
+    #: 'spot' = spot pairs only; 'futures' = perpetuals and dated futures
+    #: only. Spot trading and futures trading are separate types, and each
+    #: refuses the other's market at start (:meth:`_check_market_kind`)
+    MARKET_ONLY: Optional[str] = None
+    #: the type to use instead, named in the refusal
+    MARKET_ALT_TYPE: str = ""
+
+    def _check_market_kind(self) -> None:
+        if self.MARKET_ONLY is None:
+            return
+        spot = not self.is_perp
+        if spot != (self.MARKET_ONLY == "spot"):
+            raise RuntimeError(
+                f"{SYMBOL_VENUE} on {EXCHANGE_ID} is a "
+                f"{'spot pair' if spot else 'perpetual / dated future'}, and the "
+                f"{self.STRATEGY_LABEL} trades "
+                f"{'spot pairs only' if self.MARKET_ONLY == 'spot' else 'perpetuals and dated futures only'}"
+                + (f" — use the {self.MARKET_ALT_TYPE} strategy type"
+                   if self.MARKET_ALT_TYPE else ""))
+
     def _venue_ready(self) -> None:
         """Hook: the venue's markets are loaded (``self.venue.exchange``
         answers), nothing hedges or quotes yet. A strategy that needs a
         market fact to start (a dated future's expiry) checks it here —
         :meth:`_banner` runs before any connection. An override calls this
-        first: it is where sizes in contracts become base units."""
+        first: it is where sizes in contracts become base units, and where
+        the type's market kind is checked (MARKET_ONLY)."""
+        self._check_market_kind()
         if SIZE_UNIT == "contracts":
             self._sizes_to_units(float(self.venue.contract_size or 1.0))
 
@@ -2085,9 +2222,24 @@ class ArbBot:
         # Venue.connect() attaches to the venue's gateway (waiting for it),
         # loads the markets it hands over and reads every crypto-side fact
         # (kind, precision, contract size, initial-margin rate) — see
-        # atjte.engines.arb.venue
-        self.venue.connect()
-        if MARKET_PAIR and not getattr(self.venue.client, "market_orders", False):
+        # atjte.engines.arb.venue. A stop while it waits ends the run (the
+        # wait polls the stop signal and the panel lease)
+        from atjte.clients.gateway.base import GatewayWaitStopped
+        try:
+            self.venue.client.stop_wait = self._startup_stop_reason
+        except AttributeError:
+            pass
+        try:
+            self.venue.connect()
+        except GatewayWaitStopped as e:
+            _log(f"{e} while waiting for the venue's gateway — shutting down cleanly")
+            raise _StartupStopped() from None
+        if IOC_MODE and not getattr(self.venue.client, "ioc_orders", False):
+            raise RuntimeError(
+                f"EXECUTION_MODE = 'ioc' needs a venue gateway that sends IOC limit "
+                f"orders; {type(self.venue.client).__name__} does not")
+        if MARKET_PAIR and not IOC_MODE and not getattr(self.venue.client, "market_orders",
+                                                         False):
             raise RuntimeError(
                 f"EXECUTION_MODE = 'market' needs a venue leg that fills market orders "
                 f"at once (atjte.clients.gateway.MT5VenueClient); "
@@ -2140,7 +2292,7 @@ class ArbBot:
         # process opens no venue socket of its own
         self.feed = self.venue.client.make_feed(on_fill=self._on_ws_fill,
                                                 on_ticker=self._wake.set)
-        if PRICE_REFERENCE == "ibkr":
+        if PRICE_REFERENCE != "mt5":
             self._connect_ref()
 
         # MARKET_KIND is a guard, not a switch: a symbol typo that lands on
@@ -2159,6 +2311,7 @@ class ArbBot:
 
         specs = self.mt5.get_symbol_specs(SYMBOL_MT5)
         self._setup_fx(specs)
+        self._setup_ratio_fit()              # a FITTED k, before anything sizes off it
         # the hedge's overnight swap terms, for the report (the panel shows
         # them annualized beside the perp's funding)
         self.mt5_swap = _reporting.swap_terms(specs.get("raw") or {})
@@ -2167,6 +2320,21 @@ class ArbBot:
         # unit, fx = MT5 currency per venue currency: 1 on same-currency legs)
         self._broker_contract = float(specs["contract_size"])
         self.contract_size = self._broker_contract / (HEDGE_RATIO * self.fx_rate)
+        if callable(getattr(self.mt5, "units_per_lot", None)):
+            # an INVERSE hedge (IbkrHedgeInverseGatewayClient): what one
+            # contract hedges moves with the price (M x p**2), so the client
+            # says it, now and from then on (_refresh_lot_units)
+            upl = self.mt5.units_per_lot(SYMBOL_MT5)
+            if upl is not None:
+                if upl <= 0:
+                    raise RuntimeError(f"{SYMBOL_MT5}: the inverse hedge cannot be sized "
+                                       f"(no price for it yet)")
+                self._broker_contract = float(upl)
+                self.contract_size = self._broker_contract / (HEDGE_RATIO * self.fx_rate)
+                self._lot_units_t = time.time()
+                _log(f"{SYMBOL_MT5}: INVERSE hedge — one contract hedges "
+                     f"{self.contract_size:.4g} venue units at this price (re-sized as it "
+                     f"moves); prices, sides and the book are the future's, inverted")
         self.volume_min = specs["volume_min"]
         self.volume_step = specs["volume_step"]
         self.volume_max = float(specs.get("volume_max") or 0.0)
@@ -2241,6 +2409,8 @@ class ArbBot:
         self._start_fill_catch_up()
 
         self._refresh_balances(time.time(), force=True)
+        if self._auto_inventory(time.time(), startup=True):
+            self._read_venue_position()      # the position against the new inventory
         mt5_units = self._read_mt5_net_units()
         if self.venue_pos_units is None and not self._pos_state_loaded:
             if abs(self.pos_units) < POS_EPS and abs(mt5_units) >= HEDGE_THRESHOLD_UNITS:
@@ -2717,6 +2887,8 @@ class ArbBot:
             if getattr(tr, "fee", None) is not None and self._fee_arrived(tr):
                 continue   # the fee of a fill already booked (IBKR)
             rec = self._rec_by_order_id(tr.order_id) if tr.order_id else None
+            if rec is None and tr.order_id and self._hold_fill(tr):
+                continue   # a replacement's fill: booked once its amend reply names it
             if rec is None:
                 # ignore silently when it's a pre-start trade (the fills
                 # snapshot replays recent fills on every ws (re)connect) or
@@ -3157,16 +3329,77 @@ class ArbBot:
             self._ref_offsets.popleft()
         span = now - self._ref_offsets[0][0]
         if self.ref_offset is not None or span >= REF_OFFSET_MIN_S:
-            vals = sorted(x[1] for x in self._ref_offsets)
-            n = len(vals)
-            self.ref_offset = (vals[n // 2] if n % 2
-                               else (vals[n // 2 - 1] + vals[n // 2]) / 2.0)
+            self.ref_offset = _median(x[1] for x in self._ref_offsets)
+        if now - self.__dict__.get("_ref_saved_t", 0.0) >= REF_OFFSETS_SAVE_S:
+            self._ref_saved_t = now
+            self._save_ref_offsets()
+
+    def _ref_identity(self) -> dict:
+        """What the saved samples are FOR: another reference, hedge symbol,
+        inversion or hedge ratio measures another offset."""
+        return {"source": PRICE_REFERENCE, "ref_symbol": REF_SYMBOL,
+                "mt5_symbol": SYMBOL_MT5, "inverse": bool(REF_INVERSE)}
+
+    def _save_ref_offsets(self) -> None:
+        try:
+            _atomic_write(REF_OFFSETS_FILE, {**self._ref_identity(),
+                                             "samples": [[round(t, 3), o] for t, o
+                                                         in self._ref_offsets]},
+                          indent=None)
+        except Exception as e:                              # noqa: BLE001
+            self._log_once("ref_offsets_save", f"price reference: offset samples not "
+                                               f"saved ({e})")
+
+    def _load_ref_offsets(self, now: Optional[float] = None) -> int:
+        """At start: the samples saved within the last REF_OFFSET_WINDOW_S
+        for this same reference (2026-12-01) — a restart quotes at once
+        instead of measuring the offset again. The offset is taken only when
+        they span REF_OFFSET_MIN_S, as when measured live. Returns how many
+        were reloaded."""
+        now = time.time() if now is None else now
+        try:
+            d = json.loads(REF_OFFSETS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(d, dict) or any(d.get(k) != v
+                                          for k, v in self._ref_identity().items()):
+            return 0
+        keep = deque()
+        for row in d.get("samples") or ():
+            try:
+                t, o = float(row[0]), float(row[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if now - REF_OFFSET_WINDOW_S <= t <= now:
+                keep.append((t, o))
+        if not keep:
+            return 0
+        self._ref_offsets = keep
+        if keep[-1][0] - keep[0][0] >= REF_OFFSET_MIN_S:      # the samples' own span
+            self.ref_offset = _median(o for _t, o in keep)
+        return len(keep)
 
     def _connect_ref(self) -> None:
+        self._connect_ref_lease()
+        n = self._load_ref_offsets()
+        if n:
+            offs = self._ref_offsets
+            span = offs[-1][0] - offs[0][0]
+            _log(f"price reference: {n} offset sample(s) of the last "
+                 f"{REF_OFFSET_WINDOW_S:g} s reloaded ({span:.0f} s span)"
+                 + (f" — offset {self.ref_offset:+.6g}, quoting without a new warm-up"
+                    if self.ref_offset is not None else
+                    f" — measuring on until {REF_OFFSET_MIN_S:g} s"))
+
+    def _connect_ref_lease(self) -> None:
         """PRICE_REFERENCE 'ibkr': a READ-ONLY lease on the venue's own
         gateway for REF_SYMBOL - it places nothing and never clashes with
         the bot's own lease; its ticker pushes wake the loop like the
-        venue's."""
+        venue's. 'databento': a read-only lease on the Databento gateway
+        (REF_GATEWAY_PORT) streaming REF_SYMBOL, inverted with REF_INVERSE."""
+        if PRICE_REFERENCE == "databento":
+            self._connect_databento_ref()
+            return
         if EXCHANGE_ID != "ibkr":
             raise RuntimeError(f"PRICE_REFERENCE = 'ibkr' needs an IBKR venue (EXCHANGE_ID "
                                f"'ibkr', the reference comes from its gateway) - this "
@@ -3194,6 +3427,24 @@ class ArbBot:
              f"+ the MT5 half spread; hedges stay on MT5. No quotes until "
              f"{REF_OFFSET_MIN_S:g} s of offset are measured, nor while the reference "
              f"is down or unchanged >{REF_STALE_S:g} s")
+
+    def _connect_databento_ref(self) -> None:
+        if not REF_SYMBOL:
+            raise RuntimeError("PRICE_REFERENCE = 'databento' needs REF_SYMBOL (the Databento "
+                               "symbol, e.g. '6EH7')")
+        from atjte.engines.arb.ref_feed import DatabentoRefFeed
+        feed = DatabentoRefFeed(REF_SYMBOL, port=REF_GATEWAY_PORT, inverse=REF_INVERSE,
+                                client=f"{PROJECT_DIR.name}_{STRATEGY_DIR.name}_ref",
+                                on_ticker=self._wake.set, log=_log)
+        feed.connect()            # in the background: a gateway not up yet is waited for
+        self.ref_client = self.ref_feed = feed
+        _log(f"PRICE REFERENCE (experimental): quotes priced off Databento {REF_SYMBOL}"
+             + (" inverted (1 / price)" if REF_INVERSE else "")
+             + f" from the Databento gateway on port {REF_GATEWAY_PORT} + the measured "
+             f"offset to {SYMBOL_MT5} (rolling median, {REF_OFFSET_WINDOW_S:g} s) + the "
+             f"hedge half spread; hedges stay on {SYMBOL_MT5}. No quotes until "
+             f"{REF_OFFSET_MIN_S:g} s of offset are measured, nor while the reference is "
+             f"down or unchanged >{REF_STALE_S:g} s")
 
     def _ref_gate(self) -> Optional[str]:
         """Why the IBKR price reference is unfit to quote on (None = fit).
@@ -3392,6 +3643,144 @@ class ArbBot:
              f"Between re-sizings the hedge carries {FX_CONVERSION_SYMBOL} exposure, "
              f"and the MT5 leg's PnL moves with it")
 
+    # -- the FITTED hedge ratio (HEDGE_RATIO_FIT_SYMBOL) ------------------------
+    @staticmethod
+    def _ratio_fit_due(ts: float) -> float:
+        """The first scheduled fit moment (HEDGE_RATIO_FIT_UTC) after ``ts``."""
+        day0 = ts - ts % 86400.0
+        due = day0 + HEDGE_RATIO_FIT_MIN * 60.0
+        return due if due > ts else due + 86400.0
+
+    def _fit_ratio_now(self, now: float) -> Optional[dict]:
+        """k = the through-origin regression of HEDGE_RATIO_FIT_SYMBOL's closes
+        on SYMBOL_MT5's, the last HEDGE_RATIO_FIT_DAYS of the hedge gateway's
+        bars. None = too few joined bars. Raises when a read fails."""
+        frm = datetime.fromtimestamp(now - HEDGE_RATIO_FIT_DAYS * 86400.0, tz=timezone.utc)
+        to = datetime.fromtimestamp(now, tz=timezone.utc)
+        y = self.mt5.rates(HEDGE_RATIO_FIT_SYMBOL, frm, to, HEDGE_RATIO_FIT_TIMEFRAME)
+        x = self.mt5.rates(SYMBOL_MT5, frm, to, HEDGE_RATIO_FIT_TIMEFRAME)
+        fit = _ratio.fit_through_origin(y, x, HEDGE_RATIO_FIT_MIN_BARS)
+        if fit is None:
+            self.ratio_fit_note = (f"{len(y or ())} {HEDGE_RATIO_FIT_SYMBOL} / "
+                                   f"{len(x or ())} {SYMBOL_MT5} bars: fewer than "
+                                   f"{HEDGE_RATIO_FIT_MIN_BARS} joined")
+            return None
+        fit.update(ts=now, y=HEDGE_RATIO_FIT_SYMBOL, x=SYMBOL_MT5,
+                   timeframe=HEDGE_RATIO_FIT_TIMEFRAME, days=HEDGE_RATIO_FIT_DAYS)
+        return fit
+
+    def _setup_ratio_fit(self) -> None:
+        """At start: the k of this fit period (reused from ratio_fit.json when
+        no scheduled fit has passed since it), else a fresh fit. No fit =
+        refusing to start; a fit too far from the last one too (a bad bar, a
+        split -- delete ratio_fit.json to take it)."""
+        self.ratio_fit = None
+        self.ratio_fit_note = None
+        self._ratio_job = None
+        self._ratio_retry_t = 0.0
+        if not HEDGE_RATIO_FIT_SYMBOL:
+            return
+        now = time.time()
+        try:
+            saved = json.loads(RATIO_FIT_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = None
+        same = (isinstance(saved, dict) and saved.get("y") == HEDGE_RATIO_FIT_SYMBOL
+                and saved.get("x") == SYMBOL_MT5
+                and saved.get("timeframe") == HEDGE_RATIO_FIT_TIMEFRAME
+                and float(saved.get("days") or 0) == HEDGE_RATIO_FIT_DAYS
+                and float(saved.get("k") or 0) > 0)
+        if same and now < self._ratio_fit_due(float(saved.get("ts") or 0)):
+            self._apply_ratio_fit(saved, startup=True, how="reused from ratio_fit.json")
+            return
+        fit = self._fit_ratio_now(now)
+        if fit is None:
+            raise RuntimeError(f"HEDGE_RATIO_FIT_SYMBOL: no fit ({self.ratio_fit_note}) "
+                               f"-- refusing to start")
+        if same and not _ratio.fit_change_ok(fit["k"], saved["k"], HEDGE_RATIO_FIT_MAX_CHANGE):
+            raise RuntimeError(f"HEDGE_RATIO_FIT_SYMBOL: the fit k {fit['k']:.6g} is more than "
+                               f"{float(HEDGE_RATIO_FIT_MAX_CHANGE) * 100:g}% from the last one "
+                               f"{float(saved['k']):.6g} -- refusing to start (a bad bar, a "
+                               f"split?). Delete {RATIO_FIT_FILE.name} to take it.")
+        self._apply_ratio_fit(fit, startup=True, how="fitted")
+
+    def _apply_ratio_fit(self, fit: dict, startup: bool, how: str) -> None:
+        """Make ``fit["k"]`` the running HEDGE_RATIO. At start that is all
+        (nothing is sized yet); later it re-sizes the hedge like an FX
+        re-size: the venue-units-per-lot factor moves and the parity check
+        hedges the gap once."""
+        global HEDGE_RATIO
+        old = HEDGE_RATIO
+        HEDGE_RATIO = float(fit["k"])
+        self.ratio_fit = {k: (round(v, 8) if isinstance(v, float) else v)
+                          for k, v in fit.items()}
+        self.ratio_fit_note = None
+        try:
+            tmp = RATIO_FIT_FILE.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self.ratio_fit), encoding="utf-8")
+            os.replace(tmp, RATIO_FIT_FILE)
+        except OSError as e:
+            _log(f"WARNING: {RATIO_FIT_FILE.name} not written ({type(e).__name__}: {e})")
+        rel = fit.get("rel_rmse")
+        _log(f"hedge ratio {how}: k = {HEDGE_RATIO:.6g} {SYMBOL_MT5} per venue unit "
+             f"({fit.get('y')} = k x {fit.get('x')}, {fit.get('n')} "
+             f"{fit.get('timeframe')} bars over {float(fit.get('days') or 0):g} d, through "
+             f"the origin; rmse {float(fit.get('rmse') or 0):.4g}"
+             + (f" = {rel * 100:.3f}%" if rel else "") + ")"
+             + ("" if startup else f"; was {old:.6g} -- the parity check re-sizes the hedge"))
+        if startup:
+            return
+        self.contract_size = self._broker_contract / (HEDGE_RATIO * self.fx_rate)
+        if self.hedger is not None:
+            self.hedger.contract_size = self.contract_size
+        self._rederive_lot_gates()
+        self._hedge_dirty = True
+
+    def _refresh_ratio_fit(self, now: float) -> None:
+        """Once a day at HEDGE_RATIO_FIT_UTC: fit again in a background thread
+        (TWS history takes seconds; the loop must not wait), and take the
+        result on a later pass. A failed fit keeps the k and retries in 10 min;
+        a fit too far from the running k is not taken (retried in an hour)."""
+        if not HEDGE_RATIO_FIT_SYMBOL or self.ratio_fit is None:
+            return
+        job = self._ratio_job
+        if job is not None:
+            if job["thread"].is_alive():
+                return
+            self._ratio_job = None
+            fit, err = job.get("fit"), job.get("error")
+            if fit is None:
+                self._ratio_retry_t = now + 600.0
+                self.ratio_fit_note = err or self.ratio_fit_note
+                _log(f"WARNING: hedge ratio re-fit failed ({self.ratio_fit_note}) -- "
+                     f"k stays {HEDGE_RATIO:.6g}, retry in 10 min")
+                return
+            if not _ratio.fit_change_ok(fit["k"], HEDGE_RATIO, HEDGE_RATIO_FIT_MAX_CHANGE):
+                self._ratio_retry_t = now + 3600.0
+                self.ratio_fit_note = (f"re-fit k {fit['k']:.6g} is more than "
+                                       f"{float(HEDGE_RATIO_FIT_MAX_CHANGE) * 100:g}% from "
+                                       f"{HEDGE_RATIO:.6g} -- not taken")
+                _log("WARNING: hedge ratio " + self.ratio_fit_note)
+                return
+            self._apply_ratio_fit(fit, startup=False, how="re-fitted")
+            return
+        if (now < self._ratio_fit_due(float(self.ratio_fit.get("ts") or 0))
+                or now < self._ratio_retry_t):
+            return
+        job = {}
+
+        def work() -> None:
+            try:
+                job["fit"] = self._fit_ratio_now(now)
+                if job["fit"] is None:
+                    job["error"] = self.ratio_fit_note
+            except Exception as e:                          # noqa: BLE001
+                job["error"] = f"{type(e).__name__}: {e}"
+
+        job["thread"] = threading.Thread(target=work, name="ratio-fit", daemon=True)
+        self._ratio_job = job
+        job["thread"].start()
+
     def _refresh_fx(self, now: float) -> None:
         """Once a minute look at the H1 open; on a NEW hour's rate re-size
         the hedge to it: the venue-units-per-lot factor moves, the parity
@@ -3417,6 +3806,42 @@ class ArbBot:
         self._rederive_lot_gates()
         _log(f"{FX_CONVERSION_SYMBOL} hourly rate {old:g} -> {rate:g}: the hedge is now "
              f"{HEDGE_RATIO * rate:g} MT5 units per venue unit -- the parity check re-sizes it")
+        self._hedge_dirty = True
+
+    #: how often an inverse hedge's size per contract is re-read, and the
+    #: move (fraction) that re-sizes it
+    LOT_UNITS_POLL_S = 60.0
+    LOT_UNITS_MOVE = 0.002
+
+    def _refresh_lot_units(self, now: float) -> None:
+        """An INVERSE hedge: once a minute re-read what one contract hedges
+        (``units_per_lot``, M x p**2); a move past LOT_UNITS_MOVE re-sizes
+        the hedge as an FX re-size does — the parity check then hedges the
+        value gap once it clears HEDGE_THRESHOLD_UNITS."""
+        upl_fn = getattr(self.mt5, "units_per_lot", None)
+        if not callable(upl_fn) or now - getattr(self, "_lot_units_t", 0.0) < self.LOT_UNITS_POLL_S:
+            return
+        self._lot_units_t = now
+        try:
+            upl = upl_fn(SYMBOL_MT5)
+        except Exception as e:                              # noqa: BLE001
+            self._log_once("lot_units", f"WARNING: {SYMBOL_MT5} size per contract unread "
+                                        f"({type(e).__name__}: {e}) -- kept at "
+                                        f"{self.contract_size:.4g} venue units")
+            return
+        if not upl or upl <= 0:
+            return
+        self._last_msgs.pop("lot_units", None)
+        old = self._broker_contract
+        if old and abs(upl - old) / old < self.LOT_UNITS_MOVE:
+            return
+        self._broker_contract = float(upl)
+        self.contract_size = self._broker_contract / (HEDGE_RATIO * self.fx_rate)
+        if self.hedger is not None:
+            self.hedger.contract_size = self.contract_size
+        self._rederive_lot_gates()
+        _log(f"{SYMBOL_MT5}: one contract now hedges {self.contract_size:.4g} venue units "
+             f"(was {old / (HEDGE_RATIO * self.fx_rate):.4g}) -- the parity check re-sizes it")
         self._hedge_dirty = True
 
     # ── hedging (MT5 leg) ────────────────────────────────────────────────────
@@ -3505,14 +3930,23 @@ class ArbBot:
                            f"{EXCHANGE_ID} reads {self.pos_fault['read']:+g}, this bot's "
                            f"fills say {self.pos_fault['expected']:+g} {UNIT_LABEL}{wait}")
             return
+        venue_units: Optional[float] = None
         if LIVE_TRADING:
             try:
-                self._read_venue_position()
+                if source == "fill":
+                    self._read_venue_position()
+                else:
+                    # the reconciler and the startup hedge to what the
+                    # GATEWAY says now, never to the anchor (_venue_parity_units)
+                    venue_units = self._venue_parity_units(settle=False)
             except Exception as e:
                 self.hedge_ok = False
                 _log(f"ERROR: hedge ({source}) perp position read failed: {e} "
                      f"— quotes down; reconcile will re-check and fix (next "
                      f"window <= {RECONCILE_INTERVAL_S / 60:g} min)")
+                if source != "fill":
+                    self._parity_unreadable(f"parity hedge ({source}): {type(e).__name__}: "
+                                            f"{e}", time.time())
                 return
             if source != "fill" and (self._pos_suspect_since is not None
                                      or self.pos_fault is not None):
@@ -3534,8 +3968,16 @@ class ArbBot:
                                f"bot's fills say {self.venue_pos_units or 0:+g} {UNIT_LABEL} "
                                f"— no MT5 order until the figures agree")
                 return
+        if venue_units is None:
+            if LIVE_TRADING and source != "fill" and not _is_paper():
+                # no gateway read: NO hedge, and no trading. The anchor is
+                # never a stand-in for the venue here; the reconciler reads again
+                self._parity_unreadable(f"parity hedge ({source}): no {EXCHANGE_ID} "
+                                        f"position read from the gateway", time.time())
+                return
+            venue_units = self._venue_exposure_units()
         self.mt5_net_units = self._read_mt5_net_units()
-        delta_units = round(-self._venue_exposure_units() - self.mt5_net_units, 8)  # see hedger
+        delta_units = round(-venue_units - self.mt5_net_units, 8)  # see hedger
         if abs(delta_units) < HEDGE_THRESHOLD_UNITS:
             self.hedge_ok = True
             self._hand_off_to_hedger(source, delta_units, 0.0)
@@ -3889,7 +4331,7 @@ class ArbBot:
                  f"vs {b.size:g} lot short #{b.position_id}")
 
     # ── the venue position (venue truth) + margin ────────────────────────────
-    def _read_venue_position(self) -> None:
+    def _read_venue_position(self, settle: bool = True) -> None:
         """One round-trip for the crypto leg's real position, in base units,
         and the extras that go with it. What that means depends on the market
         kind and is resolved in ``atjte.engines.arb.venue``:
@@ -3905,7 +4347,8 @@ class ArbBot:
         if _is_paper():
             self._paper_position_read()
             return
-        if MARKET_PAIR and time.time() - self._last_fire_t < PAIR_POSITION_SETTLE_S:
+        if (settle and MARKET_PAIR
+                and time.time() - self._last_fire_t < PAIR_POSITION_SETTLE_S):
             # the terminal may not list the new ticket yet: the read is OWED,
             # not dropped - _refresh_balances makes it once the settle is over.
             # Dropped, the fill's "read again" was spent on this skip, and with
@@ -4140,14 +4583,66 @@ class ArbBot:
         """The crypto-leg exposure MT5 must offset."""
         return self._position_units()
 
-    def _parity_drift_units(self) -> float:
-        """Real cross-venue exposure: perp position + MT5 net units, both
-        re-read from the venues. The bot's tracked ``pos_units`` is fill
-        bookkeeping only and takes no part in parity."""
-        if LIVE_TRADING:
-            self._read_venue_position()
+    def _venue_parity_units(self, settle: bool = True) -> Optional[float]:
+        """The venue leg as the reconciler measures it: the GATEWAY's answer,
+        read now — never the bot's anchor. The anchor is fill bookkeeping:
+        a fill left out of it (:data:`POSITION_READ_SETTLE_S`) or a read
+        skipped while a pair settles left it a fill behind, and the
+        reconciler hedged that fill a second time (2026-11-23 16:07:11,
+        XAUUSD247: sold 0.01 lot on a +1 oz "drift" that was the exit 3 s
+        before; two more fixes undid it and the third halted the bot).
+        None = no read could be taken now (a pair is settling and
+        ``settle``): the caller waits. A dry run has only its own book."""
+        if not LIVE_TRADING or _is_paper():
+            return self._venue_exposure_units()
+        t0 = time.time()
+        self._read_venue_position(settle=settle)
+        if self._venue_read_units is None or self._venue_read_t < t0:
+            return None
+        return float(self._venue_read_units)
+
+    def _parity_drift_units(self, settle: bool = True) -> Optional[float]:
+        """Real cross-venue exposure: the venue position + MT5 net units,
+        both read from their gateways now (:meth:`_venue_parity_units`).
+        None when the venue could not be read yet. The bot's tracked
+        ``pos_units`` and anchor are fill bookkeeping and take no part."""
+        venue = self._venue_parity_units(settle=settle)
+        if venue is None:
+            return None
         self.mt5_net_units = self._read_mt5_net_units()
-        return round(self._venue_exposure_units() + self.mt5_net_units, 8)
+        return round(venue + self.mt5_net_units, 8)
+
+    def _reconciler_read(self, now: float) -> Optional[float]:
+        """The reconciler's parity read, or None. No read - a gateway that
+        errs, a venue read skipped while a pair settles - means the
+        reconciler cannot see the exposure it is there to fix, so TRADING
+        STOPS (:meth:`_parity_unreadable`) until it reads both legs again;
+        a stopped bot also lets a pair's settle run out, so the read comes."""
+        try:
+            drift = self._parity_drift_units()
+        except Exception as e:                              # noqa: BLE001
+            self._parity_unreadable(f"{type(e).__name__}: {e}", now)
+            return None
+        if drift is None:
+            self._parity_unreadable(f"no {EXCHANGE_ID} position read yet (a pair settling)",
+                                    now)
+            return None
+        self._parity_read_ok()
+        return drift
+
+    def _parity_unreadable(self, why: str, now: float) -> None:
+        """Latch ``parity_unread``: ``hedge_ok`` reads False (quotes and
+        pairs stop) and the reconciler re-reads every second until both
+        gateways answer."""
+        if not self.__dict__.get("parity_unread"):
+            _log(f"RECONCILE: cannot read parity from the gateways ({why}) - TRADING "
+                 f"STOPPED until the reconciler reads both legs")
+        self.__dict__["parity_unread"] = why
+        self._recheck_at = now + 1.0
+
+    def _parity_read_ok(self) -> None:
+        if self.__dict__.pop("parity_unread", None):
+            _log("RECONCILE: both legs read from the gateways again - trading may resume")
 
     def _parity_watch(self, now: float) -> None:
         """On every venue position read (BALANCE_REFRESH_S): the venue
@@ -4191,10 +4686,13 @@ class ArbBot:
                 if now < self._recheck_defer_until:
                     self._recheck_at = now + 1.0
                     return
+            # both legs from their gateways, or no trading until they are
+            drift = self._reconciler_read(now)
+            if drift is None:
+                return
             self._recheck_defer_until = None
             self._recheck_at = None
             self._next_check_at = now + RECONCILE_INTERVAL_S
-            drift = self._parity_drift_units()
             self._note_parity(drift, now)
             if abs(drift) >= RECONCILE_TOLERANCE_UNITS:
                 if self.hedge_halt:
@@ -4229,13 +4727,15 @@ class ArbBot:
                 self._rebase_hedger_if_quiet(drift, now, "re-check parity")
             return
         if now >= self._next_check_at:
+            drift = self._reconciler_read(now)
+            if drift is None:
+                return                  # trading stopped; the re-check reads again
             self.counters["reconcile_checks"] += 1
-            drift = self._parity_drift_units()
             self._note_parity(drift, now)
             if abs(drift) >= RECONCILE_TOLERANCE_UNITS:
                 self._recheck_at = now + RECONCILE_RECHECK_DELAY_S
                 _log(f"reconcile: exposure drift {drift:+.4f} units "
-                     f"(perp {self._venue_exposure_units():+.4f} vs MT5 "
+                     f"(perp {drift - self.mt5_net_units:+.4f} vs MT5 "
                      f"{self.mt5_net_units:+.4f}) — "
                      f"re-checking in {RECONCILE_RECHECK_DELAY_S:g}s")
             else:
@@ -4428,7 +4928,8 @@ class ArbBot:
                 tk = self.venue_ticker
                 mid = getattr(tk, "mid", None) if tk is not None else None
                 self._spot_value = self.venue.value_balances(
-                    {self.venue.base: mid} if mid else {}, now=now)
+                    _venues.pair_usd_hints(self.venue.base, self.venue.quote, mid),
+                    now=now)
             except Exception as e:
                 self._log_once("spot_value", f"warning: account not valued: "
                                              f"{type(e).__name__}: {e}")
@@ -4461,6 +4962,8 @@ class ArbBot:
             reasons.append(f"position fault: {EXCHANGE_ID} reads {self.pos_fault['read']:+g} "
                            f"{UNIT_LABEL}, this bot's fills say "
                            f"{self.pos_fault['expected']:+g} (parity hedges frozen)")
+        if getattr(self, "_session_exits_state", False):
+            reasons.append("outside the trading sessions: exits only (SESSION_EXITS_OUTSIDE)")
         if self.derisk_active:
             reasons.append("liquidation threshold hit (sticky until restart): "
                            + "; ".join(self.derisk_reasons))
@@ -5222,6 +5725,9 @@ class ArbBot:
         self._roll_day()
         self._accrue_funding()
         self._poll_funding_history(now)
+        # the funding RATES of the last 7 days (engines.arb.funding_rates)
+        from atjte.engines.arb import funding_rates as _funding_rates
+        _funding_rates.poll(self, now, SYMBOL_VENUE, self._log_once)
         self._refresh_swap(now)
         mark = self.mark_px or (self.venue_ticker.mid if self.venue_ticker else None)
         # a leg holding a position with no basis (the venue reported no entry
@@ -5638,7 +6144,7 @@ class ArbBot:
         if size is None:
             return []
         return [DesiredOrder(key=RISK_FLAT_KEY, side=side, purpose="exit",
-                             level_index=0, level=round(level, 4) + 0.0,
+                             level_index=0, level=_grid_lvl(level),
                              size=round(size, 8))]
 
     # ── trading blackouts (see atjte.engines.common.blackout) ─────────────────────────
@@ -5716,15 +6222,38 @@ class ArbBot:
                     f"(quotes resume in {until - now:.0f}s)")
         return None
 
+    def _session_exits_only(self, now: float) -> bool:
+        """SESSION_EXITS_OUTSIDE: the blackout in force is ONLY the gap
+        between trading sessions (no break, event, holiday or reopen guard),
+        so the bot runs close-only instead of quiet."""
+        if not SESSION_EXITS_OUTSIDE:
+            return False
+        w = getattr(self, "blackout", None)
+        if w is None or w.kind != "session" or not w.contains(now):
+            return False
+        if SESSION_EXITS_RANGES is not None:
+            local = datetime.fromtimestamp(now, BLACKOUT_ZONE)
+            if local.weekday() >= 5:
+                return False
+            m = local.hour * 60 + local.minute
+            if not any(a <= m < b for a, b in SESSION_EXITS_RANGES):
+                return False
+        return self._reopen_guard_until(now) is None
+
     def _quotes_blocked(self, now: float) -> bool:
         """True while a blackout suspends quoting, or while MT5 cannot take a
         hedge (a fill now would stay unhedged). The margin de-risk exit
-        out-ranks the calendar — never an unfit terminal."""
+        out-ranks the calendar — never an unfit terminal. Outside the
+        sessions with SESSION_EXITS_OUTSIDE the bot is close-only, not quiet."""
         if not getattr(self, "mt5_ok", True):
             return True
         if self.derisk_active or (_EOD is not None and self._eod_closing(now)):
             return False          # getting out out-ranks the calendar
-        return self._blackout_reason(now) is not None or self.ratio_reason is not None
+        if self.ratio_reason is not None:
+            return True
+        if self._session_exits_only(now):
+            return False          # exits rest; the entry gate holds the entries
+        return self._blackout_reason(now) is not None
 
     def _check_mt5_health(self, now: float, force: bool = False) -> dict:
         """Ask the terminal (MT5Client.health / the gateway's) whether it can
@@ -5905,9 +6434,9 @@ class ArbBot:
         off = float(OPTIMIZE_LIMIT_OFFSET)
         if d.side == "buy":
             avg = self.basis_avg_bid
-            return d.level if avg is None else round(min(d.level, avg + off), 4)
+            return d.level if avg is None else _grid_lvl(min(d.level, avg + off))
         avg = self.basis_avg_ask
-        return d.level if avg is None else round(max(d.level, avg - off), 4)
+        return d.level if avg is None else _grid_lvl(max(d.level, avg - off))
 
     @staticmethod
     def _offset_note(t: dict) -> str:
@@ -6203,6 +6732,19 @@ class ArbBot:
         DYNAMIC_ALLOCATION on (:func:`_dyn_alloc_on`)."""
         if not _dyn_alloc_on():
             return
+        if self._inv_pct_on():
+            # spot (2026-12-01): the caps from the day's inventory split —
+            # long = the quote side, short = the base held, x ALLOCATION_PCT
+            inv = getattr(self, "_auto_inv_units", None)
+            value = getattr(self, "_auto_inv_value", None)
+            if inv is not None and value is not None:
+                a = float(ALLOCATION_PCT) / 100.0
+                self.dyn_cap_units = max(value - inv, 0.0) * a
+                self._dyn_cap_short = inv * a
+                self.dyn_cap_detail = {"base_inventory": inv, "account_base_units": value,
+                                       "base_inventory_pct": BASE_INVENTORY_PCT,
+                                       "allocation_pct": float(ALLOCATION_PCT)}
+            return
         if not force and now - getattr(self, "_dyn_cap_t", 0.0) < ALLOCATION_REFRESH_S:
             return
         q_eq = self.venue_margin_equity
@@ -6216,6 +6758,188 @@ class ArbBot:
         self.dyn_cap_units = capital * lev / float(mid)
         self.dyn_cap_detail = {"quoting_equity": q_eq, "hedging_equity_usd": h_eq,
                                "capital": capital, "leverage": lev, "mid": mid}
+
+    def _venue_value_usd(self) -> Optional[float]:
+        """The Quote exchange ACCOUNT's value in USD: a spot account's valued
+        holdings (None while one is unpriced), a margin account's portfolio
+        value (else its margin equity)."""
+        if not self.is_perp:
+            sv = getattr(self, "_spot_value", None) or {}
+            if sv.get("unpriced") or sv.get("usd") is None:
+                return None
+            return float(sv["usd"])
+        v = getattr(self, "venue_portfolio_value", None)
+        if v is None:
+            v = getattr(self, "venue_margin_equity", None)
+        return None if v is None else float(v)
+
+    def _equity_snapshot(self, now: float) -> None:
+        """One row a minute in report/EQUITY_1M_FILE (2026-12-01): the Quote
+        exchange account's value and the MT5 account's equity, both in USD,
+        and their total — account-wide figures, as the panel's Accounts
+        table. Best-effort; the file is trimmed to EQUITY_KEEP_DAYS once a
+        day."""
+        minute = int(now // 60)
+        if getattr(self, "_eq_minute", None) == minute:
+            return
+        self._eq_minute = minute
+        rep_ = getattr(self, "reporter", None)
+        if rep_ is None:
+            return
+        try:
+            venue = self._venue_value_usd()
+            acct = rep_.mt5_account(self.mt5) or {}
+            eq, rate = acct.get("equity"), acct.get("usd_rate")
+            mt5 = None if eq is None or not rate else float(eq) * float(rate)
+            row = {"ts": minute * 60, "venue_usd": None if venue is None else round(venue, 4),
+                   "mt5_usd": None if mt5 is None else round(mt5, 4),
+                   "mt5_equity": eq, "mt5_ccy": acct.get("ccy"),
+                   "total_usd": (None if venue is None or mt5 is None
+                                 else round(venue + mt5, 4))}
+            f = Path(rep_.dir) / EQUITY_1M_FILE
+            f.parent.mkdir(parents=True, exist_ok=True)
+            with open(f, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+            day = _day(now)
+            if getattr(self, "_eq_trim_day", None) != day:
+                self._eq_trim_day = day
+                cutoff = now - EQUITY_KEEP_DAYS * 86400
+                lines = f.read_text(encoding="utf-8").splitlines()
+                keep = [ln for ln in lines
+                        if ln.strip() and json.loads(ln).get("ts", 0) >= cutoff]
+                if len(keep) < len(lines):
+                    tmp = f.with_name(f.name + ".tmp")
+                    tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+                    os.replace(tmp, f)
+        except Exception as e:                              # noqa: BLE001
+            self._log_once("equity_1m", f"warning: equity snapshot not written "
+                                        f"({type(e).__name__}: {e})")
+
+    def _inv_pct_on(self) -> bool:
+        """BASE_INVENTORY_PCT is in force: a spot market with dynamic
+        allocation on and a % set."""
+        return (BASE_INVENTORY_PCT is not None and _dyn_alloc_on()
+                and not self.is_perp)
+
+    def _auto_inventory(self, now: float, startup: bool = False) -> bool:
+        """BASE_INVENTORY_PCT (spot, dynamic allocation): the base inventory
+        = that % of the account's value in base units, V = base + quote /
+        mid. Taken at EVERY START from the account as it is (2026-12-01: a
+        deposit or withdrawal made with the bot stopped is picked up, and the
+        startup hedge check hedges the gap once) and at each risk-day roll,
+        held in between. The saved value is reused only when the start
+        cannot price the account yet. True when it changed (the caller
+        re-reads the position)."""
+        if not self._inv_pct_on():
+            return False
+        day = _day(now)
+        if getattr(self, "_auto_inv_day", None) == day:
+            return False
+        pct = float(BASE_INVENTORY_PCT)
+        inv = value = None
+        tk = self.feed.get_ticker() if getattr(self, "feed", None) else None
+        mid = getattr(tk, "mid", None) if tk is not None else None
+        base = getattr(self.venue, "base_balance", None)
+        quote = getattr(self.venue, "quote_balance", None)
+        if startup and (not mid or base is None or quote is None):
+            # a start that cannot price the account yet: this day's saved
+            # value holds until it can (the next tick re-takes it)
+            try:
+                saved = json.loads(INVENTORY_FILE.read_text(encoding="utf-8"))
+                if (saved.get("day") == day and saved.get("symbol") == SYMBOL_VENUE
+                        and float(saved.get("pct", -1)) == pct):
+                    inv, value = float(saved["units"]), float(saved["value"])
+                    how = "this day's saved value, until the account can be priced"
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            if inv is not None:
+                old = self.venue.base_inventory
+                self._auto_inv_units, self._auto_inv_value = inv, value
+                self.venue.base_inventory = inv
+                _log(f"base inventory {pct:g} %: {inv:g} {UNIT_LABEL} ({how})")
+                self._recompute_dyn_cap(now, force=True)
+                return abs(old - inv) > POS_EPS
+        if inv is None:
+            if not mid or base is None or quote is None:
+                self._log_once("auto_inv", f"base inventory {pct:g} %: waiting for the "
+                                           f"balances and a {SYMBOL_VENUE} price — "
+                                           f"{self.venue.base_inventory:g} {UNIT_LABEL} "
+                                           f"until then")
+                return False
+            value = round(float(base) + float(quote) / float(mid), 6)
+            inv = round(value * pct / 100.0, 6)
+            how = (f"{pct:g} % of {value:g} {UNIT_LABEL} = {base:g} {self.venue.base} + "
+                   f"{quote:g} {self.venue.quote} / {mid:g}")
+            try:
+                _atomic_write(INVENTORY_FILE, {"day": day, "symbol": SYMBOL_VENUE,
+                                               "pct": pct, "units": inv, "value": value,
+                                               "mid": mid, "base": base,
+                                               "quote": quote, "t": now})
+            except Exception:                               # noqa: BLE001
+                pass
+        self._last_msgs.pop("auto_inv", None)
+        old = self.venue.base_inventory
+        self._auto_inv_day, self._auto_inv_units, self._auto_inv_value = day, inv, value
+        self.venue.base_inventory = inv
+        _log(f"base inventory {pct:g} % for {day}: {inv:g} {UNIT_LABEL} ({how})"
+             + (f" — was {old:g}: the position moves by {old - inv:+g}, and the "
+                f"hedge follows" if abs(old - inv) > POS_EPS else ""))
+        self._recompute_dyn_cap(now, force=True)
+        return abs(old - inv) > POS_EPS
+
+    def _inventory_caps(self) -> Optional[tuple]:
+        """``(long cap, short cap)`` from the day's inventory split
+        (BASE_INVENTORY_PCT) — they REPLACE the fixed MAX_* caps (the form
+        greys those out); None when that is not in force (the strategy's own
+        caps stand)."""
+        if not self._inv_pct_on():
+            return None
+        long_cap = getattr(self, "dyn_cap_units", None)
+        short_cap = getattr(self, "_dyn_cap_short", None)
+        if long_cap is None or short_cap is None:
+            return (0.0, 0.0)                # no inventory yet: no entries
+        return long_cap, short_cap
+
+    def _account_margin_blocked(self, key: str, units: float, price: float) -> bool:
+        """``ACCOUNT_ALLOCATION_PCT``, an ENTRY gate: True = this entry is not
+        sent, because the quoting account's margin in use (every strategy
+        on it: the venue's own account-wide figure, so no bot needs to talk
+        to another) plus this entry's margin would pass the ceiling,
+        ACCOUNT_ALLOCATION_PCT % of min(quoting equity, hedging equity USD)
+        — the base ALLOCATION_PCT uses. It never resizes an order or a cap:
+        an entry that fits goes out whole, one that does not is not sent.
+        Exits are never judged. A figure the venues do not report leaves it
+        unenforced, and the bot says so."""
+        if ACCOUNT_ALLOCATION_PCT is None or not LIVE_TRADING or _is_paper():
+            return False
+        used = getattr(self, "venue_initial_margin", None)
+        q_eq = getattr(self, "venue_margin_equity", None)
+        h_eq = self._mt5_equity_usd() if used is not None and q_eq is not None else None
+        if used is None or q_eq is None or h_eq is None:
+            missing = ("account margin in use" if used is None else
+                       "margin equity" if q_eq is None else "MT5 equity")
+            self._log_once("account_cap_unknown",
+                           f"note: ACCOUNT_ALLOCATION_PCT {ACCOUNT_ALLOCATION_PCT:g}% is set but "
+                           f"the {missing} is not known — the account-wide cap is NOT "
+                           f"enforced until it is")
+            return False
+        self._last_msgs.pop("account_cap_unknown", None)
+        lev = float(LEVERAGE) if LEVERAGE else 1.0
+        need = abs(float(units)) * float(price or 0.0) / max(lev, 1e-9)
+        base = max(0.0, min(float(q_eq), float(h_eq)))
+        ceiling = base * float(ACCOUNT_ALLOCATION_PCT) / 100.0
+        if float(used) + need <= ceiling:
+            self._log_cleared("account_cap", "account cap: entries fit again")
+            return False
+        # keyed on the CONDITION, not the numbers: the figures move every
+        # read and a key that moved with them would re-log every pass
+        self._log_restate(
+            "account_cap",
+            f"account cap: skip {key} — the account uses {float(used):,.0f} margin and this "
+            f"entry needs {need:,.0f}, past {ACCOUNT_ALLOCATION_PCT:g}% of {base:,.0f} "
+            f"(the smaller account) = {ceiling:,.0f}; exits keep running",
+            GATE_RESTATE_S)
+        return True
 
     def _retry_dyn_cap(self, now: float) -> None:
         """No cap yet: retry every DYN_CAP_RETRY_S from the fast pass. The
@@ -6246,6 +6970,10 @@ class ArbBot:
         if not _dyn_alloc_on():
             return desired
         cap = self._exposure_cap()
+        cap_short = cap
+        inv = self._inventory_caps()
+        if inv is not None:
+            cap, cap_short = inv          # spot: each side its own (BASE_INVENTORY_PCT)
         pos = self._position_units()
         out = []
         for d in desired:
@@ -6254,7 +6982,7 @@ class ArbBot:
                     continue
                 if d.side == "buy" and pos + d.size > cap + POS_EPS:
                     continue
-                if d.side == "sell" and pos - d.size < -cap - POS_EPS:
+                if d.side == "sell" and pos - d.size < -cap_short - POS_EPS:
                     continue
             out.append(d)
         return out
@@ -6274,8 +7002,14 @@ class ArbBot:
             _log(f"LEVERAGE {LEVERAGE} not applied: this venue connector cannot set it")
             return
         try:
-            fn(int(LEVERAGE), MARGIN_MODE)
-            _log(f"leverage set: {int(LEVERAGE)}x {MARGIN_MODE} on {SYMBOL_VENUE}")
+            res = fn(int(LEVERAGE), MARGIN_MODE)
+            # the venue may keep another mode (OKX: an open position's own
+            # mode stays until flat): log the one in force
+            mode = (res or {}).get("margin_mode") if isinstance(res, dict) else None
+            mode = mode or MARGIN_MODE
+            note = (res or {}).get("note") if isinstance(res, dict) else None
+            _log(f"leverage set: {int(LEVERAGE)}x {mode} on {SYMBOL_VENUE}"
+                 + (f" — {note}" if note else ""))
         except Exception as e:                              # noqa: BLE001
             _log(f"WARNING: leverage {int(LEVERAGE)}x {MARGIN_MODE} not applied "
                  f"({type(e).__name__}: {e}) — the account's own stays in force")
@@ -6305,7 +7039,12 @@ class ArbBot:
                         key=lambda d: (0 if d.purpose == "exit" else 1, d.level_index)):
             taker = self._taker_allowed(d)
             level = self._quote_level(d, taker)
-            if MARKET_PAIR:
+            if IOC_MODE:
+                # the level's own price: the IOC takes every depth at it or
+                # better, never past it (a buy never above k x hedge bid + level)
+                level = d.level
+                price = self._taker_price(d.side, level)
+            elif MARKET_PAIR:
                 k = self.venue_ticker
                 price = None if k is None else (k.ask if d.side == "buy" else k.bid)
                 level = d.level
@@ -6326,6 +7065,8 @@ class ArbBot:
                               "price": price, "amount": amount, "taker": taker}
         if MARKET_PAIR:
             self.intents = targets
+            if IOC_MODE and LIVE_TRADING:
+                self._settle_iocs()
             # ONE pair per pass: the next level waits for the next pass, and
             # so for MIN_ORDER_INTERVAL_S after this fill when it is set
             # (2026-10-15 00:38: four levels went out inside one second)
@@ -6372,7 +7113,9 @@ class ArbBot:
                 # (_place): compared at that size, or it is requoted each pass
                 want = self._lift_to_min_value(t) or t["amount"]
                 same_size = abs(rec.remaining - want) < size_tol
-                if abs(rec.price - t["price"]) < min_move and same_size:
+                # judged against where the order is GOING: an amend in flight
+                # (AMEND_NONBLOCKING) is not re-sent while it is on its way
+                if abs(rec.quoted_price - t["price"]) < min_move and same_size:
                     continue
                 # a resting TAKER order that crosses the top of book is about
                 # to fill: pulling it to re-price throws that fill away
@@ -6393,9 +7136,12 @@ class ArbBot:
                 # order is never amended: some transports' amends re-flag an
                 # order post-only, and cancel/replace re-sends it as it is
                 if same_size and self.venue.can_amend and not t.get("taker"):
+                    if (self._amend_nonblocking()
+                            and len(rec.amends) >= self._amend_max_inflight()):
+                        continue                 # wait for a reply first
                     if self._take_ops(1):
                         t = self._fresh_target(key, t)
-                        if t is None or abs(rec.price - t["price"]) < min_move:
+                        if t is None or abs(rec.quoted_price - t["price"]) < min_move:
                             continue             # the fresh tick says: leave it
                         if self._amend(rec, t) in ("amended", "settled"):
                             continue
@@ -6636,6 +7382,8 @@ class ArbBot:
         re-check fixes the real exposure — the user's rule: a refused leg is
         never chased here."""
         now = time.time()
+        if IOC_MODE and key in self.orders:
+            return              # its last IOC is not settled yet: never two at once
         if self._direction_blocked(key, t["side"]):
             return
         if self._pair_latched and t["purpose"] != "exit":
@@ -6692,11 +7440,22 @@ class ArbBot:
                     or t.get("price") or 0.0)
         if t["purpose"] == "entry" and self._vol_entry_blocked(key, amount, vpx, resting=False):
             return
+        if t["purpose"] == "entry" and self._account_margin_blocked(key, amount, vpx):
+            return
         vol_token = self._vol_reserve("venue", amount * vpx, t["purpose"], key)
         if vol_token is None:
             return
         fired[key] = now
         self._last_fire_t = now
+        if IOC_MODE:
+            self._send_ioc(key, t, amount, vpx, vol_token, now)
+            return
+        # an EOD round's check judges the venue against the position BEFORE
+        # the order plus what it filled: the anchor after the fill is no
+        # judge (a fill within POSITION_READ_SETTLE_S of a read is left out
+        # of it, and the check expected +50 for a venue rightly at +49,
+        # stopping the close with 49 oz left over the rollover, 2026-11-30)
+        pre_units = self._position_units()
         side = t["side"]
         signed = amount if side == "buy" else -amount
         k = self.venue_ticker
@@ -6766,7 +7525,7 @@ class ArbBot:
         self._book(rec, source="place")
         self._retire_rec(rec)
         if key == EOD_KEY:
-            self._eod_round_sent(now)
+            self._eod_round_sent(now, pre_units + f_signed)
 
     # ── the end-of-day close (EOD_CLOSE_AT) ─────────────────────────────────
     def _eod_window(self, now: float) -> Optional[float]:
@@ -6877,11 +7636,14 @@ class ArbBot:
                  f"the hedge now; no new entries until {SYMBOL_MT5} reopens")
         return False
 
-    def _eod_round_sent(self, now: float) -> None:
-        """A round filled: its check is due before the next one."""
+    def _eod_round_sent(self, now: float, expected: Optional[float] = None) -> None:
+        """A round filled: its check is due before the next one. ``expected``:
+        where the venue should now be (the position before the round plus
+        its fill); None = the books' position (a paper round moves it)."""
         self._eod_rounds += 1
         self._eod_last_t = now
-        self._eod_pending = {"t": now, "expected": self._position_units()}
+        self._eod_pending = {"t": now, "expected": (self._position_units() if expected is None
+                                                    else round(expected, 8))}
 
     def _load_paper(self) -> None:
         """The paper book of a market-mode dry run survives restarts."""
@@ -6913,6 +7675,62 @@ class ArbBot:
                  f"whole number of orders of {clip:g} — left by an earlier size setting? "
                  f"Delete {PAPER_FILE} with the bot stopped to start the paper book flat")
 
+    def _send_ioc(self, key: str, t: dict, amount: float, vpx: float,
+                  vol_token: Optional[str], now: float) -> None:
+        """EXECUTION_MODE 'ioc': one IOC limit at the level's price for
+        ``amount``. Nothing is hedged here — every fill reaches the event
+        hedger from the fills stream, like a resting order's — and nothing
+        is booked from the reply (a venue may not say what filled): the
+        record is tracked like an order, its fills booked as they arrive and
+        settled by :meth:`_settle_iocs`. No fill is no refusal: the book
+        moved, the level re-arms on the strict test."""
+        side, price = t["side"], t["price"]
+        held = self.__dict__.setdefault("_pair_held", {})
+        try:
+            o = self.venue.place_ioc(side, amount, price,
+                                     reduce_only=t["purpose"] == "exit" and REDUCE_ONLY_EXITS)
+        except Exception as e:                              # noqa: BLE001
+            self._vol_settle(vol_token, 0.0)
+            cls = _classify_order_error(e)
+            held[key] = now + PAIR_REFUSED_HOLD_S
+            low = str(e).lower()
+            if any(w in low for w in ("insufficient", "margin")):
+                self._pause_entries(t)
+            self._order_event_once(f"ioc_{key}", "place", key=key, side=side,
+                                   purpose=t["purpose"], price=price, amount=amount,
+                                   level=t["level"], result="failed" if cls == "other"
+                                   else cls, msg=str(e)[:300], ioc=True)
+            self._log_once(f"ioc_{key}:{cls}", f"IOC {key} {side} {amount:g} @ {price} "
+                                               f"refused ({cls}): {e}")
+            return
+        # the fills book their own volume; the reservation is released whole
+        self._vol_settle(vol_token, amount * vpx)
+        rec = OrderRec(key=key, side=side, purpose=t["purpose"],
+                       level_index=t["level_index"], level=t["level"],
+                       grid_level=t.get("grid_level"), order_id=o.order_id, price=price,
+                       amount=amount, placed_t=now, taker=True, ioc=True)
+        self.orders[key] = rec
+        self.counters["quotes_placed"] += 1
+        self._order_event_clear(f"ioc_{key}")
+        self._order_event("place", key=key, side=side, purpose=t["purpose"],
+                          order_id=o.order_id, price=price, amount=amount,
+                          level=t["level"], ms=round((time.time() - now) * 1000, 1),
+                          result="ok", ioc=True)
+        _log(f"IOC {key}: {SYMBOL_VENUE} {side} up to {amount:g} {UNIT_LABEL} @ {price} "
+             f"(spread level {t['level']:+g}; {(time.time() - now) * 1000:.0f} ms) — "
+             f"fills hedged as they arrive")
+        self._persist_position()
+
+    def _settle_iocs(self) -> None:
+        """Settle every IOC record IOC_SETTLE_S after it went out: the final
+        state read books what the fills stream has not, and frees the key
+        for the level's next IOC. A read that fails leaves it for the next
+        pass (_settle keeps a record on a transient error)."""
+        now = time.time()
+        for key, rec in list(self.orders.items()):
+            if rec.ioc and now - rec.placed_t >= IOC_SETTLE_S:
+                self._settle(key, cancel_first=False, reason="IOC done")
+
     def _paper_fire(self, key: str, t: dict) -> None:
         """A market pair on paper: the venue at its touch, MT5 at its touch
         (the opposite side), both ledgers booked, the paper position moved —
@@ -6930,6 +7748,12 @@ class ArbBot:
         side, units = t["side"], float(t["amount"])
         hedge_side = "sell" if side == "buy" else "buy"
         v_px = float(k.ask if side == "buy" else k.bid)
+        if IOC_MODE:
+            got = self._paper_ioc_fill(side, units, float(t["price"]))
+            if got is None:
+                del fired[key]          # nothing at the level: not a fire
+                return
+            units, v_px = got
         h_px = float(self.xau_bid if side == "buy" else self.xau_ask)
         basis = v_px - HEDGE_RATIO * h_px
         realized = (self._paper_vl.apply(side, units, v_px)
@@ -6968,6 +7792,40 @@ class ArbBot:
         except OSError as e:
             self._log_once("paper_io", f"warning: paper book not written: {e}")
 
+    def _paper_ioc_fill(self, side: str, units: float,
+                        limit: float) -> Optional[tuple[float, float]]:
+        """What an IOC buy (sell) of ``units`` at ``limit`` would take from
+        the venue's last order book: every ask (bid) at the limit or better,
+        up to ``units`` -> (units filled, average price), or None when the
+        book holds nothing there. No book: the touch alone."""
+        get_book = getattr(self.feed, "get_book", None) if getattr(self, "feed", None) else None
+        book = None
+        try:
+            book = get_book() if get_book else None
+        except Exception:                                   # noqa: BLE001
+            book = None
+        rows = (book or {}).get("asks" if side == "buy" else "bids") or []
+        if not rows:
+            k = self.venue_ticker
+            px = None if k is None else (k.ask if side == "buy" else k.bid)
+            ok = px is not None and (px <= limit + 1e-9 if side == "buy"
+                                     else px >= limit - 1e-9)
+            return (units, float(px)) if ok else None
+        got = cost = 0.0
+        for px, size in rows:
+            px = float(px)
+            if (px > limit + 1e-9) if side == "buy" else (px < limit - 1e-9):
+                break
+            take = min(self.venue.to_units(float(size)), units - got)
+            got += take
+            cost += take * px
+            if got >= units - POS_EPS:
+                break
+        got = self.venue.amount_to_precision(got) if got > 0 else 0.0
+        if got < max(self.amount_min, POS_EPS):
+            return None
+        return got, cost / got if got else 0.0
+
     def _fresh_target(self, key: str, t: dict) -> Optional[dict]:
         """Re-price ``t`` off the MT5 tick and venue book as they are NOW,
         just before the order call. The pass priced every target up front,
@@ -6992,7 +7850,7 @@ class ArbBot:
             self._last_msgs.pop("fresh_tick", None)
             if xau.bid and xau.ask:
                 self.xau_bid, self.xau_ask, self.xau_mid = xau.bid, xau.ask, xau.mid
-        if PRICE_REFERENCE == "ibkr":
+        if PRICE_REFERENCE != "mt5":
             self._update_ref(time.time(), sample=False)
         feed = getattr(self, "feed", None)
         if feed is not None:
@@ -7035,7 +7893,215 @@ class ArbBot:
     def _amend(self, rec: OrderRec, t: dict) -> str:
         if getattr(self, "_halt_reason", None) or getattr(self, "_loss_paused", None):
             return "resting"    # HALTED / PAUSED: nothing is amended (the sync cancels it)
+        if self._amend_nonblocking():
+            return self._amend_async(rec, t)
         return self._amend_now(rec, t)
+
+    # ── AMEND_NONBLOCKING: amends that do not wait for their reply ───────────
+    def _amend_nonblocking(self) -> bool:
+        """AMEND_NONBLOCKING is on. A venue whose amend REPLACES the order
+        (Hyperliquid: a new id, the unfilled size re-rested) takes it too,
+        one amend per order in flight (:meth:`_amend_max_inflight`)."""
+        return bool(AMEND_NONBLOCKING)
+
+    def _amend_max_inflight(self) -> int:
+        """How many amends of one order may wait for a reply at once. ONE
+        where the amend replaces the order: a second would name an id the
+        first has already replaced, and size a replacement off a fill
+        count the first may still change."""
+        if getattr(self.venue, "amend_replaces", False):
+            return 1
+        return AMEND_MAX_INFLIGHT
+
+    def _amend_async(self, rec: OrderRec, t: dict) -> str:
+        """Send the amend on a worker thread and return at once. The reply is
+        applied on the loop thread by :meth:`_drain_amends`; until then the
+        order's confirmed ``price`` stays put and ``quoted_price`` is this
+        one. Returns ``"amended"`` (sent: nothing to retry this pass)."""
+        if len(rec.amends) >= self._amend_max_inflight():
+            # never a second amend of an order past the cap — on a venue whose
+            # amend REPLACES the order it would name an id already replaced.
+            # _sync_quotes checks first; this holds for any other caller
+            return "resting"
+        pool = self.__dict__.get("_amend_pool")
+        if pool is None:
+            pool = self._amend_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=4, thread_name_prefix="amend")
+            self._amend_replies = queue.SimpleQueue()
+            _log(f"amends: NON-BLOCKING (AMEND_NONBLOCKING) — up to "
+                 f"{self._amend_max_inflight()} per order in flight, each applied "
+                 f"when the venue answers"
+                 + (" (the amend REPLACES the order: a fill under the new id is held "
+                    "until the reply names it)" if self.venue.amend_replaces else ""))
+        units = rec.amount
+        replaces = bool(self.venue.amend_replaces)
+        if replaces:
+            # as the blocking path: the replacement carries only what is
+            # still unfilled, or the filled part is bought a second time
+            units = rec.unfilled
+            if units <= POS_EPS:
+                self._log_once(f"amend_{rec.key}:done",
+                               f"amend {rec.key}: nothing left unfilled — settling")
+                self._settle(rec.key, cancel_first=False,
+                             reason="amend: nothing left to rest")
+                return "settled" if rec.key not in self.orders else "resting"
+            self._replace_pending = self.__dict__.get("_replace_pending", 0) + 1
+        rec.amend_seq += 1
+        p = {"seq": rec.amend_seq, "key": rec.key, "order_id": rec.order_id,
+             "side": rec.side, "price": t["price"], "level": t["level"],
+             "grid_level": t.get("grid_level"), "units": units, "replaces": replaces,
+             "from_price": rec.quoted_price, "purpose": rec.purpose,
+             "t0": time.perf_counter(), "offset_note": self._offset_note(t)}
+        rec.amends.append(p)
+        replies = self._amend_replies
+
+        def work() -> None:
+            try:
+                res, err = self.venue.edit_limit(p["order_id"], p["side"], p["price"],
+                                                 units=p["units"]), None
+            except Exception as e:                          # noqa: BLE001
+                res, err = None, e
+            replies.put((p, res, err))
+        pool.submit(work)
+        return "amended"
+
+    def _drain_amends(self) -> None:
+        """Apply every amend reply that has come back (loop thread only)."""
+        replies = self.__dict__.get("_amend_replies")
+        if replies is None:
+            return
+        while True:
+            try:
+                p, res, err = replies.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if p.get("replaces"):
+                    self._replace_pending = max(
+                        self.__dict__.get("_replace_pending", 0) - 1, 0)
+                self._amend_reply(p, res, err)
+            except Exception as e:                          # noqa: BLE001
+                _log(f"amend {p.get('key')}: reply not applied ({type(e).__name__}: {e})")
+        self._release_held_fills()
+
+    #: a fill held for a replacing amend's reply is let go after this long
+    #: whatever happened (a reply that never comes must not hide a fill)
+    HELD_FILL_MAX_S = 15.0
+
+    def _hold_fill(self, tr) -> bool:
+        """A fill for an order id this bot does not know, while an amend
+        that REPLACES an order is in flight: most likely the replacement,
+        filled before its reply named it. Held (True) until the reply comes;
+        the hedger has it already, so the hedge does not wait."""
+        if not self.__dict__.get("_replace_pending", 0):
+            return False
+        if tr.order_id in self._retired:
+            return False
+        held = self.__dict__.setdefault("_held_fills", [])
+        held.append((time.time(), tr))
+        self.counters["fills_held"] = self.counters.get("fills_held", 0) + 1
+        return True
+
+    def _release_held_fills(self) -> None:
+        """Back onto the fill queue once no replacing amend is in flight
+        (the replies have named every new id), or after HELD_FILL_MAX_S."""
+        held = self.__dict__.get("_held_fills")
+        if not held:
+            return
+        now = time.time()
+        if self.__dict__.get("_replace_pending", 0) and now - held[0][0] < self.HELD_FILL_MAX_S:
+            return
+        self._held_fills = []
+        for _t, tr in held:
+            self.fill_q.put(tr)
+        self._wake.set()
+
+    def _cancel_orphan(self, order_id: str, p: dict) -> None:
+        """Cancel a replacement the bot no longer tracks; a failure is left
+        to the stray sweep / order poll, which find it."""
+        t0 = time.perf_counter()
+        try:
+            self.venue.cancel(order_id)
+            res, msg = "ok", None
+        except Exception as e:                              # noqa: BLE001
+            res, msg = _classify_order_error(e), str(e)[:300]
+        self._order_event("cancel", key=p["key"], side=p["side"], purpose=p["purpose"],
+                          order_id=order_id, price=p["price"], amount=p["units"],
+                          ms=self._ms_since(t0), result=res, msg=msg,
+                          reason="replacement of an order settled while its amend "
+                                 "was in flight")
+        _log(f"amend {p['key']}: the venue replaced {p['order_id']} -> {order_id} after "
+             f"the bot had settled it — cancelling the replacement ({res})")
+
+    def _amend_reply(self, p: dict, res, err: Optional[Exception]) -> None:
+        """One amend's reply. A reply for an order that is no longer this
+        key's (settled, replaced) is logged and dropped. OK: the confirmed
+        price moves, unless a NEWER amend was confirmed already (replies can
+        cross). Gone / filled: settled as the blocking path does. Anything
+        else: the order rests where it was last confirmed."""
+        key = p["key"]
+        ev = {"key": key, "side": p["side"], "purpose": p["purpose"],
+              "order_id": p["order_id"], "from_price": p["from_price"],
+              "price": p["price"], "amount": p["units"], "level": p["level"],
+              "async": True}
+        ms = self._ms_since(p["t0"])
+        rec = self.orders.get(key)
+        if rec is not None:
+            rec.amends = [a for a in rec.amends if a["seq"] != p["seq"]]
+        if rec is None or (rec.order_id != p["order_id"]
+                           and p["order_id"] not in rec.prior_ids):
+            new_id = str((res or {}).get("id") or "") if err is None else ""
+            self._order_event("amend", **ev, ms=ms,
+                              result="late" if err is None else _classify_order_error(err),
+                              msg=None if err is None else str(err)[:300],
+                              new_order_id=new_id or None)
+            if new_id and new_id != p["order_id"] and self._rec_by_order_id(new_id) is None:
+                # the venue REPLACED an order this bot had settled meanwhile
+                # (a cancel of the old id raced the amend): the replacement
+                # rests on the book and nothing here tracks it — pull it
+                self._cancel_orphan(new_id, p)
+            return
+        if err is not None:
+            cls = _classify_order_error(err)
+            self._order_event_once(f"amend_{key}", "amend", **ev, ms=ms,
+                                   result="failed" if cls == "other" else cls,
+                                   msg=str(err)[:300])
+            self._log_once(f"amend_{key}:{cls}", f"amend {key} failed ({cls}): {err}")
+            if cls == "gone":
+                # cancel FIRST: with amends in flight together a "gone" may
+                # be the venue refusing a second pending amend on a LIVE
+                # order — dropped uncancelled, it would rest untracked beside
+                # its replacement. A truly gone order's cancel just fails.
+                self._settle(key, cancel_first=True, reason="amend: order gone")
+            return
+        status = str((((res or {}).get("info") or {}).get("editStatus") or {})
+                     .get("status") or "").lower()
+        filled = status == "filled" or (res or {}).get("status") == "closed"
+        self._order_event_clear(f"amend_{key}")
+        self._order_event("amend", **ev, ms=ms, result="filled" if filled else "ok",
+                          new_order_id=str((res or {}).get("id") or "") or None)
+        if filled:
+            self._log_once(f"amend_{key}:gone", f"amend {key}: order already filled — settling")
+            self._settle(key, cancel_first=False, reason="amend: order filled")
+            return
+        for c in ("gone", "post_only", "other"):
+            self._last_msgs.pop(f"amend_{key}:{c}", None)
+        new_id = str((res or {}).get("id") or "")
+        if new_id and new_id != rec.order_id:
+            rec.prior_ids.add(rec.order_id)
+            _log(f"amend {key}: the venue re-issued the order {rec.order_id} -> {new_id}")
+            rec.order_id = new_id
+        if p["seq"] <= rec.amend_ok_seq:
+            return                      # a newer amend was confirmed first
+        rec.amend_ok_seq = p["seq"]
+        old = rec.price
+        rec.price = p["price"]
+        rec.level = p["level"]
+        rec.grid_level = p["grid_level"]
+        self.counters["quotes_amended"] += 1
+        _log(f"AMEND {key} {old} -> {p['price']} (spread level {p['level']:+g}"
+             f"{p['offset_note']}; {ms:.0f} ms)")
+        self._persist_position()
 
     def _amend_now(self, rec: OrderRec, t: dict) -> str:
         """Amend a resting order's price in place (the venue's ``editOrder``
@@ -7400,6 +8466,9 @@ class ArbBot:
                 and self._vol_entry_blocked(key, t["amount"], t.get("price") or 0.0,
                                             resting=True)):
             return
+        if t["purpose"] == "entry" and self._account_margin_blocked(
+                key, t["amount"], t.get("price") or 0.0):
+            return
         amount = self._placeable_amount(key, t)   # may be a REST margin read
         if amount is None:
             return
@@ -7595,7 +8664,7 @@ class ArbBot:
         if self.feed.private_enabled and not self.feed.private_ok and not _is_paper():
             # (a PAPER run fills nothing: its read-only lease has no fills)
             return f"private fill stream down — {self.feed.private_reason}"
-        if PRICE_REFERENCE == "ibkr":
+        if PRICE_REFERENCE != "mt5":
             why = self._ref_gate()
             if why:
                 return why
@@ -7644,6 +8713,20 @@ class ArbBot:
                 said.add(msg)
                 _log(msg)
         return venue_px, mt5_px
+
+    def _startup_stop_reason(self) -> Optional[str]:
+        """Why a startup wait must end now — the stop signal (consumed) or a
+        lapsed panel lease — else None."""
+        if STOP_FILE.exists():
+            try:
+                STOP_FILE.unlink()
+            except OSError:
+                pass
+            return f"stop signal ({STOP_FILE.name})"
+        lapsed = self._panel_lease_lapsed(time.time())
+        if lapsed is not None:
+            return f"no heartbeat from the control panel (ACP) for {lapsed:.0f}s"
+        return None
 
     def _wait_for_ratio_prices(self, said: set) -> tuple:
         """Startup with a leg unpriced (e.g. CME's daily 17:00–18:00 ET
@@ -7760,15 +8843,18 @@ class ArbBot:
         try:
             data = json.loads(SAMPLES_FILE.read_text(encoding="utf-8"))
             ratio = float(data.get("hedge_ratio") or 1.0)
-            if abs(ratio - HEDGE_RATIO) > 1e-12 * max(ratio, HEDGE_RATIO):
+            # a FITTED k moves a little every day: samples of the last fit
+            # are on the same scale to within HEDGE_RATIO_FIT_MAX_CHANGE
+            tol = (float(HEDGE_RATIO_FIT_MAX_CHANGE or 0.02) if HEDGE_RATIO_FIT_SYMBOL
+                   else 1e-12)
+            if abs(ratio - HEDGE_RATIO) > tol * max(ratio, HEDGE_RATIO):
                 _log(f"1 s spread samples: {SAMPLES_FILE.name} was written at "
                      f"HEDGE_RATIO {ratio:g}, this run uses {HEDGE_RATIO:g} — "
                      f"not reloaded (the series restarts)")
                 return
-            cutoff = time.time() - self.SAMPLES_KEEP_S
-            kept = [(float(ts), float(v))
-                    for ts, v in (data.get("samples") or ())
-                    if float(ts) >= cutoff]
+            rows = sorted((float(ts), float(v)) for ts, v in (data.get("samples") or ()))
+            cutoff = self._samples_keep_cutoff(time.time(), (ts for ts, _ in reversed(rows)))
+            kept = [(ts, v) for ts, v in rows if ts >= cutoff]
             # the bid / ask basis only under the same BASIS_MODE: another
             # mode prices them off other sides of the books
             basis = [(float(ts), float(b), float(a))
@@ -7781,16 +8867,29 @@ class ArbBot:
         self._samples.extend(kept)
         if kept:
             self._sample_t = kept[-1][0]
+            # the spike filter's reference starts from the series it extends
+            spike = self.__dict__.get("_spike")         # (absent on a bot built for a test)
+            if spike is not None:
+                spike.seed(v for _, v in kept[-spike.ref.maxlen:])
             _log(f"1 s spread samples: {len(kept)} reloaded from {SAMPLES_FILE.name}")
+
+    def _samples_keep_cutoff(self, now: float, stamps_newest_first) -> float:
+        """The oldest 1 s sample still kept (loaded, persisted): wall-clock
+        ``SAMPLES_KEEP_S``. A strategy that counts its window in traded time
+        (the Bollinger's ``BB_BRIDGE_GAPS``) overrides it."""
+        return now - self.SAMPLES_KEEP_S
 
     def _persist_samples(self) -> None:
         """Atomic dump of the fresh 1 s samples — the dashboard reads this
         file to draw the bot's exact spread series; the next start (any
         strategy in this folder) reloads it."""
-        cutoff = time.time() - self.SAMPLES_KEEP_S
-        out = [[round(ts, 2), round(v, 4)]
+        cutoff = self._samples_keep_cutoff(time.time(),
+                                           (ts for ts, _ in reversed(self._samples)))
+        # spread values keep LEVEL_DP decimals (2026-12-01; was 4: a pair near
+        # 1, OKX USDC/EUR, came back from a restart quantised to 0.0001)
+        out = [[round(ts, 2), _grid_lvl(v)]
                for ts, v in self._samples if ts >= cutoff]
-        basis = [[round(ts, 2), round(b, 4), round(a, 4)]
+        basis = [[round(ts, 2), _grid_lvl(b), _grid_lvl(a)]
                  for ts, b, a in self.__dict__.get("_basis_1s") or () if ts >= cutoff]
         try:
             # compact, not pretty-printed: three hours of samples is ~10k
@@ -7840,14 +8939,75 @@ class ArbBot:
         websocket fit), so a stale spread is never re-sampled."""
         if now - self._sample_t >= SAMPLE_INTERVAL_S:
             self._sample_t = now
-            self._samples.append((now, self.spread_now))
+            if self.__dict__.get("sample_reject") is not None:
+                pass                    # left out (SPREAD_SAMPLE_* / SPREAD_SPIKE_*)
+            else:
+                self._samples.append((now, self.spread_now))
+                if "_spike" in self.__dict__:
+                    self._spike.keep(self.spread_now)
             b = getattr(self, "_basis_now", None)
-            if b is not None and now - b[0] <= BASIS_SAMPLE_FRESH_S:
+            if b is not None and now - b[0] <= BASIS_SAMPLE_FRESH_S                     and self.__dict__.get("sample_reject") is None:
                 self.__dict__.setdefault("_basis_1s", deque(
                     maxlen=self._samples.maxlen)).append((now, b[1], b[2]))
         if now - self._samples_persist_t >= SAMPLES_PERSIST_S:
             self._samples_persist_t = now
             self._persist_samples()
+
+    def _legs_fresh(self, now: float) -> tuple[bool, bool]:
+        """``(venue, mt5)``: each leg ticked within SPREAD_SAMPLE_LEG_FRESH_S
+        (always True with it off). A judgement about RECORDING the spread
+        only — quoting has its own staleness gates."""
+        if not SPREAD_SAMPLE_LEG_FRESH_S:
+            return True, True
+        feed = getattr(self, "feed", None)
+        age = getattr(feed, "ticker_age_s", float("inf")) if feed is not None else float("inf")
+        mt5_t = self.__dict__.get("_mt5_change_t")
+        return (age <= SPREAD_SAMPLE_LEG_FRESH_S,
+                mt5_t is not None and now - mt5_t <= SPREAD_SAMPLE_LEG_FRESH_S)
+
+    def _spread_sample_verdict(self, now: float) -> Optional[str]:
+        """Why the live spread is NOT recorded now (None = it is): a leg not
+        ticking (a close freezes one leg first), just after the reopen, or a
+        spike off the median of the last kept samples."""
+        if not SPREAD_FILTER_ON or self.spread_now is None:
+            return None
+        venue_ok, mt5_ok = self._legs_fresh(now)
+        if not (venue_ok and mt5_ok):
+            return "stale leg (" + ", ".join(
+                n for n, ok in ((SYMBOL_VENUE, venue_ok), (SYMBOL_MT5, mt5_ok)) if not ok) + ")"
+        reopen = self.__dict__.get("_session_reopen_t")
+        if SPREAD_SAMPLE_REOPEN_S and reopen is not None                 and now - reopen < SPREAD_SAMPLE_REOPEN_S:
+            return "session reopen"
+        if self._spike.check(now, float(self.spread_now)):
+            return f"spike (more than {SPREAD_SPIKE_MAX:g} from the median {self._spike.median():+.3f})"
+        return None
+
+    def _judge_sample(self, now: float) -> None:
+        """Set :attr:`sample_reject` for this pass and log each run of
+        left-out samples once, with its count when it ends."""
+        if "_spike" not in self.__dict__:          # a bot built for a test
+            return
+        why = self._spread_sample_verdict(now)
+        run = self._reject_run
+        if why is not None:
+            if run is None or run[0].split(" (")[0] != why.split(" (")[0]:
+                if run is not None:
+                    self._end_reject_run(now)
+                self._reject_run = [why, now, 0]
+                _log(f"spread filter: not recording the spread — {why}: "
+                     f"spread {float(self.spread_now):+.3f}")
+            if now - self._sample_t >= SAMPLE_INTERVAL_S:
+                self._reject_run[2] += 1
+                self.samples_dropped += 1
+        elif run is not None:
+            self._end_reject_run(now)
+        self.sample_reject = why
+
+    def _end_reject_run(self, now: float) -> None:
+        why, t0, n = self._reject_run
+        self._reject_run = None
+        _log(f"spread filter: recording again after {now - t0:.0f}s — "
+             f"{n} sample(s) left out ({why.split(' (')[0]})")
 
     # ── fast pass (event-driven, see _loop_once): chase the MT5 tick ────────
     def fast_pass(self, now: float, xau=None) -> None:
@@ -7857,6 +9017,7 @@ class ArbBot:
         per QUOTE_THROTTLE_S and at least once per QUOTE_REFRESH_INTERVAL_S,
         so quotes follow every MT5 tick, paced by REQUOTE_MIN_MOVE and
         the ops token bucket on the venue side."""
+        self._drain_amends()          # AMEND_NONBLOCKING replies first
         if xau is None:
             xau = self.mt5.get_ticker(SYMBOL_MT5)
         sig = (xau.bid, xau.ask, (xau.raw or {}).get("time_msc"))
@@ -7897,7 +9058,7 @@ class ArbBot:
             return          # the slow tick retires quotes and logs it
         self.xau_mid = xau.mid
         self.xau_bid, self.xau_ask = xau.bid, xau.ask
-        if PRICE_REFERENCE == "ibkr":
+        if PRICE_REFERENCE != "mt5":
             self._update_ref(now)
 
         # perp top-of-book from the ws cache — the ONLY source quotes are
@@ -7919,6 +9080,7 @@ class ArbBot:
             return
         self.spread_now = self.venue_ticker.mid - self.ref_mid
         self._check_ratio_live()
+        self._judge_sample(now)     # recorded or left out (the sample filter)
         self._sample_spread(now)    # the 1 s series (dashboard / bands)
         self._sample_basis(now)     # always: the heartbeat shows the averages
         if self.hedge_ok and not self._quotes_blocked(now):
@@ -8341,6 +9503,13 @@ class ArbBot:
 
     # ── slow tick (every TICK_INTERVAL_S): housekeeping ──────────────────────
     def tick(self, now: float) -> None:
+        self._equity_snapshot(now)          # once a minute (EQUITY_1M_FILE)
+        # BASE_INVENTORY_PCT: the day's inventory, re-taken at the day roll
+        try:
+            if self._auto_inventory(now):
+                self._read_venue_position()
+        except Exception as e:                              # noqa: BLE001
+            self._log_once("auto_inv_err", f"base inventory %: {e}")
         if getattr(self, "_hedge_book_dirty", False):
             # a hedge booked on the hedger's thread since the last pass
             self._hedge_book_dirty = False
@@ -8398,6 +9567,15 @@ class ArbBot:
         # The de-risk exit is exempt (_quotes_blocked).
         self._refresh_blackout(now)
         reason = self._blackout_reason(now) if not self.derisk_active else None
+        exits_only = bool(reason) and self._session_exits_only(now)
+        if exits_only != getattr(self, "_session_exits_state", False):
+            self._session_exits_state = exits_only
+            self._update_gate_reasons()          # the close-only reason, at once
+            _log("outside the trading sessions — CLOSE-ONLY: exits rest, no entries "
+                 "(SESSION_EXITS_OUTSIDE)" if exits_only else
+                 "out of the exits-only window")
+        if exits_only:
+            reason = None
         if reason:
             self._log_once("blackout", f"BLACKOUT — {reason}: quotes down "
                                        f"(hedging, reconcile and the margin "
@@ -8428,6 +9606,8 @@ class ArbBot:
         self._phase("mt5_settle", self._settle_mt5_book, now)   # after a hedge: pair + cache
         self._phase("mt5_volume", self._refresh_mt5_foreign, now)   # the pre-place check's read
         self._phase("fx", self._refresh_fx, now)   # hourly: may re-size the hedge
+        self._phase("lot_units", self._refresh_lot_units, now)   # an inverse hedge
+        self._phase("ratio_fit", self._refresh_ratio_fit, now)   # daily: may re-size it
         if self._hedge_dirty:
             self._phase("hedge", self._hedge)     # single attempt — a broken
                                                   # leg waits for reconcile
@@ -8439,7 +9619,9 @@ class ArbBot:
         self._phase("close_only", self._update_gate_reasons)   # close_only.signal, live
         self._phase("position_reconcile", self._reconcile_position, now)
         if not self.hedge_ok:
+            unread = self.__dict__.get("parity_unread")
             self._retire_all_quotes(f"hedging HALTED — {self.hedge_halt}" if self.hedge_halt
+                                    else f"reconciler cannot read parity — {unread}" if unread
                                     else "hedge leg down — exposure parity broken")
         self._phase("report", self._report, now)   # snapshot + trade history
         self.dump_state()
@@ -8488,12 +9670,42 @@ class ArbBot:
                 inferred=trade is None,
                 taker_or_maker=(getattr(trade, "taker_or_maker", "") or ""
                                 if trade is not None else ""))
+            if trade is not None:
+                self._fee_guard(trade)
             if trade is not None and trade.fee is None and self._defer_until_fee(tid, record):
                 return
             self._record_report_fill(record)
         except Exception as e:
             self._log_once("report_fill", f"warning: fill not reported: "
                                           f"{type(e).__name__}: {e}")
+
+    def _fee_guard(self, tr: Trade) -> None:
+        """CLOSE_ONLY_ON_VENUE_FEE: a fill that CARRIES a fee (above 0, in the
+        venue's own currency) turns the bot close-only — the close-only
+        signal file with the fill and the fee as its reason, written once
+        (it persists until deleted). A rebate or a zero fee passes; a fill
+        whose fee is not reported (None) is judged when the fee arrives."""
+        if not CLOSE_ONLY_ON_VENUE_FEE or tr is None or tr.fee is None:
+            return
+        try:
+            fee = float(tr.fee)
+        except (TypeError, ValueError):
+            return
+        if fee <= 1e-12:
+            return
+        why = (f"fee guard (CLOSE_ONLY_ON_VENUE_FEE): {EXCHANGE_ID} charged "
+               f"{fee:.8g} {tr.fee_currency or ''} on fill {tr.trade_id} "
+               f"({getattr(tr, 'taker_or_maker', '') or 'role unknown'}, "
+               f"{tr.side.value if tr.side else ''} {tr.amount:g} @ {tr.price}) — no new "
+               f"entries until {CLOSE_ONLY_FILE.name} is deleted")
+        try:
+            if not CLOSE_ONLY_FILE.exists():
+                CLOSE_ONLY_FILE.write_text(why + "\n", encoding="utf-8")
+                _log(f"CLOSE-ONLY: {why}")
+                self._update_gate_reasons()
+        except Exception as e:                              # noqa: BLE001
+            self._log_once("fee_guard", f"WARNING: fee guard could not write "
+                                        f"{CLOSE_ONLY_FILE.name} ({e}): {why}")
 
     def _record_report_fill(self, record: dict) -> None:
         """Write one fill record and, when it is NEW, book its venue fee into
@@ -8542,6 +9754,7 @@ class ArbBot:
     def _fee_arrived(self, tr: Trade) -> bool:
         """The fee for a fill whose record waits: write it with the fee.
         False when no record waits for this trade (booked as a fill then)."""
+        self._fee_guard(tr)
         held = getattr(self, "_fee_waits", {}).pop(tr.trade_id, None)
         if held is None:
             return False
@@ -8669,10 +9882,10 @@ class ArbBot:
         page's span and reads on, as ``atjte spread-history`` does. Stopping
         there left the whole venue leg empty (2026-11-09)."""
         venue: dict = {}
-        mt5: dict = {}
         try:
             cursor, end_ms = int(since * 1000), int(now * 1000)
-            for _ in range(HISTORY_PAGES):
+            full = -(-(end_ms - cursor) // (HISTORY_PAGE * 60_000))
+            for _ in range(max(0, full) + HISTORY_PAGES):
                 rows = self.venue.exchange.fetch_ohlcv(SYMBOL_VENUE, "1m", since=cursor,
                                                        limit=HISTORY_PAGE)
                 if rows:
@@ -8687,17 +9900,24 @@ class ArbBot:
         except Exception as e:
             _log(f"history: no {SYMBOL_VENUE} candles through the gateway "
                  f"({type(e).__name__}: {e}) — the exchange leg starts at this run")
+        mt5 = self.mt5_history_closes(since, now)
+        return venue, mt5
+
+    def mt5_history_closes(self, since: float, now: float) -> dict:
+        """The MT5 leg of :meth:`history_closes`: ``{minute UTC: close}``
+        from the MT5 gateway's M1 rates, empty (said in the log) when it
+        serves none."""
         try:
             off = self._mt5_utc_offset_s()
             rows = self.mt5.rates(SYMBOL_MT5,
                                   datetime.fromtimestamp(since + off, tz=timezone.utc),
                                   datetime.fromtimestamp(now + off + 300.0, tz=timezone.utc),
                                   "M1")
-            mt5 = {int(r["time"]) - int(off): float(r["close"]) for r in rows or ()}
+            return {int(r["time"]) - int(off): float(r["close"]) for r in rows or ()}
         except Exception as e:
             _log(f"history: no {SYMBOL_MT5} rates through the MT5 gateway "
                  f"({type(e).__name__}: {e}) — the MT5 leg starts at this run")
-        return venue, mt5
+            return {}
 
     def _backfill_report_bars(self, now: float) -> None:
         """Once per run, as soon as a live MT5 tick has set the server clock's
@@ -8790,8 +10010,17 @@ class ArbBot:
         # a venue feed that is down has no price: its last mid is not recorded
         # as one (quiet is not dead — only the connection's health counts)
         feed = getattr(self, "feed", None)
-        rep.mark(now, k.mid if k else None, self.xau_mid,
-                 venue_live=bool(getattr(feed, "public_ok", True)))
+        venue_live = bool(getattr(feed, "public_ok", True))
+        venue_mid, mt5_mid, mt5_live = (k.mid if k else None), self.xau_mid, True
+        if SPREAD_FILTER_ON:
+            # the sample filter: a leg not ticking (a closed market, the
+            # close's frozen leg) is no price for the bar; a left-out spike
+            # keeps the minute's last recorded values
+            v_ok, m_ok = self._legs_fresh(now)
+            venue_live, mt5_live = venue_live and v_ok, m_ok and self.session_open
+            if self.__dict__.get("sample_reject") is not None and venue_live and mt5_live:
+                venue_mid = mt5_mid = None
+        rep.mark(now, venue_mid, mt5_mid, venue_live=venue_live, mt5_live=mt5_live)
         if final:
             rep.close(self._venue_report(), self._mt5_report(), live_trading=LIVE_TRADING)
         elif rep.due(now):
@@ -8818,6 +10047,12 @@ class ArbBot:
             book = _reporting.book_block(get_book() if get_book else None)
         except Exception:                                   # noqa: BLE001
             book = None
+        # and its public trades (display only: the panel's time & sales)
+        get_trades = getattr(feed, "get_trades", None)
+        try:
+            tape = get_trades() if get_trades else None
+        except Exception:                                   # noqa: BLE001
+            tape = None
         margin = balances = funding = None
         if self.is_perp and self._venue_margin_t:
             margin = {"available": self.venue_available_margin,
@@ -8870,12 +10105,12 @@ class ArbBot:
         return _reporting.venue_block(
             venue_id=EXCHANGE_ID, symbol=SYMBOL_VENUE, market_kind=self.venue.kind,
             unit_label=UNIT_LABEL, base=self.venue.base, quote=self.venue.quote,
-            contract_size=self.venue.contract_size, top=top, book=book,
+            contract_size=self.venue.contract_size, top=top, book=book, tape=tape,
             position=_reporting.position_block(
                 pos, entry, upnl, self.venue_ufunding, liq,
                 self.mark_px,
                 holdings=None if self.is_perp else self.venue.base_balance,
-                base_inventory=None if self.is_perp else BASE_INVENTORY_UNITS,
+                base_inventory=None if self.is_perp else self.venue.base_inventory,
                 ts=self._bal_t or None),
             margin=margin, balances=balances, funding=funding,
             open_orders=[_reporting.order_row(
@@ -8972,7 +10207,10 @@ class ArbBot:
                             else round(self.ratio_implied, 6)),
                 "ok": self.ratio_mismatch is None, "reason": self.ratio_mismatch,
                 "override": RATIO_OVERRIDDEN,
-                "gated": self.ratio_reason is not None},
+                "gated": self.ratio_reason is not None,
+                # the FITTED k (HEDGE_RATIO_FIT_SYMBOL): its regression, None = typed
+                "fit": getattr(self, "ratio_fit", None),
+                "fit_note": getattr(self, "ratio_fit_note", None)},
             "spread": self.spread_now,
             # the same shape the spot engines publish, so the shared readers
             # (control panel, trade report) can pick this heartbeat up:
@@ -8991,6 +10229,8 @@ class ArbBot:
             "exposure_drift_units": round(pos + self.mt5_net_units, 4),
             "hedge_ok": self.hedge_ok,
             "hedge_halt": self.hedge_halt,
+            # the reconciler could not read both legs: trading stopped until it does
+            "parity_unread": self.__dict__.get("parity_unread"),
             "reconcile_fix_streak": self.reconcile_fix_streak,
             # out of parity since (None = in parity); "alarm" once that has
             # lasted MAX_UNHEDGED_S
@@ -9035,6 +10275,7 @@ class ArbBot:
                      "funding_rate": self.funding_rate,          # relative, per period
                      "funding_rate_prediction": self.funding_rate_pred,
                      "next_funding_time_ms": self.next_funding_ms,
+                     "funding_hist": getattr(self, "funding_hist", None),
                      "funding_gate": FUNDING_RATE_MAX_ABS,
                      "initial_margin_rate": self.im_rate,
                      "reduce_only_exits": REDUCE_ONLY_EXITS},
@@ -9155,13 +10396,13 @@ class ArbBot:
             # whether they also gate submission
             "price_reference": {
                 "source": PRICE_REFERENCE,
-                "symbol": REF_SYMBOL if PRICE_REFERENCE == "ibkr" else SYMBOL_MT5,
+                "symbol": REF_SYMBOL if PRICE_REFERENCE != "mt5" else SYMBOL_MT5,
                 "ref_bid": self.ref_src_bid, "ref_ask": self.ref_src_ask,
                 "offset": None if self.ref_offset is None else round(self.ref_offset, 4),
                 "offset_samples": len(self.__dict__.get("_ref_offsets") or ()),
                 "ref_age_s": (round(self.ref_feed.ticker_age_s, 2)
                               if self.ref_feed is not None else None),
-                "gate": self._ref_gate() if PRICE_REFERENCE == "ibkr" else None,
+                "gate": self._ref_gate() if PRICE_REFERENCE != "mt5" else None,
             },
             "execution": {
                 "mode": EXECUTION_MODE,

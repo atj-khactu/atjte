@@ -83,6 +83,8 @@ TICKER = "ticker"
 FILL = "fill"
 #: the client's symbol's order book, a few levels a side (common.book_payload)
 BOOK = "book"
+#: the client's symbol's PUBLIC trades (time & sales; common.trades_payload)
+TRADES = "trades"
 
 #: keys whose VALUE must never reach a log
 _SECRET_KEYS = frozenset({"token"})
@@ -229,6 +231,14 @@ def book(b: dict) -> dict:
     """The client's symbol's order book: ``{"symbol", "bids": [[price, size],
     ...], "asks": [...], "ts"}``, best first (``common.book_payload``)."""
     return {"op": BOOK, "book": b}
+
+
+def trades(prints: list, snapshot: bool = False) -> dict:
+    """Public trades on the client's symbol, oldest first
+    (``common.trades_payload``); ``snapshot``: the gateway's whole tape, sent
+    once when the client attaches. Display only: no quote reads it. A client
+    that does not know the op ignores it."""
+    return {"op": TRADES, "trades": list(prints), "snapshot": bool(snapshot)}
 
 
 def ticker(t: dict) -> dict:

@@ -372,6 +372,33 @@ class TestHeldLevelUnits(unittest.TestCase):
     def test_no_fresh_size_holds_entries(self):
         self.assertIsNone(held_level_units(121000.0, None, None, 3, 10.0))
 
+    def test_balanced_legs_hold_the_kept_size_through_a_fall(self):
+        # XAG 2026-12-01: 2,850 held, the cap fell to 2,560 (-10.2 %) with the
+        # legs at 31/69 -> shrink; inside the band the kept size stays
+        self.assertEqual(held_level_units(2850.0, 2560.0, 2560.0, 1, 10.0), 2560.0)
+        self.assertEqual(held_level_units(2850.0, 2560.0, 2560.0, 1, 10.0, balanced=True),
+                         2850.0)
+
+    def test_balanced_still_takes_fresh_with_nothing_kept_or_no_size(self):
+        self.assertEqual(held_level_units(None, 2560.0, 2560.0, 1, 10.0, balanced=True), 2560.0)
+        self.assertIsNone(held_level_units(2850.0, None, None, 1, 10.0, balanced=True))
+
+
+class TestLevelPrecision(unittest.TestCase):
+    """2026-12-01: spread levels keep 8 decimals (were rounded to 4): OKX's
+    USDC/EUR trades near 0.92 on a 0.00001 tick, where 4 decimals moved a
+    band by up to half its 0.0001 width."""
+
+    def test_a_small_scale_band_keeps_its_level(self):
+        d = by_key(bollinger_ladder_orders(0.0, -0.00016, 0.0001, 2700.0, 1000.0,
+                                           [(0.5, 1.0), (1.0, 2.0)],
+                                           [(0.5, 1.0), (1.0, 0.0)], zero_rule=False))
+        self.assertAlmostEqual(d["boll-entry-L1"].level, -0.00026, places=10)
+
+    def test_a_small_grid_step_keeps_its_levels(self):
+        d = by_key(grid_long_orders(0.0, 0.00015, 2, 1000.0, center=-0.00003))
+        self.assertAlmostEqual(d["grid-entry-L1"].level, -0.00018, places=10)
+
 
 class TestLevelFills(unittest.TestCase):
     def test_flat(self):

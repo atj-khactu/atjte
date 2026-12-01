@@ -38,9 +38,12 @@ class SamplesTest(unittest.TestCase):
             self.assertGreater(s["MAX_DAILY_LOSS_USD"], 0, f.name)
             self.assertTrue(body["symbol_venue"] and body["symbol_mt5"], f.name)
             # the instrument's own settings stay with the project: Import keeps them
-            for name in ("SYMBOL_VENUE", "SYMBOL_MT5", "HEDGE_RATIO", "FX_CONVERSION_SYMBOL",
-                         "LIVE_TRADING"):
+            for name in ("SYMBOL_VENUE", "SYMBOL_MT5", "HEDGE_RATIO", "LIVE_TRADING"):
                 self.assertNotIn(name, body["settings"], f.name)
+            # but a JPY-priced hedge needs the FX pair, which Import loads
+            jpy = "jp225" in f.name or "jpy" in f.name
+            self.assertEqual(body["settings"].get("FX_CONVERSION_SYMBOL"),
+                             "'USDJPY'" if jpy else None, f.name)
             self.assertFalse([k for k in body["settings"] if k.startswith("_")], f.name)
 
     def test_one_sample_per_pair(self):

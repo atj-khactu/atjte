@@ -127,6 +127,8 @@ def _refuse(msg: str) -> int:
 def check_report(engine: str, type_name: str) -> dict:
     """What a bound engine resolved — identity, mode, the gateway connectors
     it leases (never a token), paths — read from the imported engine module."""
+    if templates.canonical_engine(engine) == "gamma":
+        return _gamma_check_report(type_name)
     mod = sys.modules[templates.engine_module_name(engine)]
     g = lambda n: getattr(mod, n, None)   # noqa: E731
     from . import __version__
@@ -169,6 +171,25 @@ def check_report(engine: str, type_name: str) -> dict:
         "strategy_dir": str(g("STRATEGY_DIR")), "project_dir": str(g("PROJECT_DIR")),
         "stop_file": str(g("STOP_FILE")), "workspace": ws,
     }
+
+
+def _gamma_check_report(type_name: str) -> dict:
+    """The gamma engine's settings, resolved (no token, no connection)."""
+    from . import __version__
+    from .engines.gamma import config as _gc
+    cfg = _gc.load(Path(sys.path[0]))
+    names = ("EXCHANGE_ID", "SIGNAL_SYMBOL", "OPTION_PREFIX", "SYMBOL_MT5", "MT5_MAGIC",
+             "LIVE_TRADING", "CLOSE_ONLY", "HEDGE_RATIO", "MAX_LONG_CONTRACTS",
+             "MAX_SHORT_CONTRACTS", "CLIP_CONTRACTS", "DELTA_BAND_OZ", "BB_PERIOD_MIN",
+             "BB_ENTRY_LADDER", "BB_EXIT_LADDER", "CARRY_ANNUAL_PCT", "SIGNAL_SEED_DIR")
+    def _safe(opts):
+        return {k: v for k, v in dict(opts or {}).items() if "token" not in str(k).lower()}
+    return {"atjte": __version__, "engine": "gamma", "type": type_name,
+            **{n: cfg.get(n) for n in names},
+            "gateway": {"options": _safe(cfg.OPTION_CLIENT_OPTIONS),
+                        "mt5_hedge": _safe(cfg.MT5_CLIENT_OPTIONS),
+                        "mt5_signal": _safe(cfg.SIGNAL_MT5_CLIENT_OPTIONS)},
+            "overrides": cfg.overrides, "strategy_dir": str(cfg.strategy_dir)}
 
 
 def run_strategy(strategy_dir: Path, type_name: Optional[str] = None,

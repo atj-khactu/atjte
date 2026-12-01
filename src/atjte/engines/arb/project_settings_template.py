@@ -37,7 +37,7 @@ ENGINE = 'arb'                   # which atjte engine runs this project
 # --- Identity (written by the control panel's "+ New strategy" dialog) ---
 # The crypto leg: any supported exchange (atjte.venues), spot or perpetual.
 # EXCHANGE_ID is the CCXT id ('kraken', 'krakenfutures', 'coinbase',
-# 'binance', 'binanceusdm', 'hyperliquid', 'lighter') and SYMBOL_VENUE the
+# 'binance', 'binanceusdm', 'hyperliquid', 'lighter', 'okx') and SYMBOL_VENUE the
 # CCXT unified symbol on it — 'PAXG/USD' (spot) or 'XAUT/USD:USD' (linear
 # perp). The dialog fills both in from the venue's own market list.
 EXCHANGE_ID = 'binanceusdm'

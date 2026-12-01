@@ -154,6 +154,15 @@ class GatewayTest(GatewayCase):
         self.assertEqual(I.slot_of(o["id"]), self.slots.slot("paxg_grid"))
         self.assertEqual(self.up.calls[-1][:4], ("place", "main", PAXG, "buy"))
 
+    def test_an_ioc_place_is_refused_not_rested(self):
+        from atjte.gateways.hyperliquid import protocol as P
+        c = self.lease()
+        n = len(self.up.calls)
+        with self.assertRaises(ccxt.NotSupported):
+            c.request(lambda r: {**P.place(r, "buy", 0.01, 3000.0, post_only=False,
+                                           reduce_only=False), "time_in_force": "IOC"})
+        self.assertEqual(len(self.up.calls), n)          # nothing placed
+
     def test_an_amend_is_refused_so_the_engine_cancels_and_places(self):
         c = self.lease()
         o = c.place("buy", 0.01, 3000.0, post_only=True)

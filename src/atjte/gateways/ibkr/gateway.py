@@ -52,6 +52,9 @@ READ_WHAT = (*P.READ_WHAT, ACCOUNT_SUMMARY)
 class IbkrGateway(HlGateway):
     LABEL = "ibkr gateway"
     VENUE = "Interactive Brokers"
+    SUPPORTS_IOC = False      # its upstream places GTC only
+    #: amends answered in arrival order (HlGateway answers them off-thread)
+    OFF_THREAD_OPS: frozenset = frozenset()
     THREAD_PREFIX = "ib-gw"
     SUPPORTS_AMEND = True
     READ_WHAT = READ_WHAT

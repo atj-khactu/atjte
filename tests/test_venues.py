@@ -10,9 +10,9 @@ from atjte import venues as V
 
 
 class TestVenues(unittest.TestCase):
-    def test_the_seven_venues(self):
-        self.assertEqual(V.FAMILIES, ("kraken", "coinbase", "binance", "hyperliquid", "lighter",
-                                      "ibkr", "exante", "mt5"))
+    def test_the_supported_venues(self):
+        self.assertEqual(V.FAMILIES, ("kraken", "coinbase", "binance", "okx", "hyperliquid",
+                                      "lighter", "ibkr", "exante", "mt5"))
         self.assertEqual({v.family for v in V.SUPPORTED.values()}, set(V.FAMILIES))
         for v in V.SUPPORTED.values():
             self.assertIn(v.kind, ("spot", "perp", "future", "both"))
@@ -25,7 +25,9 @@ class TestVenues(unittest.TestCase):
     def test_lookup_and_normalisation(self):
         self.assertTrue(V.is_supported("kraken_futures"))
         self.assertTrue(V.is_supported("KrakenFutures"))
-        self.assertFalse(V.is_supported("okx"))
+        self.assertTrue(V.is_supported("okx"))
+        self.assertTrue(V.is_supported("OKX"))
+        self.assertFalse(V.is_supported("bybit"))
         self.assertFalse(V.is_supported(None))
         self.assertEqual(V.venue("kraken-futures").id, "krakenfutures")
         with self.assertRaises(ValueError) as cm:
@@ -33,6 +35,25 @@ class TestVenues(unittest.TestCase):
         self.assertIn("lighter", str(cm.exception))
         self.assertEqual(V.label("nope"), "nope")
         self.assertIn("Kraken", V.label("krakenfutures"))
+
+    def test_okx(self):
+        """OKX: perpetual swaps and futures (an EEA account's X-Perp) through
+        the CCXT gateway, a passphrase, orders and amends on the socket."""
+        v = V.venue("okx")
+        self.assertEqual((v.family, v.kind), ("okx", "both"))   # spot since 2026-12-01
+        self.assertTrue(v.passphrase and v.ws_orders and v.ws_amend)
+        self.assertFalse(v.client_order_ids or v.fix or v.private_key)
+        self.assertEqual(V.transports("okx"), ("rest", "ws"))
+        self.assertEqual(V.gateway_kinds("okx"), ("ccxt",))
+        self.assertEqual(V.gateway_connector("okx"), "atjte.clients.gateway.CcxtGatewayClient")
+        self.assertIn("okx", V.ids(kind="perp"))
+        self.assertIn("okx", V.ids(kind="spot"))
+        self.assertEqual(V.market_scope_options("okx", "XAU/USDT:USDT"),
+                         {"fetchMarkets": {"types": ["swap", "futures", "spot"]}})
+        # a copy: a caller's edit never reaches the next one
+        V.market_scope_options("okx", "")["fetchMarkets"]["types"].append("spot")
+        self.assertEqual(V.OKX_MARKETS, {"fetchMarkets": {"types": ["swap", "futures", "spot"]}})
+        self.assertEqual(V.market_scope_options("binanceusdm", "BTC/USDT:USDT"), {})
 
     def test_ids_by_kind_and_family(self):
         self.assertEqual(V.ids(family="kraken"), ["kraken", "krakenfutures"])
@@ -211,6 +232,20 @@ class GatewayTest(unittest.TestCase):
         self.assertIn("gateway", str(cm.exception))
         self.assertEqual(Venue("coinbase", "BTC/USD")._client_path,
                          "atjte.clients.gateway.CcxtGatewayClient")
+
+
+class PairUsdHintsTest(unittest.TestCase):
+    """2026-12-01: the traded pair's own mid prices the account's holdings
+    in USD — the base when quoted in a USD stablecoin, the quote when the
+    base is one (OKX's USDC/EUR prices EUR; OKX lists no EUR/USD)."""
+
+    def test_the_three_cases(self):
+        self.assertEqual(V.pair_usd_hints("PAXG", "USD", 4200.0), {"PAXG": 4200.0})
+        h = V.pair_usd_hints("USDC", "EUR", 0.918)
+        self.assertEqual(list(h), ["EUR"])
+        self.assertAlmostEqual(h["EUR"], 1 / 0.918)
+        self.assertEqual(V.pair_usd_hints("BTC", "EUR", 80000.0), {})     # neither: fetched
+        self.assertEqual(V.pair_usd_hints("USDC", "EUR", None), {})
 
 
 if __name__ == "__main__":

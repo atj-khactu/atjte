@@ -30,11 +30,18 @@ from atjte.clients.base import Order, OrderSide, OrderType, Trade
 from atjte.clients.ccxt_client import CCXTClient
 from atjte.engines.arb.venue_feed import ticker_from_ccxt, trade_from_ccxt
 
+from atjte.gateways.common import Tape
 from atjte.gateways.hyperliquid import protocol as P
 from atjte.gateways.hyperliquid.client import GatewayDown, HlGatewayClient
 
 #: how long connect() waits between attach attempts, and how often it says so
 ATTACH_POLL_S = 5.0
+
+
+class GatewayWaitStopped(Exception):
+    """The bot was told to stop while it waited for its gateway (2026-12-01:
+    a gateway that refuses the lease — an unknown account — kept the wait
+    going, and the panel's Stop hung behind it for minutes)."""
 ATTACH_LOG_EVERY_S = 30.0
 
 
@@ -130,6 +137,7 @@ class GatewayConnector(CCXTClient):
         return self.GATEWAY_CLASS(name, symbol, account, host=host, port=port, token=token,
                                   dms_s=dms_s, on_ticker=self._ticker_in,
                                   on_fill=self._fill_in, on_book=self._book_in,
+                                  on_trades=self._trades_in,
                                   log=self._log,
                                   network=self.network, readonly=self.readonly)
 
@@ -154,9 +162,16 @@ class GatewayConnector(CCXTClient):
             raise RuntimeError(f"the {self.venue_label} gateway lists no market {self.symbol!r}")
         self.is_connected = True
 
+    #: set by the engine: a callable answering why the bot must stop waiting
+    #: (the stop signal, a lapsed panel lease), or None to keep waiting
+    stop_wait: Optional[Callable[[], Optional[str]]] = None
+
     def _attach(self) -> None:
         t0 = last_log = time.time()
         while not self.gateway.start(wait_s=ATTACH_POLL_S):
+            why = self.stop_wait() if self.stop_wait is not None else None
+            if why:
+                raise GatewayWaitStopped(why)
             now = time.time()
             if self.attach_timeout_s and now - t0 >= self.attach_timeout_s:
                 raise GatewayDown(f"the {self.venue_label} gateway at {self.gateway.host}:"
@@ -266,6 +281,9 @@ class GatewayConnector(CCXTClient):
             self._feed._ticker_in(self._last_ticker)
         if getattr(self, "_last_book", None) is not None:
             self._feed._book_in(self._last_book)
+        early = getattr(self, "_early_tape", None)
+        if early is not None:
+            self._feed._prints_in(early.rows())
         return self._feed
 
     def _ticker_in(self, t: dict) -> None:
@@ -279,6 +297,17 @@ class GatewayConnector(CCXTClient):
         self._last_book = b
         if self._feed is not None:
             self._feed._book_in(b)
+
+    def _trades_in(self, msg: dict) -> None:
+        """The gateway's public trades for this symbol (P.TRADES) - DISPLAY
+        only (the report's time & sales): no quote, gate or hedge reads it."""
+        prints = [p for p in (msg.get("trades") or []) if isinstance(p, dict)]
+        if self._feed is not None:
+            self._feed._prints_in(prints)
+        else:                          # before the feed: kept for make_feed
+            if getattr(self, "_early_tape", None) is None:
+                self._early_tape = Tape()
+            self._early_tape.add(prints)
 
     def _fill_in(self, t: dict) -> None:
         if self._feed is not None:
@@ -317,6 +346,7 @@ class GatewayFeed:
         self._extra: dict = {}
         self._ticker_t = 0.0
         self._book: Optional[dict] = None
+        self._tape = Tape()                    # public trades (time & sales)
         self.private_reconnect_last = None
         self.ticker_error = None
         self.counters = {"tickers": 0, "fills": 0, "errors": 0, "heartbeats": 0,
@@ -351,6 +381,11 @@ class GatewayFeed:
             self._book = b
         self.counters["books"] = self.counters.get("books", 0) + 1
 
+    def _prints_in(self, prints: list) -> None:
+        with self._lock:
+            n = len(self._tape.add(prints))
+        self.counters["prints"] = self.counters.get("prints", 0) + n
+
     def _fill_in(self, t: dict) -> None:
         try:
             fill = trade_from_ccxt(self.exchange_id, self.symbol, t)
@@ -379,6 +414,12 @@ class GatewayFeed:
         ``ts`` = when the gateway received it), or None."""
         with self._lock:
             return None if self._book is None else dict(self._book)
+
+    def get_trades(self) -> list:
+        """The last public trades the gateway pushed, oldest first
+        (``common.trades_payload``: id, ts, price, amount, side)."""
+        with self._lock:
+            return self._tape.rows()
 
     @property
     def ticker_age_s(self) -> float:

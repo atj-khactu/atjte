@@ -73,6 +73,37 @@ class TestNormalizing(unittest.TestCase):
     def test_order_drops_info(self):
         self.assertNotIn("info", A.order_of({"id": 1, "info": {"x": 1}}))
 
+    def test_margin_utilisation_from_the_settlement_balance(self):
+        """What the panel and the account-wide cap read: the same shape the
+        MT5 gateway publishes, so one field name works on either side."""
+        rows = A.balances_of({"total": {"USDC": 72757.45, "BTC": 0.5},
+                              "free": {"USDC": 5160.93, "BTC": 0.5},
+                              "used": {"USDC": 67596.52, "BTC": 0.0}})
+        m = A.margin_of(rows)
+        self.assertEqual(m["currency"], "USDC")          # the settlement row, not BTC
+        self.assertAlmostEqual(m["used"], 67596.52)
+        self.assertAlmostEqual(m["free"], 5160.93)
+        self.assertAlmostEqual(m["pct"], 100 * 67596.52 / 72757.45)
+        self.assertAlmostEqual(m["level"], 100 * 72757.45 / 67596.52)
+
+    def test_margin_fills_in_the_missing_side_and_survives_nothing(self):
+        m = A.margin_of(A.balances_of({"total": {"USDC": 100.0},
+                                       "free": {"USDC": 40.0}}))
+        self.assertAlmostEqual(m["used"], 60.0)          # derived from total - free
+        m = A.margin_of(A.balances_of({"total": {"USDC": 100.0},
+                                       "used": {"USDC": 25.0}}))
+        self.assertAlmostEqual(m["free"], 75.0)
+        self.assertIsNone(A.margin_of([]))
+        self.assertIsNone(A.margin_of(None))
+
+    def test_an_unused_account_reports_zero_not_a_divide_by_zero(self):
+        m = A.margin_of(A.balances_of({"total": {"USDC": 100.0},
+                                       "free": {"USDC": 100.0},
+                                       "used": {"USDC": 0.0}}))
+        self.assertEqual(m["used"], 0.0)
+        self.assertEqual(m["pct"], 0.0)
+        self.assertIsNone(m["level"])                    # equity/0 has no meaning
+
 
 class TestHlSnapshot(unittest.TestCase):
     def gateway(self, venue):

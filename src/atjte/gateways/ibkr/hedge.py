@@ -25,9 +25,18 @@ What IBKR has no word for is emulated, and nothing else:
 - **market hedges only**, sent as IB market orders (DAY) and waited on. One
   not done in ``fill_timeout_s`` (a closed market: IB would queue it to the
   open) is CANCELLED, never left to fill later; what filled is returned.
+  A symbol with ``limit_through_pct`` sends a MARKETABLE LIMIT instead —
+  priced that % through the latest quote (no fresh quote = no hedge), with
+  ``outside_rth`` allowed to trade in a US stock's extended hours, where IB
+  takes no market order (2026-11-19, GLD). Same wait, same cancel.
 - **deals** are MT5-shaped, PnL and commission in the account's base
   currency at the FX rates TWS gave at the fill.
 - **bars** are TWS's MIDPOINT history (``spread`` 0); the clock is UTC.
+- **Databento** (``hedge.quote_source``, 2026-11-19: GLD with no IB stock
+  data): the symbols it lists take their quotes AND bars (1 m mid bars of
+  the Databento gateway, filled before its live buffer at most
+  ``max_cost_usd``) from one read-only lease, never ``reqMktData`` /
+  ``reqHistoricalData``. Orders, fills, margin stay IB's.
 - **no close-by** (False), nothing rests, no swap terms.
 """
 from __future__ import annotations
@@ -54,6 +63,8 @@ from .upstream import BAR_SIZES, HIST_TIMEOUT_S, MD_REFUSED_CODES, _ms, _num, _q
 
 #: the first quote of a symbol is waited for this long
 QUOTE_WAIT_S = 10.0
+#: a limit hedge is priced only off a quote at most this old
+LIMIT_QUOTE_MAX_AGE_S = 30.0
 #: after the fill timeout, the cancel is waited for this long
 CANCEL_WAIT_S = 5.0
 #: resolving the hedge contracts at start
@@ -158,7 +169,8 @@ def ib_contract(sym: HedgeSymbol):
     if sym.sec_type == "CASH":
         return Forex(pair=sym.symbol + sym.currency, exchange=sym.exchange)
     if sym.sec_type == "FUT":
-        return Future(sym.symbol, sym.expiry, sym.exchange, currency=sym.currency)
+        kw = {"tradingClass": sym.trading_class} if sym.trading_class else {}
+        return Future(sym.symbol, sym.expiry, sym.exchange, currency=sym.currency, **kw)
     if sym.sec_type == "CMDTY":
         return Commodity(sym.symbol, sym.exchange, sym.currency)
     kw = {"primaryExchange": sym.primary_exchange} if sym.primary_exchange else {}
@@ -252,9 +264,14 @@ class IbkrHedgeBackend:
 
     def __init__(self, up, cfg: HedgeConfig, *, log: Optional[Callable[[str], None]] = None,
                  clock: Callable[[], float] = time.time,
-                 quote_wait_s: float = QUOTE_WAIT_S) -> None:
+                 quote_wait_s: float = QUOTE_WAIT_S, quotes=None) -> None:
         self.up = up
         self.cfg = cfg
+        #: the Databento lease of ``hedge.quote_source`` (None = IB data only)
+        self.quotes = quotes
+        self._db_of: dict[str, str] = {str(k).upper(): str(v) for k, v in
+                                       (getattr(cfg, "quote_symbols", None) or {}).items()}
+        self._spec_of_db: dict[str, "HedgeSpec"] = {}
         self.account = cfg.account
         self.fill_timeout_s = float(cfg.fill_timeout_s)
         self.quote_wait_s = float(quote_wait_s)
@@ -297,6 +314,15 @@ class IbkrHedgeBackend:
             raise RuntimeError("no hedge symbol resolved: "
                                + "; ".join(f"{n}: {w}" for n, w in failed.items()))
         self.up.hedge = self
+        if self.quotes is not None:
+            for name, db in self._db_of.items():
+                spec = self.specs.get(name)
+                if spec is not None:
+                    self._spec_of_db[db] = spec
+            self.quotes.set_handler(self._on_db_ticker)
+            self.quotes.start()
+            self._log(f"ibkr hedge: {', '.join(sorted(self._db_of))} priced from "
+                      f"{self.quotes.describe()} (quotes and bars; orders stay IB's)")
         self._log(f"ibkr hedge: {len(self.specs)} symbol(s) on account {self.account} "
                   f"({self.base or 'base ccy unknown'}): "
                   + ", ".join(f"{s.name} = {s.sym.sec_type} {s.contract.localSymbol or s.sym.symbol}"
@@ -350,13 +376,37 @@ class IbkrHedgeBackend:
     def disconnect(self) -> None:
         if getattr(self.up, "hedge", None) is self:
             self.up.hedge = None
+        if self.quotes is not None:
+            self.quotes.stop()
+
+    # ── Databento-priced symbols (hedge.quote_source) ────────────────────────
+    def _db(self, spec: "HedgeSpec") -> Optional[str]:
+        if self.quotes is None:
+            return None
+        return self._db_of.get(spec.name.upper())
+
+    def _on_db_ticker(self, db_symbol: str, t: dict) -> None:
+        """A Databento ticker (the lease's reader thread) as this symbol's quote."""
+        spec = self._spec_of_db.get(db_symbol)
+        if spec is None:
+            return
+        bid, ask = _num(t.get("bid")), _num(t.get("ask"))
+        if not (bid and ask and bid > 0 and ask > 0):
+            return
+        con = spec.con_id
+        self._quotes[con] = {"bid": bid, "ask": ask, "last": _num(t.get("last")),
+                             "ms": int(t.get("timestamp") or self._clock() * 1000)}
+        self._md_error.pop(con, None)
+        ev = self._first.get(con)
+        if ev is not None:
+            ev.set()
 
     def resubscribe(self) -> None:
         """A new TWS session knows no subscription: make them again (on the
-        upstream's loop, after its reconnect)."""
+        upstream's loop, after its reconnect). Databento's are the lease's."""
         for con in list(self._subscribed):
             spec = self._by_con.get(con)
-            if spec is not None:
+            if spec is not None and self._db(spec) is None:
                 self._req_mkt(spec)
 
     def health(self) -> dict:
@@ -488,6 +538,10 @@ class IbkrHedgeBackend:
             return
         self._subscribed.add(spec.con_id)
         self._first.setdefault(spec.con_id, threading.Event())
+        db = self._db(spec)
+        if db is not None:
+            self.quotes.subscribe(db)
+            return
         loop = getattr(self.up, "_loop", None)
         if loop is None:
             raise ConnectionError("the IBKR upstream is not running")
@@ -502,6 +556,11 @@ class IbkrHedgeBackend:
         spec = self._spec(symbol)
         con = spec.con_id
         self._subscribe(spec)
+        db = self._db(spec)
+        if db is not None:
+            problem = self.quotes.problem(db)
+            if problem:
+                raise ConnectionError(f"{spec.name} (Databento {db}): {problem}")
         q = self._quotes.get(con)
         if q is None:
             if con in self._md_error:
@@ -656,6 +715,9 @@ class IbkrHedgeBackend:
         size, bar_s, window_s = BAR_SIZES[tf]
         spec = self._spec(symbol)
         start, end = _ts(frm), min(_ts(to), self._clock())
+        db = self._db(spec)
+        if db is not None:
+            return self._db_rates(db, tf, bar_s, start, end)
         bars: dict[int, dict] = {}
         cur, pages = end, 0
         while cur > start and pages < MAX_HIST_PAGES:
@@ -676,6 +738,24 @@ class IbkrHedgeBackend:
                 break
             cur -= span
         return [bars[k] for k in sorted(bars) if k >= start - bar_s + 1]
+
+    def _db_rates(self, db: str, tf: str, bar_s: int, start: float, end: float
+                  ) -> list[dict]:
+        """A Databento-priced symbol's mid bars, MT5-shaped: the Databento
+        gateway's free live buffer, filled before it when quoted at no more
+        than ``hedge.quote_source.max_cost_usd``."""
+        first = int(start // bar_s * bar_s)
+        limit = int((end - first) // bar_s) + 1
+        rows = self.quotes.ohlcv(db, tf, since=first * 1000, limit=limit,
+                                 max_cost_usd=float(getattr(self.cfg, "quote_max_cost_usd",
+                                                            0.0) or 0.0))
+        out = []
+        for r in rows:
+            ts = int(r[0]) // 1000
+            if start - bar_s < ts <= end:
+                out.append({"time": ts, "open": float(r[1]), "high": float(r[2]),
+                            "low": float(r[3]), "close": float(r[4]), "spread": 0})
+        return sorted(out, key=lambda b: b["time"])
 
     def bar_open(self, symbol: str, timeframe: str = "H1") -> Optional[float]:
         """The open of the current ``timeframe`` bar (UTC buckets), None when
@@ -744,11 +824,40 @@ class IbkrHedgeBackend:
                              f"is above {spec.name}'s maximum ({spec.volume_max:g})")
         return lots
 
-    async def _market(self, spec: HedgeSpec, side: OrderSide, qty: float, ref: str) -> dict:
-        from ib_async import MarketOrder
+    def _limit_price(self, spec: HedgeSpec, side: OrderSide) -> Optional[float]:
+        """A limit hedge's price: ``limit_through_pct`` through the latest
+        quote, on the tick (a buy rounded up, a sell down), or None for a
+        market hedge. No quote, or one older than :data:`LIMIT_QUOTE_MAX_AGE_S`,
+        raises: a limit priced off nothing is no hedge."""
+        pct = getattr(spec.sym, "limit_through_pct", None)
+        if pct is None:
+            return None
+        self._subscribe(spec)
+        q = self._quotes.get(spec.con_id)
+        age = None if q is None else self._clock() - int(q["ms"]) / 1000.0
+        if q is None or age is None or age > LIMIT_QUOTE_MAX_AGE_S:
+            raise ConnectionError(f"no fresh {spec.name} quote to price the limit hedge "
+                                  + ("" if age is None else f"(last {age:.0f}s old)")
+                                  + " — no hedge sent")
+        tick = spec.point if spec.point and spec.point > 0 else 0.01
+        if side is OrderSide.BUY:
+            px = math.ceil(float(q["ask"]) * (1.0 + pct / 100.0) / tick - 1e-9) * tick
+        else:
+            px = math.floor(float(q["bid"]) * (1.0 - pct / 100.0) / tick + 1e-9) * tick
+        return round(px, max(spec.digits, 0))
+
+    async def _market(self, spec: HedgeSpec, side: OrderSide, qty: float, ref: str,
+                      limit: Optional[float] = None) -> dict:
+        from ib_async import LimitOrder, MarketOrder
         up = self.up
-        order = MarketOrder("BUY" if side is OrderSide.BUY else "SELL", qty, orderRef=ref,
-                            account=up.account_id(self.account), tif="DAY")
+        action = "BUY" if side is OrderSide.BUY else "SELL"
+        if limit is None:
+            order = MarketOrder(action, qty, orderRef=ref,
+                                account=up.account_id(self.account), tif="DAY")
+        else:
+            order = LimitOrder(action, qty, limit, orderRef=ref,
+                               account=up.account_id(self.account), tif="DAY",
+                               outsideRth=bool(getattr(spec.sym, "outside_rth", False)))
         trade = up.ib.placeOrder(spec.contract, order)
         oid = trade.order.orderId
         deadline = time.monotonic() + self.fill_timeout_s
@@ -796,10 +905,11 @@ class IbkrHedgeBackend:
         qty = round(lots * spec.qty_per_lot, 8)
         if spec.size_increment > 0:
             qty = round(round(qty / spec.size_increment) * spec.size_increment, 8)
+        limit = self._limit_price(spec, side)
         with self._order_lock:
             ref = make_ref(magic, int(self._clock() * 1000), next(self._n))
             self.counters["hedges"] += 1
-            res = self.up._call(self._market(spec, side, qty, ref),
+            res = self.up._call(self._market(spec, side, qty, ref, limit),
                                 self.fill_timeout_s + CANCEL_WAIT_S + 5.0)
         got = float(res["filled"]) / spec.qty_per_lot
         if res["cancelled"]:
@@ -826,7 +936,7 @@ class IbkrHedgeBackend:
                      timestamp=datetime.now(timezone.utc),
                      raw={"price": res["avg"], "volume": got, "magic": magic,
                           "order_ref": ref, "deals": res["exec_ids"],
-                          "ib_status": res["status"]})
+                          "ib_status": res["status"], "limit": limit})
 
     def close_by(self, position_id: str, opposite_id: str) -> bool:
         """Netted per magic: opposite pairs never collect."""

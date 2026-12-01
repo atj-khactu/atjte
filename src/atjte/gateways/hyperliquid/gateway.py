@@ -48,11 +48,12 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
+from dataclasses import replace as _dc_replace
 from typing import Any, Callable, Optional, Protocol
 
 from .. import accounts as A
 from .. import shutdown as SD
-from ..common import BookThrottle, ReadCache
+from ..common import BookThrottle, ReadCache, Tape
 from . import cloid as C
 from . import protocol as P
 
@@ -209,6 +210,10 @@ class HlGateway:
     #: the venue can amend in place (Hyperliquid's modify); False = an amend
     #: is refused and the engine re-prices by cancel + place
     SUPPORTS_AMEND = True
+    #: whether a place may ask for an IOC limit (``time_in_force``): the
+    #: upstream's ``place`` takes it. A gateway without it REFUSES such a
+    #: place — never silently rests an order the bot meant to vanish
+    SUPPORTS_IOC = True
     #: how often the account switch is re-armed while it must stay armed
     ACCOUNT_DMS_REARM_S = ACCOUNT_DMS_REARM_S
     #: what a ``read`` may ask for, and how long each answer is cached
@@ -217,6 +222,13 @@ class HlGateway:
     #: connection thread (:meth:`handle`) — only where the upstream may be
     #: read from several threads at once (the EXANTE gateway's candles)
     OFF_THREAD_READS: tuple = ()
+    #: order ops answered on a thread of their own, so a client's next
+    #: message is read while one waits on the venue (the CCXT gateway:
+    #: amends, for a bot's AMEND_NONBLOCKING). The rest stay in arrival order.
+    #: Hyperliquid too (2026-11-30): every post is signed on the one upstream
+    #: loop with an incrementing nonce, so concurrent amends cannot collide.
+    #: A subclass whose upstream is not safe for it says ``frozenset()``.
+    OFF_THREAD_OPS: frozenset = frozenset({P.AMEND})
     #: budget tokens a place or amend must leave for cancels (the EXANTE
     #: gateway's: a quote must come down while new orders wait)
     CANCEL_RESERVE: float = 0.0
@@ -250,6 +262,7 @@ class HlGateway:
         self._owned: dict[str, _Owned] = {}           # order id -> owner
         self._tickers: dict[str, dict] = {}           # symbol -> last ticker
         self._books = BookThrottle(clock=clock)       # symbol -> last book
+        self._tapes: dict[str, Tape] = {}             # symbol -> its public trades
         self._reads = ReadCache(self.READ_TTL_S, clock)
         self._armed: dict[str, float] = {}            # account -> last arm time
         self._dms_refused: dict[str, float] = {}      # account -> when the venue said no
@@ -272,6 +285,10 @@ class HlGateway:
         self.up.set_handlers(on_ticker=self._on_ticker, on_fill=self._on_fill,
                              on_order=self._on_order, on_event=self._on_event,
                              on_book=self._on_book)
+        # time & sales, where the upstream streams public trades (CCXT,
+        # Hyperliquid); another upstream simply has no tape
+        if hasattr(self.up, "set_trades_handler"):
+            self.up.set_trades_handler(self._on_trades)
 
     # ── what differs per venue (a subclass overrides) ────────────────────────
     def _make_ids(self, clock):
@@ -289,8 +306,9 @@ class HlGateway:
         return bool(o.get("postOnly")) or tif == "Alo"
 
     def _place_extra(self, msg: dict) -> dict:
-        """Further fields a place carries to this venue's upstream (none here)."""
-        return {}
+        """Further fields a place carries to this venue's upstream: an IOC's
+        time in force."""
+        return _tif_extra(msg)
 
     def _dms_accounts(self) -> list:
         """The accounts whose venue-side cancel-all this gateway manages."""
@@ -493,6 +511,11 @@ class HlGateway:
         b = self._books.last.get(symbol)
         if b is not None:
             self._send(c, P.book(b))
+        with self._lock:
+            tape = self._tapes.get(symbol)
+            rows = tape.rows() if tape is not None else []
+        if rows:
+            self._send(c, P.trades(rows, snapshot=True))
         self._log(f"{self.LABEL}: {name} attached ({symbol} on {account}, "
                   f"dms {c.dms_s:g}s, {resumed} order(s) resumed)")
         return c
@@ -535,6 +558,10 @@ class HlGateway:
             # amends and pings must never queue behind a chart's history
             threading.Thread(target=self._answer, args=(c, op, msg, req),
                              name=f"{self.THREAD_PREFIX}-read", daemon=True).start()
+            return
+        if op in self.OFF_THREAD_OPS:
+            threading.Thread(target=self._answer, args=(c, op, msg, req),
+                             name=f"{self.THREAD_PREFIX}-op", daemon=True).start()
             return
         self._answer(c, op, msg, req)
 
@@ -602,6 +629,9 @@ class HlGateway:
         return fn(c.account, c.symbol, leverage, mode)
 
     def _order_op(self, c: _Client, op: str, msg: dict) -> Any:
+        if op == P.PLACE and msg.get("time_in_force") and not self.SUPPORTS_IOC:
+            raise GatewayRefusal(f"{self.VENUE} orders are not sent IOC through this "
+                                 f"gateway", "not_supported")
         if op == P.PLACE:
             self._quota_gate(c.account, exit_=bool(msg.get("reduce_only")))
             cid = self._ids.next(c.slot)
@@ -643,12 +673,22 @@ class HlGateway:
             # Hyperliquid's modify answers with a NEW order id: the ownership
             # moves to it, the old id is gone
             new_id = str(o.get("id") or oid)
+            still_open = (o.get("status") or "open") in ("open", "")
             with self._lock:
-                self._owned.pop(oid, None)
-                if (o.get("status") or "open") in ("open", ""):
-                    self._owned[new_id] = _Owned(c.name, c.account, c.symbol,
-                                                 o.get("clientOrderId") or cid, owned.side,
-                                                 amount, owned.post_only, owned.reduce_only)
+                if new_id == oid and still_open:
+                    # amended IN PLACE: the record stays as it is (sized
+                    # anew) — and only while it is still here: an amend
+                    # answered after a cancel of the same order (amends may
+                    # run concurrently, OFF_THREAD_OPS) must not revive it
+                    if oid in self._owned:
+                        self._owned[oid] = _dc_replace(self._owned[oid], amount=amount)
+                else:
+                    self._owned.pop(oid, None)
+                    if still_open:
+                        self._owned[new_id] = _Owned(c.name, c.account, c.symbol,
+                                                     o.get("clientOrderId") or cid, owned.side,
+                                                     amount, owned.post_only,
+                                                     owned.reduce_only)
             self.counters["amended"] += 1
             self._invalidate(c.account)
             return o
@@ -742,6 +782,20 @@ class HlGateway:
         for c in list(self._clients.values()):
             if c.symbol == symbol and not c.reaped:
                 self._send(c, P.book(b))
+
+    def _on_trades(self, symbol: str, prints: list) -> None:
+        """The symbol's public trades (time & sales), to its clients - only
+        the prints not sent before (:class:`Tape`); display only, the bots'
+        report."""
+        with self._lock:
+            tape = self._tapes.setdefault(symbol, Tape())
+            new = tape.add(prints)
+        if not new:
+            return
+        self.counters["trades"] = self.counters.get("trades", 0) + len(new)
+        for c in list(self._clients.values()):
+            if c.symbol == symbol and not c.reaped:
+                self._send(c, P.trades(new))
 
     def _on_fill(self, account: str, trade: dict) -> None:
         """An own fill goes to the client trading that account + symbol — the
@@ -1110,6 +1164,17 @@ class HlGateway:
                 self._invalidate(account)
         return SD.sweep(self.account_snapshot, cancel, invalidate=invalidate, settle_s=settle_s,
                         log=lambda m: self._log(f"{self.LABEL}: {m}"))
+
+
+def _tif_extra(msg: dict) -> dict:
+    """``{"time_in_force": "IOC"}`` when a place asks for it (the only time
+    in force a bot sends besides the default GTC); anything else refused."""
+    tif = str(msg.get("time_in_force") or "").strip().upper()
+    if not tif:
+        return {}
+    if tif != "IOC":
+        raise GatewayRefusal(f"time_in_force {tif!r}: only IOC is sent", "invalid_order")
+    return {"time_in_force": "IOC"}
 
 
 def _kind_of(e: Exception) -> str:

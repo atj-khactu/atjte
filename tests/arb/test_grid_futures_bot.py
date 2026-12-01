@@ -83,6 +83,34 @@ class PureTest(unittest.TestCase):
         self.assertEqual(gc.annual_pct(ns(CARRY_ANNUAL_PCT=3.7, CARRY_DAILY_PCT=0.012)), 3.7)
         self.assertIsNone(gc.annual_pct(ns()))
 
+    def test_the_swap_day_count_steps_3x_wed_to_thu_and_1x_fri_to_mon(self):
+        """CARRY_DAY_COUNT 'swap': the center, recomputed at 00:05 UTC each
+        day, drops 3 days' carry from Wednesday to Thursday, 1 from Friday to
+        Monday, 1 every other weeknight — 7 a week, like the calendar."""
+        delivery = gc.parse_day_start("2027-02-01")
+        mon = datetime(2026, 11, 23, 0, 5, tzinfo=UTC)
+        self.assertEqual(mon.weekday(), 0)
+        days = {i: gc.swap_days(mon + timedelta(days=i), delivery) for i in range(8)}
+        drop = {i: round(days[i] - days[i + 1], 9) for i in range(7)}
+        self.assertEqual(drop, {0: 1.0, 1: 1.0, 2: 3.0, 3: 1.0, 4: 1.0, 5: 0.0, 6: 0.0})
+        self.assertAlmostEqual(days[0] - days[7], 7.0)
+        cal = {i: gc.days_to_expiry(mon + timedelta(days=i), delivery) for i in (0, 7)}
+        self.assertAlmostEqual(cal[0] - cal[7], 7.0)                # the same week, calendar
+        # the center in USD: 3x the daily rate Wed -> Thu, 1x Fri -> Mon
+        daily = 3561.0 * 4.2 / 100 / 365
+        c = {i: gc.fair_center(3561.0, 4.2, days[i]) for i in (2, 3, 4, 7)}
+        self.assertAlmostEqual(c[2] - c[3], 3 * daily, places=5)
+        self.assertAlmostEqual(c[4] - c[7], 1 * daily, places=5)
+        # inside the last day and past the date
+        # the eve of delivery is a Sunday (2027-01-31): no night left
+        self.assertEqual(gc.swap_days(delivery - timedelta(hours=6), delivery), 0.0)
+        wed_noon = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+        self.assertEqual(gc.swap_days(wed_noon, gc.parse_day_start("2026-11-26")), 3.0)
+
+        self.assertEqual(gc.swap_days(delivery + timedelta(days=1), delivery), 0.0)
+        self.assertEqual(gc.carry_days(mon, delivery, "calendar"),
+                         gc.days_to_expiry(mon, delivery))
+
     def test_days_to_expiry_counts_through_the_last_trade_date(self):
         exp = gc.parse_expiry("2026-12-29")
         self.assertEqual(exp, datetime(2026, 12, 30, tzinfo=UTC))
@@ -173,6 +201,46 @@ class CarryWiringTest(unittest.TestCase):
         self.assertIsNone(bot.center)
         bot.xau_mid = 2600.0                    # the reference arrives
         self.assertEqual(len(bot._desired_orders()), 2)
+
+    def test_a_restart_keeps_the_days_center(self):
+        """2026-11-25: a restart before the next update takes the previous
+        run's center from bot_state.json, not the price of the restart (the
+        units held were bought on that grid); past the update, or under other
+        carry settings, it is computed anew."""
+        first = make_bot(0.0)
+        first._desired_orders()
+        saved = {"carry": first._extra_state()["carry"]}
+        old = gc._SAVED_STATE
+        try:
+            gc._SAVED_STATE = saved
+            bot = make_bot(0.0)
+            bot.xau_mid = 2500.0                # gold fell before the restart
+            bot._clock[0] = T0 + timedelta(hours=3)
+            bot._desired_orders()
+            self.assertEqual(bot.center, first.center)
+            self.assertEqual(bot._center_next, first._center_next)
+            # past the update time: recomputed on the new price
+            bot = make_bot(0.0)
+            bot.xau_mid = 2500.0
+            bot._clock[0] = first._center_next + timedelta(minutes=1)
+            bot._desired_orders()
+            self.assertNotEqual(bot.center, first.center)
+            # another rate: recomputed
+            gc.CARRY_ANNUAL_PCT = 4.0
+            bot = make_bot(0.0)
+            bot._clock[0] = T0 + timedelta(hours=3)
+            bot._desired_orders()
+            self.assertNotEqual(bot.center, first.center)
+            gc.CARRY_ANNUAL_PCT = 3.65
+            # no or unreadable state: computed
+            for st in (None, {}, {"carry": {"center_usd": "x"}}):
+                gc._SAVED_STATE = st
+                bot = make_bot(0.0)
+                bot.xau_mid = 2500.0
+                bot._desired_orders()
+                self.assertNotEqual(bot.center, first.center)
+        finally:
+            gc._SAVED_STATE = old
 
     def test_the_center_holds_until_the_daily_update(self):
         bot = make_bot(0.0)
@@ -350,6 +418,56 @@ class CarryWiringTest(unittest.TestCase):
         self.assertAlmostEqual(c["daily_pct"], 0.01)
         self.assertAlmostEqual(c["dte_at_update"], 100.5)
         self.assertEqual(c["next_update_utc"], "2026-09-21T00:05:00+00:00")
+
+
+class MarketKindTest(CarryWiringTest):
+    """2026-12-01: spot trading and futures trading are separate types —
+    grid_futures refuses a spot pair, grid_futures_spot refuses a perpetual
+    or a dated future; the spot type needs no expiry while its carry is 0."""
+
+    def setUp(self):
+        super().setUp()                 # the grid geometry and gates of the carry tests
+        from atjte.strategy_types.arb.grid_futures_spot_bot import grid_futures_spot_bot as gs
+        self.gs = gs
+
+    def _spot(self, pos=0.0, ref=2600.0):          # the fixture grid steps 1.0
+        bot = make_bot(pos, ref=ref, expiry_ms=None)
+        bot.__class__ = self.gs.GridFuturesSpotBot
+        bot.venue.is_perp = False
+        bot.venue.symbol = "USDC/EUR"
+        return bot
+
+    def test_grid_futures_refuses_a_spot_pair(self):
+        bot = make_bot(0.0)
+        bot._check_market_kind()                                   # a dated future: fine
+        bot.venue.is_perp = False
+        with self.assertRaisesRegex(RuntimeError, "grid_futures_spot"):
+            bot._check_market_kind()
+
+    def test_grid_futures_spot_refuses_a_future_or_perpetual(self):
+        bot = self._spot()
+        bot._check_market_kind()                                   # a spot pair: fine
+        bot.venue.is_perp = True
+        with self.assertRaisesRegex(RuntimeError, "spot pairs only"):
+            bot._check_market_kind()
+
+    def test_no_carry_needs_no_expiry_and_centers_on_the_offset(self):
+        gc.CARRY_ANNUAL_PCT, gc.CARRY_EXPIRY, gc.CONVERGENCE_DATE = 0.0, None, None
+        grid_bot.GRID_CENTER = -0.5
+        bot = self._spot()
+        self.assertEqual(bot._expiry(), self.gs.NO_EXPIRY)
+        d = by_key(bot._desired_orders())
+        self.assertAlmostEqual(bot.center, -0.5)
+        self.assertIn("grid-entry-L1", d)
+
+    def test_a_carry_on_spot_needs_a_convergence_date(self):
+        gc.CARRY_ANNUAL_PCT, gc.CARRY_EXPIRY, gc.CONVERGENCE_DATE = 1.0, None, None
+        with self.assertRaisesRegex(RuntimeError, "CONVERGENCE_DATE"):
+            self._spot()._expiry()
+        gc.CONVERGENCE_DATE = "2027-03-17"
+        bot = self._spot()
+        self.assertEqual(bot._expiry(), self.gs.NO_EXPIRY)          # trading never ends
+        self.assertEqual(bot._delivery()[0], gc.parse_day_start("2027-03-17"))
 
 
 if __name__ == "__main__":

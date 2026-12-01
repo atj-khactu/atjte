@@ -75,7 +75,12 @@ def start_hedge(cfg, up, log):
 
     from .hedge import IbkrHedgeBackend, IbkrHedgeGateway
     h = cfg.hedge
-    backend = IbkrHedgeBackend(up, h, log=log)
+    try:
+        quotes = C.make_hedge_quotes(cfg, log=log)
+    except C.ConfigError as e:
+        log(f"{cfg.name}: the HEDGE side did NOT start — {e}")
+        return None, str(e)
+    backend = IbkrHedgeBackend(up, h, log=log, quotes=quotes)
     try:
         backend.connect()
     except Exception as e:                          # noqa: BLE001 — reported, venue side runs

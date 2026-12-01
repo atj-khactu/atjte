@@ -24,6 +24,19 @@ from .. import shutdown as SD
 from . import config as C
 
 
+def key_hint(exchange: str, text: str) -> str:
+    """What to change for OKX's two usual refusals at the start ("" else)."""
+    if exchange != "okx":
+        return ""
+    if '"50119"' in text:
+        return (" — OKX knows the key on another entity's host: set this gateway's "
+                "region (global / eea / us) to the OKX site the key was made on")
+    if '"50110"' in text:
+        return (" — add this machine's public IP to the key's IP whitelist on OKX "
+                "(or make a key without one)")
+    return ""
+
+
 def stop_requested(folder) -> bool:
     return _stop_requested(folder)
 
@@ -34,7 +47,8 @@ def main(argv=None) -> int:
     ap.add_argument("--list", action="store_true", help="list the CCXT gateways")
     ap.add_argument("--new", metavar="NAME", default=None,
                     help="create a gateway folder from the template")
-    ap.add_argument("--venue", default="ccxt", choices=["ccxt"])
+    ap.add_argument("--venue", default="ccxt", choices=["ccxt", "okx"],
+                    help="okx = a CCXT gateway on OKX (--exchange okx)")
     ap.add_argument("--exchange", default=None,
                     help="with --new: the CCXT exchange id (coinbase, binance, kraken, "
                          "krakenfutures, ...)")
@@ -61,6 +75,8 @@ def main(argv=None) -> int:
             except C.ConfigError as e:
                 print(f"{d.name:<20} ERROR {e}")
         return 0
+    if args.venue == "okx":
+        args.exchange = "okx"
     if args.new:
         if not args.exchange:
             print("--new needs --exchange (the CCXT id: coinbase, binance, kraken, ...)")
@@ -91,7 +107,9 @@ def main(argv=None) -> int:
         return 2
 
     from .gateway import CcxtGateway
-    from .upstream import CcxtUpstream
+    import ccxt
+
+    from .upstream import AccountSetupError, CcxtUpstream
 
     stop = threading.Event()
     for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
@@ -101,10 +119,29 @@ def main(argv=None) -> int:
             except (ValueError, OSError):
                 pass
     up = CcxtUpstream(cfg.exchange, cfg.account_creds(), default_type=cfg.default_type,
-                      order_transport=cfg.order_transport, log=log)
+                      order_transport=cfg.order_transport, hostname=cfg.hostname, log=log)
     log(f"{cfg.name}: loading {cfg.exchange} markets for account(s) "
         f"{', '.join(cfg.accounts)}")
-    up.start()
+    try:
+        up.start()
+    except AccountSetupError as e:
+        log(f"{cfg.name}: cannot start — {e}")
+        up.stop()
+        return 2
+    except ccxt.ExchangeError as e:
+        # the venue refused the account (wrong key, secret or passphrase, a
+        # key of another OKX entity, an IP not whitelisted, a missing
+        # permission) — one line, never a value
+        text = str(e)
+        for creds in cfg.account_creds().values():
+            for v in creds.values():
+                if v:
+                    text = text.replace(str(v), "***")
+        log(f"{cfg.name}: cannot start — {cfg.exchange}"
+            f"{f' ({cfg.hostname})' if cfg.hostname else ''} refused the account: "
+            f"{type(e).__name__}: {text[:300]}{key_hint(cfg.exchange, text)}")
+        up.stop()
+        return 2
     gw = CcxtGateway(up, port=cfg.listen_port, token=cfg.token,
                      owners_file=cfg.dir / C.OWNERS_NAME,
                      allowed_clients=set(cfg.clients), msgs_per_min=cfg.msgs_per_min,

@@ -63,10 +63,8 @@ BASIS_RELEASE = '2.5bps'
 BASIS_RELEASE_STEP_RATIO = 0.25   # a quarter step, following GRID_STEP
 BASIS_TRIGGER_MODE = 'avg'
 BASIS_MODE = 'limit-market'
-OPTIMIZE_LIMIT_OFFSET = '1bps'
+OPTIMIZE_LIMIT_OFFSET = '2.5bps'   # a quarter step, as the release
 
-BUY_MAX_SPREAD = None
-SELL_MIN_SPREAD = None
 FUNDING_RATE_MAX_ABS = None
 
 # --- Risk controls: daily limits, in USD (REQUIRED live) ---

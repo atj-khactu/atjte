@@ -118,6 +118,11 @@ CARRY_UPDATE_UTC = "00:05"   # daily update time: "HH:MM" (UTC) or "HH:MM Area/C
 # flat) — a resting quote must never carry a position into the contract's
 # last days. 0 = quote entries to the end.
 CARRY_LAST_ENTRY_DTE = 1.0
+# How the days to delivery are counted: 'calendar' = every calendar day (the
+# center steps one day each weeknight and three over the weekend); 'swap' = as
+# the MT5 hedge's swap is charged: Wednesday -> Thursday counts 3, Friday ->
+# Monday 1, every other weeknight 1 (seven a week: the yearly rate is the same)
+CARRY_DAY_COUNT = 'calendar'
 # Close the position on this date and enter nothing from then on:
 # 'YYYY-MM-DD' (00:00 UTC) or 'YYYY-MM-DD HH:MM' (UTC), closed through the
 # LIQUIDATION_EXIT_MODE, the Hedge following. Set it ahead of the contract's
@@ -164,14 +169,6 @@ BASIS_MODE = 'limit-market'  # basis prices: 'limit-market' | 'market-market' (m
 # on the next wiggle instead of chasing the touch. Entries and exits alike;
 # never past the level itself, so every fill is at/better than its level.
 OPTIMIZE_LIMIT_OFFSET = 0.25
-
-# --- Spread entry window (engine feature; both None = off) ---
-# NEW entries on BOTH sides rest only while the live mid-spread sits inside
-#     BUY_MAX_SPREAD <= spread <= SELL_MIN_SPREAD
-# Outside it no new exposure is added either way; exits are never gated.
-# Mind the grid depth: a window narrower than the grid pulls its deep levels.
-BUY_MAX_SPREAD = None
-SELL_MIN_SPREAD = None
 
 # --- Funding gate (engine feature; None = off) ---
 # Drop NEW entries on the side that would PAY funding while the relative

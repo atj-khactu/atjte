@@ -38,7 +38,7 @@ from typing import Any, Callable, Optional
 
 from atjte.engines.arb.venue_feed import VenueFeed
 
-from ..common import book_payload, jsonable, markets_payload
+from ..common import book_payload, jsonable, markets_payload, trades_payload
 
 TICKER_KEYS = ("symbol", "bid", "ask", "last", "bidVolume", "askVolume", "timestamp",
                "info")
@@ -46,8 +46,41 @@ TICKER_KEYS = ("symbol", "bid", "ask", "last", "bidVolume", "askVolume", "timest
 #: so a slow candle read never queues behind an account's order traffic)
 PUBLIC_READS = frozenset({"fetch_ticker", "fetch_tickers", "fetch_ohlcv",
                           "fetch_order_book", "fetch_funding_rate",
-                          "fetch_funding_rates", "fetch_trades", "fetch_time"})
+                          "fetch_funding_rates", "fetch_trades", "fetch_time",
+                          "fetch_funding_rate_history"})
 ORDER_TRANSPORTS = ("auto", "ws", "rest")
+
+
+#: the venue's account-wide cancel-all timer, as the range of seconds it
+#: accepts (0 disarms): OKX takes 0 or 10..120
+#: (``POST /api/v5/trade/cancel-all-after``)
+DMS_RANGE_S = {"okx": (10, 120)}
+
+
+class AccountSetupError(RuntimeError):
+    """An account is set up in a way the engine cannot trade (OKX: the
+    long/short position mode, or the spot-only account mode). Raised at the
+    gateway's start, naming the venue setting — never a key."""
+
+
+def check_okx_account(account: str, config: dict) -> None:
+    """OKX's ``GET /api/v5/account/config`` (the first row): the engine nets
+    ONE position per contract, so the account must be in ONE-WAY mode
+    (``posMode`` ``net_mode``: an order then carries no ``posSide``), and a
+    swap needs a margin account mode (``acctLv`` 2 single-currency, 3
+    multi-currency or 4 portfolio margin — 1 is spot only)."""
+    pos_mode = str(config.get("posMode") or "")
+    if pos_mode and pos_mode != "net_mode":
+        raise AccountSetupError(
+            f"OKX account {account} is in {pos_mode} (long/short) position mode — the "
+            f"engine nets one position per contract: switch it to One-way mode "
+            f"(OKX → Trade settings → Position mode) with no position open")
+    lv = str(config.get("acctLv") or "")
+    if lv == "1":
+        raise AccountSetupError(
+            f"OKX account {account} is in Spot mode, which cannot trade swaps — pick "
+            f"Futures (single-currency margin) or a multi-currency mode in OKX → "
+            f"Trade settings → Account mode")
 
 
 class NoSuchStream(RuntimeError):
@@ -72,6 +105,7 @@ class CcxtUpstream:
     def __init__(self, exchange_id: str, accounts: dict[str, dict], *,
                  default_type: str = "", order_transport: str = "auto",
                  options: Optional[dict] = None, rest_url: str = "",
+                 hostname: str = "",
                  log: Optional[Callable[[str], None]] = None,
                  feed_factory: Optional[Callable[..., Any]] = None,
                  client_factory: Optional[Callable[..., Any]] = None) -> None:
@@ -87,6 +121,13 @@ class CcxtUpstream:
         self.default_type = default_type
         self.order_transport = order_transport
         self._options = dict(options or {})
+        #: the API host where an exchange has several (OKX: one per legal
+        #: entity, atjte.venues.OKX_REGIONS); "" = CCXT's default
+        self.hostname = (hostname or "").strip()
+        if self.exchange_id == "okx":
+            # its swaps only (atjte.venues.OKX_MARKETS), for every instance
+            from atjte import venues as _venues
+            self._options = {**_venues.market_scope_options("okx", ""), **self._options}
         #: a TEST environment's REST host for every REST call (checked by the
         #: gateway's config: sandbox hosts only)
         self.rest_url = (rest_url or "").strip()
@@ -116,6 +157,11 @@ class CcxtUpstream:
         self._h = {"ticker": on_ticker, "fill": on_fill, "order": on_order,
                    "event": on_event, "book": on_book}
 
+    def set_trades_handler(self, on_trades) -> None:
+        """``on_trades(symbol, prints)``: the symbol's public trades
+        (``common.trades_payload``), watched by the feed streaming its book."""
+        self._h["trades"] = on_trades
+
     def accounts(self) -> list[str]:
         return list(self._creds)
 
@@ -128,7 +174,8 @@ class CcxtUpstream:
             opts["defaultType"] = self.default_type
         return client_class_for(self.exchange_id)(
             api_key=creds.get("apiKey", ""), api_secret=creds.get("secret", ""),
-            password=creds.get("password") or None, options=opts or None, nonce=nonce)
+            password=creds.get("password") or None, options=opts or None, nonce=nonce,
+            extra={"hostname": self.hostname} if self.hostname else None)
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     def start(self) -> None:
@@ -144,12 +191,25 @@ class CcxtUpstream:
             c.connect(markets, currencies)
             self._point_at_rest_url(c)
             self._rest[account] = c
+            self._check_account(account, c)
         self._watch = threading.Thread(target=self._watch_health, name="ccxt-gw-health",
                                        daemon=True)
         self._watch.start()
-        self._log(f"ccxt upstream: {self.exchange_id} markets loaded "
+        self._log(f"ccxt upstream: {self.exchange_id}"
+                  f"{f' ({self.hostname})' if self.hostname else ''} markets loaded "
                   f"({len(markets or {})}); {len(self._creds)} account(s); orders over "
                   f"{self.order_transport}")
+
+    def _check_account(self, account: str, c) -> None:
+        """Refuse an account the engine cannot trade, at the start, with the
+        venue setting to change (:class:`AccountSetupError`). OKX only."""
+        if self.exchange_id != "okx":
+            return
+        res = c.exchange.private_get_account_config()
+        rows = (res or {}).get("data") or [{}]
+        check_okx_account(account, rows[0] if rows else {})
+        self._log(f"ccxt upstream: OKX account {account}: position mode "
+                  f"{rows[0].get('posMode')}, account mode {rows[0].get('acctLv')}")
 
     def _point_at_rest_url(self, c) -> None:
         if not self.rest_url:
@@ -198,8 +258,12 @@ class CcxtUpstream:
                 on_raw_ticker=lambda t, s=symbol: self._ticker_in(s, t),
                 on_raw_fill=lambda t, a=account, s=symbol: self._fill_in(a, s, t),
                 nonce=self._nonces[account],
+                **({"extra": {"hostname": self.hostname}} if self.hostname else {}),
                 **({"on_raw_book": lambda ob, s=symbol: self._book_in(s, ob)}
                    if self._h.get("book") is not None and not self._booked(symbol)
+                   else {}),
+                **({"on_raw_trades": lambda ts, s=symbol: self._trades_in(s, ts)}
+                   if self._h.get("trades") is not None and not self._booked(symbol)
                    else {}))
             self._feeds[key] = feed
             self._seen_fills[key] = set()
@@ -233,6 +297,12 @@ class CcxtUpstream:
         h = self._h.get("book")
         if b is not None and h is not None:
             h(symbol, b)
+
+    def _trades_in(self, symbol: str, rows) -> None:
+        prints = trades_payload(rows)
+        h = self._h.get("trades")
+        if prints and h is not None:
+            h(symbol, prints)
 
     def _ticker_in(self, symbol: str, t: dict) -> None:
         self.counters["tickers"] += 1
@@ -358,14 +428,20 @@ class CcxtUpstream:
             return fn(self._rest[account].exchange)
 
     def place(self, account, symbol, side, amount, price, *, post_only, reduce_only,
-              cloid=None, leverage=None) -> dict:
+              cloid=None, leverage=None, margin_mode=None, time_in_force=None) -> dict:
         params: dict[str, Any] = {}
+        if time_in_force == "IOC":
+            params["timeInForce"] = "IOC"     # OKX: ordType ioc
         if post_only:
             params["postOnly"] = True
         if reduce_only:
             params["reduceOnly"] = True
         if leverage:
             params["leverage"] = leverage
+        if margin_mode:
+            # OKX's tdMode: without it CCXT sends 'cross' (2026-11-30: both
+            # OKX bots asked for isolated and traded cross)
+            params["marginMode"] = margin_mode
         path = self._refuse_unsupported(account, symbol)
         if path == "ws":
             self.counters["ws_calls"] += 1
@@ -379,6 +455,53 @@ class CcxtUpstream:
             if o.get(k) in (None, ""):
                 o[k] = v
         return o
+
+    #: venues whose leverage / margin mode the gateway sets (a bot's
+    #: LEVERAGE / MARGIN_MODE at start)
+    LEVERAGE_VENUES = ("okx",)
+
+    def set_leverage(self, account: str, symbol: str, leverage: int, mode: str) -> dict:
+        """``symbol``'s leverage on ``account`` (OKX ``set-leverage``) and the
+        margin mode its orders will carry. OKX keeps a cross and an isolated
+        position of one instrument APART (net mode included), so an open
+        position's own mode wins over ``mode``: orders in the other mode
+        would open a second position beside it. Answers the mode in force,
+        ``requested_mode`` and a ``note`` when they differ."""
+        import ccxt
+        if self.exchange_id not in self.LEVERAGE_VENUES:
+            raise ccxt.NotSupported(f"{self.exchange_id} leverage is not set through "
+                                    f"this gateway")
+        mode = "cross" if str(mode).lower() == "cross" else "isolated"
+        held = self._position_margin_mode(account, symbol)
+        applied, note = mode, ""
+        if held and held != mode:
+            applied = held
+            note = (f"{symbol} holds a {held} position on {account}: it stays {held} "
+                    f"until flat ({mode} asked)")
+            self._log(f"ccxt upstream: {note}")
+        self._rest_call(account, lambda x: x.set_leverage(
+            int(leverage), symbol, {"marginMode": applied}))
+        return {"leverage": int(leverage), "margin_mode": applied,
+                "requested_mode": mode, "note": note}
+
+    def _position_margin_mode(self, account: str, symbol: str) -> Optional[str]:
+        """The margin mode of ``symbol``'s open position on ``account``, None
+        when flat. A read that fails RAISES: a mode switched blind could
+        open a second position."""
+        rows = self._rest_call(account, lambda x: x.fetch_positions([symbol])) or []
+        for p in rows:
+            if p.get("symbol") not in (None, symbol):
+                continue
+            try:
+                size = abs(float(p.get("contracts") or 0.0))
+            except (TypeError, ValueError):
+                size = 0.0
+            if size <= 0:
+                continue
+            m = str(p.get("marginMode") or (p.get("info") or {}).get("mgnMode") or "").lower()
+            if m in ("cross", "isolated"):
+                return m
+        return None
 
     def amend(self, account, symbol, order_id, side, price, amount, *, cloid=None,
               post_only=True, reduce_only=False) -> dict:
@@ -437,6 +560,9 @@ class CcxtUpstream:
         or disarm it (None)."""
         import ccxt
         secs = 0 if when_ms is None else max(1, int((when_ms - time.time() * 1000) / 1000))
+        lo_hi = DMS_RANGE_S.get(self.exchange_id)
+        if secs and lo_hi:
+            secs = min(max(secs, lo_hi[0]), lo_hi[1])
         f = self._ws_dms_feed(account)
         if f is not None:
             self.counters["ws_calls"] += 1

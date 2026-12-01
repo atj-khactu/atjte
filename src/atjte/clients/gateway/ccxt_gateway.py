@@ -56,7 +56,9 @@ class CcxtGatewayClient(GatewayConnector):
     TOKEN_NAME = TOKEN_NAME
     ROUTED_READS = ROUTED
     #: spot margin trading (``VENUE_LEVERAGE``) travels with the place
-    PLACE_EXTRA = ("leverage",)
+    PLACE_EXTRA = ("leverage", "time_in_force")
+    #: IOC limits (EXECUTION_MODE 'ioc'): the gateway sends timeInForce IOC
+    ioc_orders = True
     #: the engine passes the strategy's exchange id: this connector serves any
     NEEDS_EXCHANGE_ID = True
 

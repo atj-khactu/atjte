@@ -76,6 +76,9 @@ class HyperliquidGatewayClient(GatewayConnector):
     #: (``Venue.order_trade_units``; 2026-11-09, phantom fills on XYZ-JP225)
     rest_filled_trade_backed = False
     venue_label = "Hyperliquid"
+    #: IOC limits (EXECUTION_MODE 'ioc'): the gateway sends tif Ioc
+    PLACE_EXTRA = ("time_in_force",)
+    ioc_orders = True
     GATEWAY_CLASS = HlGatewayClient
     DEFAULT_GATEWAY_PORT = DEFAULT_PORT
     TOKEN_NAME = TOKEN_NAME

@@ -304,6 +304,21 @@ class ReporterTest(unittest.TestCase):
         self.assertEqual([r["venue"] for r in rows], [4220.25, None, None, 4211.30])
         self.assertEqual([r["mt5"] for r in rows], [4195.11, 4192.05, 4186.64, 4186.78])
 
+    def test_a_frozen_mt5_leg_is_not_carried_into_the_bars(self):
+        """The CME close: XAUUSD froze at 3625.13 while GC printed 3669.00
+        (a +14 spread spike, 2026-11-19 22:00 UTC); with mt5_live=False the
+        minute has no MT5 price, and both legs down writes no bar at all
+        (a closed weekend)."""
+        t0 = 1_800_000_000.0 - 1_800_000_000.0 % 60
+        self.rep.mark(t0 + 1, 3656.95, 3625.13)
+        self.rep.mark(t0 + 61, 3669.00, 3625.13, mt5_live=False)
+        self.rep.mark(t0 + 121, 3669.00, 3625.13, venue_live=False, mt5_live=False)
+        self.rep.mark(t0 + 181, 3663.80, 3633.34)
+        self.rep.mark(t0 + 241, 3664.00, 3633.50)
+        rows = R.read_jsonl(self.rep.bars_file)
+        self.assertEqual([r["ts"] for r in rows], [t0, t0 + 60, t0 + 180])
+        self.assertEqual([r["mt5"] for r in rows], [3625.13, None, 3633.34])
+
 class ReportReaderTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -767,6 +782,19 @@ class BookBlockTest(unittest.TestCase):
         v = R.venue_block(venue_id="x", symbol="S", market_kind="swap",
                           unit_label="u", top=t, book=b)
         self.assertIs(v["book"], b)
+        self.assertNotIn("tape", v)                      # no tape: no key
+
+    def test_the_tape_is_the_newest_prints(self):
+        from atjte import reporting as R
+        prints = [{"id": i, "ts": float(i), "price": "100", "amount": 1, "side": "buy"}
+                  for i in range(80)] + [{"ts": None}]
+        tape = R.tape_block(prints)
+        self.assertEqual(len(tape), R.TAPE_REPORT_LEN - 1)     # the bad row dropped
+        self.assertEqual(tape[-1]["ts"], 79.0)
+        self.assertEqual(tape[0]["price"], 100.0)
+        v = R.venue_block(venue_id="x", symbol="S", market_kind="swap",
+                          unit_label="u", tape=prints)
+        self.assertEqual(v["tape"], tape)
 
 
 

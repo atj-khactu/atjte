@@ -96,9 +96,11 @@ QUOTE_DATASET = "GLBX.MDP3"
 ACCOUNT_NAME = "ibkr_account"
 #: what a contract spec may be: futures (every expiry TWS lists becomes a
 #: market) and CMDTY — IBKR's spot commodities (XAUUSD on SMART), one market
-#: each, served as a price reference (PRICE_REFERENCE). Options (``FOP``) are
-#: not listed yet: a chain is hundreds of contracts
-SEC_TYPES = ("FUT", "CMDTY")
+#: each, served as a price reference (PRICE_REFERENCE) — and options on
+#: futures (``FOP``, 2026-11-24): only the ``expiries`` a spec names, and
+#: only strikes within ``strike_min`` .. ``strike_max`` when it sets them (a
+#: whole chain is hundreds of contracts per expiry)
+SEC_TYPES = ("FUT", "CMDTY", "FOP")
 
 #: the HEDGE side (``hedge`` in gateway.json): what a hedge symbol may be —
 #: FX on IDEALPRO, stocks / ETFs, CFDs, ONE dated future (its expiry named:
@@ -119,12 +121,19 @@ _KNOWN = {"name", "venue", "network", "listen_port", "host", "port", "client_id"
           "accounts", "contracts", "msgs_per_min", "max_inflight", "clients", "_comment",
           "reject_pause_s", "manual_fills_poll_s", "hedge", "quote_source"}
 _QUOTE_KEYS = {"gateway", "port", "symbols", "_comment"}
-_HEDGE_KEYS = {"listen_port", "account", "symbols", "fill_timeout_s", "_comment"}
+_HEDGE_KEYS = {"listen_port", "account", "symbols", "fill_timeout_s", "quote_source",
+               "_comment"}
+_HEDGE_QUOTE_KEYS = {"gateway", "port", "symbols", "max_cost_usd", "_comment"}
 _HEDGE_SYMBOL_KEYS = {"name", "sec_type", "symbol", "exchange", "currency",
                       "primary_exchange", "expiry", "contract_size", "qty_per_lot",
-                      "volume_min", "volume_step", "volume_max"}
+                      "volume_min", "volume_step", "volume_max", "limit_through_pct",
+                      "outside_rth", "trading_class"}
+#: the furthest a limit hedge may be priced through the quote (% of it)
+MAX_LIMIT_THROUGH_PCT = 5.0
 _KNOWN |= _A.KEYS       # publish_accounts, accounts_every_s
-_CONTRACT_KEYS = {"symbol", "exchange", "currency", "sec_type"}
+_CONTRACT_KEYS = {"symbol", "exchange", "currency", "sec_type", "trading_class",
+                  "expiries", "strike_min", "strike_max"}
+_EXPIRY_RE = re.compile(r"^\d{6}(\d{2})?$")
 
 
 class ConfigError(ValueError):
@@ -149,10 +158,25 @@ class ContractSpec:
     exchange: str
     currency: str = "USD"
     sec_type: str = "FUT"
+    #: IB's trading class (``OG`` = COMEX gold's monthly options; on a FUT it
+    #: picks one of the symbol's classes: IB files the 1,000 oz micro silver
+    #: as symbol ``SI``, class ``SIL``), then FOP only: the expiries listed
+    #: (``YYYYMMDD`` last trade date, or ``YYYYMM``), and the strike window
+    #: (None = no bound)
+    trading_class: str = ""
+    expiries: tuple = ()
+    strike_min: Optional[float] = None
+    strike_max: Optional[float] = None
 
     def as_dict(self) -> dict:
-        return {"symbol": self.symbol, "exchange": self.exchange,
-                "currency": self.currency, "sec_type": self.sec_type}
+        d = {"symbol": self.symbol, "exchange": self.exchange,
+             "currency": self.currency, "sec_type": self.sec_type}
+        if self.trading_class and self.sec_type != "FOP":
+            d["trading_class"] = self.trading_class
+        if self.sec_type == "FOP":
+            d.update({"trading_class": self.trading_class, "expiries": list(self.expiries),
+                      "strike_min": self.strike_min, "strike_max": self.strike_max})
+        return d
 
 
 @dataclass(frozen=True)
@@ -170,14 +194,26 @@ class HedgeSymbol:
     currency: str = "USD"
     primary_exchange: str = ""
     expiry: str = ""
+    #: a FUT's IB trading class, where one symbol + expiry lists several
+    #: contracts: SI on COMEX is the 5,000 oz silver (SI) AND the 1,000 oz
+    #: micro (SIL) — "" = whatever TWS answers for symbol + expiry alone
+    trading_class: str = ""
     contract_size: Optional[float] = None
     qty_per_lot: Optional[float] = None
     volume_min: Optional[float] = None
     volume_step: Optional[float] = None
     volume_max: Optional[float] = None
+    #: send the hedge as a LIMIT priced this % through the latest quote
+    #: (buy at ask × (1 + pct/100), sell at bid × (1 − pct/100)) instead of a
+    #: market order; None = market
+    limit_through_pct: Optional[float] = None
+    #: let that limit trade outside regular trading hours (IB's outsideRth:
+    #: a US stock's 04:00–20:00 New York) — a market order never can
+    outside_rth: bool = False
 
     def as_dict(self) -> dict:
-        return {k: v for k, v in self.__dict__.items() if v not in (None, "")}
+        return {k: v for k, v in self.__dict__.items()
+                if v not in (None, "") and not (k == "outside_rth" and v is False)}
 
 
 @dataclass
@@ -189,11 +225,24 @@ class HedgeConfig:
     account: str = MAIN
     symbols: list = field(default_factory=list)        # [HedgeSymbol]
     fill_timeout_s: float = HEDGE_FILL_TIMEOUT_S
+    #: ``hedge.quote_source``: hedge symbols priced from a Databento gateway
+    #: (any dataset: a US stock on EQUS / ARCX) instead of IB market data —
+    #: their quotes AND bars; orders stay IB's. name -> Databento symbol
+    quote_gateway: str = ""
+    quote_port: int = 0
+    quote_symbols: dict = field(default_factory=dict)
+    #: the most one automatic bar fetch may cost (Databento bills historical
+    #: data); 0 = only the Databento gateway's free live buffer
+    quote_max_cost_usd: float = 0.0
 
     def status(self) -> dict:
         return {"listen_port": self.listen_port, "account": self.account,
                 "symbols": [s.name for s in self.symbols],
-                "fill_timeout_s": self.fill_timeout_s}
+                "fill_timeout_s": self.fill_timeout_s,
+                "quote_source": ({"gateway": self.quote_gateway,
+                                  "symbols": dict(self.quote_symbols),
+                                  "max_cost_usd": self.quote_max_cost_usd}
+                                 if self.quote_gateway else None)}
 
 
 def _pos(raw: dict, key: str, label: str) -> Optional[float]:
@@ -206,6 +255,19 @@ def _pos(raw: dict, key: str, label: str) -> Optional[float]:
         raise ConfigError(f"hedge symbol {label}: {key} must be a number") from None
     if not f > 0:
         raise ConfigError(f"hedge symbol {label}: {key} must be more than 0")
+    return f
+
+
+def _strike(raw: dict, key: str, sym: str) -> Optional[float]:
+    v = raw.get(key)
+    if v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise ConfigError(f"contract {sym} FOP: {key} must be a number") from None
+    if not f > 0:
+        raise ConfigError(f"contract {sym} FOP: {key} must be more than 0")
     return f
 
 
@@ -245,6 +307,9 @@ def parse_hedge_symbol(raw) -> HedgeSymbol:
                               f"itself")
     elif expiry:
         raise ConfigError(f"hedge symbol {sym}: only a FUT has an expiry")
+    tclass = str(raw.get("trading_class") or "").strip().upper()
+    if tclass and sec != "FUT":
+        raise ConfigError(f"hedge symbol {sym}: only a FUT has a trading_class")
     default = (sym + ccy if sec == "CASH" else sym + expiry if sec == "FUT" else sym)
     name = str(raw.get("name") or default).strip().upper()
     if not _HEDGE_NAME_RE.match(name):
@@ -253,12 +318,32 @@ def parse_hedge_symbol(raw) -> HedgeSymbol:
     return HedgeSymbol(
         name=name, sec_type=sec, symbol=sym, exchange=exch, currency=ccy,
         primary_exchange=str(raw.get("primary_exchange") or "").strip().upper(),
-        expiry=expiry,
+        expiry=expiry, trading_class=tclass,
         contract_size=_pos(raw, "contract_size", label),
         qty_per_lot=_pos(raw, "qty_per_lot", label),
         volume_min=_pos(raw, "volume_min", label),
         volume_step=_pos(raw, "volume_step", label),
-        volume_max=_pos(raw, "volume_max", label))
+        volume_max=_pos(raw, "volume_max", label),
+        limit_through_pct=_limit_pct(raw, label),
+        outside_rth=_outside_rth(raw, label))
+
+
+def _limit_pct(raw: dict, label: str) -> Optional[float]:
+    pct = _pos(raw, "limit_through_pct", label)
+    if pct is not None and pct > MAX_LIMIT_THROUGH_PCT:
+        raise ConfigError(f"hedge symbol {label}: limit_through_pct is a percent of the "
+                          f"quote, at most {MAX_LIMIT_THROUGH_PCT:g}")
+    return pct
+
+
+def _outside_rth(raw: dict, label: str) -> bool:
+    v = raw.get("outside_rth", False)
+    if not isinstance(v, bool):
+        raise ConfigError(f"hedge symbol {label}: outside_rth is true or false")
+    if v and raw.get("limit_through_pct") is None:
+        raise ConfigError(f"hedge symbol {label}: outside_rth needs limit_through_pct — IB "
+                          f"takes only LIMIT orders outside regular trading hours")
+    return v
 
 
 def parse_hedge(raw, *, network: str, accounts: list, listen_port: int
@@ -294,8 +379,55 @@ def parse_hedge(raw, *, network: str, accounts: list, listen_port: int
                           f"({HEDGE_LISTEN_PORTS[network]} by default)")
     if not 1.0 <= timeout <= 60.0:
         raise ConfigError(f"{CONFIG_NAME}: hedge fill_timeout_s is 1 to 60 seconds")
+    qg, qp, qs, qc = parse_hedge_quote_source(raw.get("quote_source"), names)
     return HedgeConfig(listen_port=port, account=account, symbols=symbols,
-                       fill_timeout_s=timeout)
+                       fill_timeout_s=timeout, quote_gateway=qg, quote_port=qp,
+                       quote_symbols=qs, quote_max_cost_usd=qc)
+
+
+def parse_hedge_quote_source(raw, names: list) -> tuple[str, int, dict, float]:
+    """``hedge.quote_source`` -> (Databento gateway, port or 0, {hedge name:
+    Databento symbol}, max cost USD). ``symbols`` is a list of hedge names
+    (the Databento symbol is the same) or a {name: symbol} map; every name
+    must be a hedge symbol."""
+    if raw is None:
+        return "", 0, {}, 0.0
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{CONFIG_NAME}: hedge.quote_source is one object: "
+                          f'{{"gateway": "databento_eq", "symbols": ["GLD"]}}')
+    unknown = sorted(set(raw) - _HEDGE_QUOTE_KEYS)
+    if unknown:
+        raise ConfigError(f"{CONFIG_NAME}: hedge.quote_source: unknown key(s) "
+                          f"{', '.join(unknown)}")
+    name = str(raw.get("gateway") or "").strip()
+    if not name:
+        raise ConfigError(f"{CONFIG_NAME}: hedge.quote_source.gateway names a Databento "
+                          f"gateway")
+    try:
+        port = int(raw.get("port") or 0)
+        cost = float(raw.get("max_cost_usd") or 0.0)
+    except (TypeError, ValueError):
+        raise ConfigError(f"{CONFIG_NAME}: hedge.quote_source port and max_cost_usd are "
+                          f"numbers") from None
+    if cost < 0:
+        raise ConfigError(f"{CONFIG_NAME}: hedge.quote_source.max_cost_usd is 0 or more")
+    syms = raw.get("symbols") or []
+    if isinstance(syms, list):
+        syms = {str(s): str(s) for s in syms}
+    if not isinstance(syms, dict) or not syms:
+        raise ConfigError(f"{CONFIG_NAME}: hedge.quote_source.symbols lists the hedge "
+                          f"symbols it prices: [\"GLD\"] or {{\"GLD\": \"GLD\"}}")
+    out = {}
+    for k, v in syms.items():
+        k, v = str(k).strip().upper(), str(v).strip()
+        if k not in names:
+            raise ConfigError(f"{CONFIG_NAME}: hedge.quote_source.symbols: {k} is not a "
+                              f"hedge symbol ({', '.join(names)})")
+        if not v:
+            raise ConfigError(f"{CONFIG_NAME}: hedge.quote_source.symbols: {k} has no "
+                              f"Databento symbol")
+        out[k] = v
+    return name, port, out, cost
 
 
 @dataclass
@@ -420,8 +552,37 @@ def parse_contract(raw) -> ContractSpec:
     sec = str(raw.get("sec_type") or "FUT").strip().upper()
     if sec not in SEC_TYPES:
         raise ConfigError(f"contract {sym}: sec_type {sec!r} — only {', '.join(SEC_TYPES)} "
-                          f"(e.g. XAUUSD SMART USD CMDTY; options come later)")
-    return ContractSpec(sym, exch, str(raw.get("currency") or "USD").strip().upper(), sec)
+                          f"(e.g. XAUUSD SMART USD CMDTY)")
+    ccy = str(raw.get("currency") or "USD").strip().upper()
+    tclass = str(raw.get("trading_class") or "").strip().upper()
+    if sec != "FOP":
+        extra = sorted(k for k in ("expiries", "strike_min", "strike_max")
+                       if raw.get(k) not in (None, "", []))
+        if tclass and sec != "FUT":
+            extra = ["trading_class", *extra]
+        if extra:
+            raise ConfigError(f"contract {sym}: {', '.join(extra)} only on an FOP contract"
+                              f"{' (trading_class: FUT too)' if 'trading_class' in extra else ''}")
+        return ContractSpec(sym, exch, ccy, sec, trading_class=tclass)
+    exps = raw.get("expiries")
+    if isinstance(exps, str):
+        exps = [exps]
+    if not isinstance(exps, list) or not exps:
+        raise ConfigError(f"contract {sym} FOP: expiries is required — a list of "
+                          f"\"YYYYMMDD\" last trade dates (or \"YYYYMM\"); a whole "
+                          f"chain is never listed")
+    clean = []
+    for e in exps:
+        e = str(e).strip()
+        if not _EXPIRY_RE.match(e):
+            raise ConfigError(f"contract {sym} FOP: expiry {e!r} is not YYYYMMDD or YYYYMM")
+        clean.append(e)
+    lo, hi = _strike(raw, "strike_min", sym), _strike(raw, "strike_max", sym)
+    if lo is not None and hi is not None and lo > hi:
+        raise ConfigError(f"contract {sym} FOP: strike_min {lo:g} > strike_max {hi:g}")
+    return ContractSpec(sym, exch, ccy, sec,
+                        trading_class=str(raw.get("trading_class") or "").strip().upper(),
+                        expiries=tuple(clean), strike_min=lo, strike_max=hi)
 
 
 def load(name_or_path: str, env_file: Optional[Path] = None) -> GatewayConfig:
@@ -528,6 +689,26 @@ def make_quotes(cfg: GatewayConfig, *, log=None):
                           f"{dataset}, not {QUOTE_DATASET} (CME Globex)")
     return DatabentoQuotes(port=port, token=cfg.quote_token, client=f"ibkr:{cfg.name}",
                            gateway=cfg.quote_gateway, dataset=dataset, log=log)
+
+
+def make_hedge_quotes(cfg: GatewayConfig, *, log=None):
+    """The HEDGE side's Databento lease (``hedge.quote_source``), else None:
+    a :class:`~atjte.gateways.exante.quotes.DatabentoQuotes` on that
+    gateway's dataset (any: a US stock dataset for GLD), its own client name
+    beside the venue side's lease. The token is this gateway's
+    ``db_gateway_token``."""
+    h = cfg.hedge
+    if h is None or not h.quote_gateway:
+        return None
+    from atjte.gateways.databento import config as DC
+    from atjte.gateways.exante.quotes import DatabentoQuotes
+    try:
+        dataset = DC.dataset_of(h.quote_gateway)
+        port = h.quote_port or DC.listen_port_of(h.quote_gateway)
+    except DC.ConfigError as e:
+        raise ConfigError(f"hedge.quote_source: {e}") from None
+    return DatabentoQuotes(port=port, token=cfg.quote_token, client=f"ibkr:{cfg.name}:hedge",
+                           gateway=h.quote_gateway, dataset=dataset, log=log)
 
 
 def scaffold(name: str, network: str = "paper") -> Path:

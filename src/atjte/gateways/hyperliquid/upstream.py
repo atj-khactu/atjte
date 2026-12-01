@@ -29,7 +29,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-from ..common import book_payload
+from ..common import book_payload, trades_payload
 
 import ccxt.pro as ccxtpro
 
@@ -111,6 +111,11 @@ class HyperliquidUpstream:
                      on_book=None) -> None:
         self._h = {"ticker": on_ticker, "fill": on_fill, "order": on_order,
                    "event": on_event, "book": on_book}
+
+    def set_trades_handler(self, on_trades) -> None:
+        """``on_trades(symbol, prints)``: the symbol's public trades
+        (``common.trades_payload``), watched beside its book."""
+        self._h["trades"] = on_trades
 
     def accounts(self) -> list[str]:
         return list(self._accounts)
@@ -257,6 +262,9 @@ class HyperliquidUpstream:
         if self._h.get("book") is not None:
             self._loop.call_soon_threadsafe(
                 lambda: self._spawn(f"book:{symbol}", self._book_loop(symbol)))
+        if self._h.get("trades") is not None:
+            self._loop.call_soon_threadsafe(
+                lambda: self._spawn(f"trades:{symbol}", self._trades_loop(symbol)))
 
     async def _book_loop(self, symbol: str) -> None:
         """The symbol's order book, for the bots' report (DISPLAY only), on
@@ -279,6 +287,27 @@ class HyperliquidUpstream:
                 if self.counters["book_errors"] in (1, 10, 100) or self.counters["book_errors"] % 1000 == 0:
                     self._log(f"hl upstream: watch_order_book {symbol}: "
                               f"{type(e).__name__}: {e}")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60.0)
+
+    async def _trades_loop(self, symbol: str) -> None:
+        """The symbol's public trades (time & sales), for the bots' report
+        (DISPLAY only), on the same public socket. Failures are its own:
+        logged and retried, never the market-data verdict."""
+        delay = 1.0
+        while True:
+            try:
+                rows = await self.pub.watch_trades(symbol)
+                delay = 1.0
+                prints = trades_payload(rows)
+                if prints:
+                    self._h["trades"](symbol, prints)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                n = self.counters["trade_errors"] = self.counters.get("trade_errors", 0) + 1
+                if n in (1, 10, 100) or n % 1000 == 0:
+                    self._log(f"hl upstream: watch_trades {symbol}: {type(e).__name__}: {e}")
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60.0)
 
@@ -348,12 +377,14 @@ class HyperliquidUpstream:
 
     # ── order entry (websocket post) ─────────────────────────────────────────
     def place(self, account, symbol, side, amount, price, *, post_only, reduce_only,
-              cloid) -> dict:
+              cloid, time_in_force=None) -> dict:
         params = {**self._vault(account), "clientOrderId": cloid}
         if post_only:
             params["postOnly"] = True
         if reduce_only:
             params["reduceOnly"] = True
+        if time_in_force == "IOC":
+            params["timeInForce"] = "IOC"       # Hyperliquid's tif Ioc
         self.counters["posts"] += 1
         o = self._call(self.priv.create_order_ws(symbol, "limit", side, amount, price,
                                                  params), ORDER_TIMEOUT_S)

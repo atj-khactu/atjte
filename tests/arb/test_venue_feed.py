@@ -122,6 +122,47 @@ class HyperliquidEmptyAccountTest(unittest.TestCase):
         self.assertNotEqual(f._private_state, "subscribed")
 
 
+class OkxSubscribeAckTest(unittest.TestCase):
+    """OKX frames the channel inside ``arg`` and acks with ``event:
+    "subscribe"`` (not ``"subscribed"``). Its CCXT
+    ``handle_subscription_status`` resolves no message hash, so
+    ``watch_my_trades`` does not return until the account's first order
+    event — and quoting, which would produce one, waits on the stream being
+    confirmed. Without the ack being recognised the bot can never quote.
+    """
+    ACK = {"event": "subscribe", "arg": {"channel": "orders", "instType": "SWAP"}}
+    FRAME = {"arg": {"channel": "orders", "instType": "SWAP"},
+             "data": [{"instId": "BTC-USDT-SWAP", "fillSz": "1", "fillPx": "90000"}]}
+
+    def _feed(self):
+        return VenueFeed("okx", "BTC/USDT:USDT", "k", "s")
+
+    def test_the_subscribe_ack_confirms(self):
+        f = self._feed()
+        f._on_ws_message(PRIVATE, self.ACK)
+        self.assertEqual(f._private_state, "subscribed")
+        self.assertIn("acked", f._private_reason)
+
+    def test_a_data_frame_confirms(self):
+        f = self._feed()
+        f._on_ws_message(PRIVATE, self.FRAME)
+        self.assertEqual(f._private_state, "subscribed")
+
+    def test_the_public_socket_and_other_channels_do_not(self):
+        f = self._feed()
+        f._on_ws_message(PUBLIC, self.ACK)                      # wrong socket
+        f._on_ws_message(PRIVATE, {"event": "subscribe",
+                                   "arg": {"channel": "tickers",
+                                           "instId": "BTC-USDT-SWAP"}})
+        self.assertNotEqual(f._private_state, "subscribed")
+
+    def test_an_error_frame_does_not_confirm(self):
+        f = self._feed()
+        f._on_ws_message(PRIVATE, {"event": "error", "msg": "Invalid OK_ACCESS_KEY",
+                                   "code": "60005"})
+        self.assertNotEqual(f._private_state, "subscribed")
+
+
 class FillsSubscriptionScopeTest(unittest.TestCase):
     """A venue that confirms with an account snapshot must be subscribed
     UNFILTERED.

@@ -276,6 +276,207 @@ class AmendTest(GatewayCase):
         self.assertEqual(self.up.calls[-1], ("amend", "main", o["id"], "sell", 99.5, 0.02))
 
 
+class SlowAmendUpstream(FakeCcxtUpstream):
+    """An amend that waits on a gate the test opens (a venue ~345 ms away)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.gate = threading.Event()
+        self.amending = 0
+
+    def amend(self, account, symbol, order_id, side, price, amount, **kw):
+        with self._lock:
+            self.amending += 1
+        self.gate.wait(5)
+        return super().amend(account, symbol, order_id, side, price, amount, **kw)
+
+
+class ConcurrentAmendTest(GatewayCase):
+    """A bot's AMEND_NONBLOCKING sends amends without waiting for replies:
+    the gateway answers them on threads of their own (OFF_THREAD_OPS), so
+    they reach the venue together and a cancel is not held behind them."""
+
+    def _gateway(self):
+        self.up = SlowAmendUpstream(amend=True)
+        return G.CcxtGateway(self.up, port=0, token=TOKEN,
+                             owners_file=self.dir / "owners.json")
+
+    def test_two_amends_wait_on_the_venue_at_once(self):
+        c = self.lease()
+        o = c.place("sell", 0.02, 100.0)
+        out = []
+        threads = [threading.Thread(target=lambda p=p: out.append(c.amend(o["id"], "", p)))
+                   for p in (99.5, 99.4)]
+        for th in threads:
+            th.start()
+        wait_for(lambda: self.up.amending == 2)
+        self.assertEqual(self.up.amending, 2)          # not one behind the other
+        self.up.gate.set()
+        for th in threads:
+            th.join(5)
+        self.assertEqual(len(out), 2)
+
+    def test_a_cancel_is_not_held_behind_an_amend(self):
+        c = self.lease()
+        o = c.place("sell", 0.02, 100.0)
+        th = threading.Thread(target=lambda: self._swallow(c.amend, o["id"], "", 99.5))
+        th.start()
+        wait_for(lambda: self.up.amending == 1)
+        c.cancel(o["id"])                               # answered while the amend waits
+        self.assertIn(("cancel", "main", BTC, [o["id"]]), self.up.calls)
+        self.up.gate.set()
+        th.join(5)
+        # the amend answered after the cancel does not bring the order back
+        self.assertNotIn(o["id"], self.gw._owned)
+
+    @staticmethod
+    def _swallow(fn, *a):
+        try:
+            fn(*a)
+        except Exception:                               # noqa: BLE001
+            pass
+
+
+class LeverageUpstream(FakeCcxtUpstream):
+    """An upstream that sets leverage; ``held`` = an open position's mode."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.held = None
+        self.lev_calls = []
+        self.place_modes = []
+
+    def set_leverage(self, account, symbol, leverage, mode):
+        self.lev_calls.append((account, symbol, leverage, mode))
+        applied = self.held or mode
+        return {"leverage": leverage, "margin_mode": applied, "requested_mode": mode,
+                "note": "" if applied == mode else "held"}
+
+    def place(self, account, symbol, side, amount, price, *, post_only, reduce_only,
+              cloid=None, leverage=None, margin_mode=None):
+        self.place_modes.append(margin_mode)
+        return super().place(account, symbol, side, amount, price, post_only=post_only,
+                             reduce_only=reduce_only, cloid=cloid, leverage=leverage)
+
+
+class MarginModeTest(GatewayCase):
+    """A bot's LEVERAGE / MARGIN_MODE (2026-11-30: OKX orders went CROSS
+    because no tdMode was sent): the mode in force is sent with every place
+    of the market, and survives a gateway restart."""
+
+    def _gateway(self):
+        self.up = LeverageUpstream(exchange_id="okx")
+        return G.CcxtGateway(self.up, port=0, token=TOKEN,
+                             owners_file=self.dir / "owners.json")
+
+    def test_no_leverage_call_sends_no_mode(self):
+        c = self.lease()
+        c.place("sell", 0.02, 100.0)
+        self.assertEqual(self.up.place_modes, [None])
+
+    def test_the_mode_set_rides_on_every_place(self):
+        c = self.lease()
+        res = c.set_leverage(5, "isolated")
+        self.assertEqual(res["margin_mode"], "isolated")
+        self.assertEqual(self.up.lev_calls, [("main", BTC, 5, "isolated")])
+        c.place("sell", 0.02, 100.0)
+        c.place("buy", 0.02, 99.0)
+        self.assertEqual(self.up.place_modes, ["isolated", "isolated"])
+
+    def test_a_held_position_keeps_its_mode(self):
+        self.up.held = "cross"
+        c = self.lease()
+        self.assertEqual(c.set_leverage(5, "isolated")["margin_mode"], "cross")
+        c.place("sell", 0.02, 100.0)
+        self.assertEqual(self.up.place_modes, ["cross"])
+
+    def test_the_mode_survives_a_gateway_restart(self):
+        c = self.lease()
+        c.set_leverage(3, "isolated")
+        self.assertTrue((self.dir / G.MARGIN_MODES_NAME).exists())
+        gw2 = G.CcxtGateway(self.up, port=0, token=TOKEN,
+                            owners_file=self.dir / "owners.json")
+        self.assertEqual(gw2.margin_mode_for("main", BTC), "isolated")
+        self.assertIsNone(gw2.margin_mode_for("main", "ETH/USD:USD"))
+
+    def test_another_market_is_not_given_the_mode(self):
+        c = self.lease()
+        c.set_leverage(3, "isolated")
+        e = self.lease(name="eth_grid", symbol="ETH/USD:USD")
+        e.place("sell", 0.02, 100.0)
+        self.assertEqual(self.up.place_modes, [None])
+
+
+class _LevX:
+    """The CCXT instance CcxtUpstream.set_leverage / place talk to."""
+
+    def __init__(self, positions=()):
+        self.positions = list(positions)
+        self.calls = []
+
+    def fetch_positions(self, symbols):
+        self.calls.append(("fetch_positions", list(symbols)))
+        return self.positions
+
+    def set_leverage(self, leverage, symbol, params):
+        self.calls.append(("set_leverage", leverage, symbol, dict(params)))
+        return {}
+
+    def create_order(self, symbol, type_, side, amount, price, params):
+        self.calls.append(("create_order", symbol, side, amount, price, dict(params)))
+        return {"id": "1"}
+
+
+class UpstreamLeverageTest(unittest.TestCase):
+    """CcxtUpstream.set_leverage on OKX: an open position's mode wins."""
+
+    def _up(self, exchange_id="okx", positions=()):
+        from atjte.gateways.ccxt.upstream import CcxtUpstream
+        up = CcxtUpstream.__new__(CcxtUpstream)
+        up.exchange_id = exchange_id
+        up.logged = []
+        up._log = up.logged.append
+        up.x = _LevX(positions)
+        up._rest_call = lambda account, fn: fn(up.x)
+        up._refuse_unsupported = lambda account, symbol: "rest"
+        return up
+
+    def test_flat_takes_the_mode_asked(self):
+        up = self._up()
+        res = up.set_leverage("main", "XAU/USD:USD-310502", 5, "isolated")
+        self.assertEqual((res["margin_mode"], res["note"]), ("isolated", ""))
+        self.assertIn(("set_leverage", 5, "XAU/USD:USD-310502", {"marginMode": "isolated"}),
+                      up.x.calls)
+
+    def test_an_open_cross_position_stays_cross(self):
+        up = self._up(positions=[{"symbol": "XAG/USD:USD-310509", "contracts": 3000.0,
+                                  "marginMode": "cross"}])
+        res = up.set_leverage("main", "XAG/USD:USD-310509", 5, "isolated")
+        self.assertEqual(res["margin_mode"], "cross")
+        self.assertIn("until flat", res["note"])
+        self.assertIn(("set_leverage", 5, "XAG/USD:USD-310509", {"marginMode": "cross"}),
+                      up.x.calls)
+
+    def test_a_flat_row_does_not_count(self):
+        up = self._up(positions=[{"symbol": "XAG/USD:USD-310509", "contracts": 0.0,
+                                  "marginMode": "cross"}])
+        self.assertEqual(up.set_leverage("main", "XAG/USD:USD-310509", 5,
+                                         "isolated")["margin_mode"], "isolated")
+
+    def test_another_venue_is_not_supported(self):
+        up = self._up(exchange_id="coinbase")
+        with self.assertRaises(ccxt.NotSupported):
+            up.set_leverage("main", BTC, 5, "isolated")
+
+    def test_a_place_carries_the_margin_mode(self):
+        up = self._up()
+        up.place("main", "XAU/USD:USD-310502", "sell", 1.0, 4000.0, post_only=True,
+                 reduce_only=False, margin_mode="isolated")
+        params = [c for c in up.x.calls if c[0] == "create_order"][0][5]
+        self.assertEqual(params.get("marginMode"), "isolated")
+        self.assertTrue(params.get("postOnly"))
+
+
 class ReadsTest(GatewayCase):
     def test_reads_travel_by_name_with_their_arguments(self):
         c = self.lease()
