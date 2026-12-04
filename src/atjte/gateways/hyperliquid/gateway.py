@@ -21,7 +21,9 @@ What it owns:
   venue's own switch is ACCOUNT-wide and so useless with several bots;
 - **a dead man's switch per account** for the gateway itself: while an
   account has orders resting, Hyperliquid's ``scheduleCancel`` is kept
-  ``account_dms_s`` ahead, so a dead gateway leaves nothing resting;
+  ``account_dms_s`` ahead, so a dead gateway leaves nothing resting. Every
+  arm is an action on the request quota, so it is re-armed only 15 s before
+  its deadline, and not at all while the account is over the quota;
 - **the budgets**: every order op draws on one message bucket and one
   in-flight limit for the whole machine;
 - **the reads**: a bot's balance / positions / open-order reads are served
@@ -63,8 +65,16 @@ REAP_INTERVAL_S = 1.0
 #: an ADOPTED order (resting at gateway start) whose owner has not come back
 #: within this is cancelled: nobody is left to manage it
 ADOPT_GRACE_S = 120.0
-#: the account switch is re-armed this often while orders rest
+#: the account switch is re-armed this often while orders rest; a failed
+#: arm is asked again no sooner than this either (never every reaper tick)
 ACCOUNT_DMS_REARM_S = 15.0
+#: where every arm counts against the account's request quota (Hyperliquid:
+#: one action each), the switch is re-armed only once its deadline is this
+#: close: a 60 s window costs one arm per 45 s (1,920 a day), not per 15 s
+#: (5,760) — and it still fires within ``account_dms_s`` of the gateway dying
+ACCOUNT_DMS_REARM_LEAD_S = 15.0
+#: a failing switch is logged once, then at most this often (with a count)
+ACCOUNT_DMS_FAIL_LOG_S = 600.0
 #: Hyperliquid refuses scheduleCancel below $1M of traded volume ("Cannot set
 #: scheduled cancel time until enough volume traded", measured 2026-09-25 on
 #: a $1.4k account): such an account is asked again only this often
@@ -266,6 +276,8 @@ class HlGateway:
         self._reads = ReadCache(self.READ_TTL_S, clock)
         self._armed: dict[str, float] = {}            # account -> last arm time
         self._dms_refused: dict[str, float] = {}      # account -> when the venue said no
+        self._dms_next: dict[str, float] = {}         # account -> no attempt before
+        self._dms_fail_log: dict[str, list] = {}      # account -> [last logged, unlogged]
         #: the request quota, where the upstream can read it (Hyperliquid)
         self._quota: dict[str, dict] = {}             # account -> last userRateLimit
         self._quota_t: dict[str, float] = {}          # account -> when last read
@@ -281,6 +293,7 @@ class HlGateway:
                          "reads": 0, "reads_cached": 0, "fills": 0,
                          "fills_unrouted": 0, "tickers": 0, "reaped": 0,
                          "refused": 0, "adopted": 0, "account_dms_armed": 0,
+                         "account_dms_disarmed": 0, "account_dms_failed": 0,
                          "held_over_cap": 0}
         self.up.set_handlers(on_ticker=self._on_ticker, on_fill=self._on_fill,
                              on_order=self._on_order, on_event=self._on_event,
@@ -881,29 +894,69 @@ class HlGateway:
         except OSError:
             pass
 
+    def _dms_rearm_every(self) -> float:
+        """How often the account switch is re-armed while it must stay armed.
+        Where each arm spends the account's request quota (Hyperliquid), only
+        once the deadline is :data:`ACCOUNT_DMS_REARM_LEAD_S` away."""
+        if self.has_quota:
+            return max(self.ACCOUNT_DMS_REARM_S,
+                       self.account_dms_s - ACCOUNT_DMS_REARM_LEAD_S)
+        return self.ACCOUNT_DMS_REARM_S
+
     def rearm_accounts(self) -> None:
         """While an account has orders resting, keep its venue-side cancel
         ``account_dms_s`` ahead; with none, disarm it (a fired switch counts
-        against the account's ten a day)."""
+        against the account's ten a day).
+
+        Where every switch action spends the request quota (Hyperliquid):
+        an idle account is disarmed only when its re-arm would have been due
+        (orders back before then cost nothing — it is still armed), and an
+        account OVER its quota is disarmed once and left so: the venue's one
+        action per 10 s is for the exits, the per-bot reaper still runs, and
+        only a dying gateway is uncovered until the quota has room again.
+        A failed disarm is never retried (the switch lapses at its deadline),
+        a failed arm no sooner than :attr:`ACCOUNT_DMS_REARM_S`."""
         if self.account_dms_s <= 0:
             return
         now = self._clock()
         busy = self._busy_accounts()
+        every = self._dms_rearm_every()
+        lazy = self.has_quota
         for account in self._dms_accounts():
             refused = self._dms_refused.get(account)
             if refused is not None and now - refused < ACCOUNT_DMS_RETRY_S:
                 continue
+            if now < self._dms_next.get(account, -1e18):
+                continue
+            armed = self._armed.get(account)
+            due = armed is None or now - armed >= every
+            over = account in self._over_cap
+            if account in busy and not over:
+                if not due:
+                    continue
+                arm = True
+            elif armed is not None:
+                if now - armed >= self.account_dms_s:
+                    self._armed.pop(account, None)    # lapsed: nothing left to remove
+                    continue
+                if lazy and not over and not due:
+                    continue
+                arm = False
+            else:
+                continue
             try:
-                if account in busy:
-                    if now - self._armed.get(account, 0.0) >= self.ACCOUNT_DMS_REARM_S:
-                        self.up.schedule_cancel(account,
-                                                int((now + self.account_dms_s) * 1000))
-                        self._armed[account] = now
-                        self.counters["account_dms_armed"] += 1
-                elif account in self._armed:
-                    self.up.schedule_cancel(account, None)
+                if arm:
+                    self.up.schedule_cancel(account, int((now + self.account_dms_s) * 1000))
+                    self._armed[account] = now
+                    self.counters["account_dms_armed"] += 1
+                else:
+                    # forgotten BEFORE the call: a refused disarm is not retried
                     self._armed.pop(account, None)
-            except Exception as e:
+                    self.up.schedule_cancel(account, None)
+                    self.counters["account_dms_disarmed"] += 1
+            except Exception as e:                  # noqa: BLE001
+                self.counters["account_dms_failed"] += 1
+                self._quota_refused(account, e)
                 if "enough volume" in str(e).lower():
                     if refused is None:
                         self._log(f"{self.LABEL}: account {account} cannot use Hyperliquid's "
@@ -913,9 +966,24 @@ class HlGateway:
                     self._dms_refused[account] = now
                     self._armed.pop(account, None)
                 else:
-                    self._log(f"{self.LABEL}: account switch of {account} not re-armed: {e}")
+                    self._dms_next[account] = now + self.ACCOUNT_DMS_REARM_S
+                    self._log_dms_failure(account, arm, e, now)
                 continue
             self._dms_refused.pop(account, None)
+            self._dms_next.pop(account, None)
+
+    def _log_dms_failure(self, account: str, arm: bool, e: BaseException,
+                         now: float) -> None:
+        """The first failure of an account's switch, then one line per
+        :data:`ACCOUNT_DMS_FAIL_LOG_S` saying how many went unlogged."""
+        last = self._dms_fail_log.setdefault(account, [-1e18, 0])
+        if now - last[0] < ACCOUNT_DMS_FAIL_LOG_S:
+            last[1] += 1
+            return
+        more = f" ({last[1]} more since the last line)" if last[1] else ""
+        last[0], last[1] = now, 0
+        self._log(f"{self.LABEL}: account switch of {account} not "
+                  f"{'re-armed' if arm else 'disarmed'}: {e}{more}")
 
     # ── the request quota ────────────────────────────────────────────────────
     @property
@@ -1088,7 +1156,9 @@ class HlGateway:
         return {"listening": self._srv is not None, "port": self.port,
                 "network": self.network,
                 "account_switch": {a: ("refused by the venue (volume)" if a in self._dms_refused
-                                       else "armed" if a in self._armed else "idle")
+                                       else "armed" if a in self._armed
+                                       else "off (over the request quota)"
+                                       if a in self._over_cap else "idle")
                                    for a in self.up.accounts()},
                 "clients": clients, "orders": orders, "orphaned_adopted": adopted,
                 **({"quota": {a: {**(self._quota.get(a) or {}),

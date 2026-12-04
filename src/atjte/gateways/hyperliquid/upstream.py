@@ -436,11 +436,40 @@ class HyperliquidUpstream:
 
     def schedule_cancel(self, account: str, when_ms: Optional[int]) -> None:
         """Arm the account's venue-side cancel-all at ``when_ms`` (absolute),
-        or disarm it (None). CCXT takes it relative, from its nonce."""
-        timeout = 0 if when_ms is None else max(MIN_SCHEDULE_MS,
-                                                int(when_ms - time.time() * 1000))
+        or disarm it (None). CCXT takes it relative, from its nonce.
+
+        Disarming is an action with NO ``time``: Hyperliquid removes the
+        schedule only then. CCXT's ``cancel_all_orders_after(0)`` sends
+        ``time = nonce + 0`` instead, which the venue refuses ("Scheduled
+        cancel time too early, must be at least 5 seconds from now") — so
+        every disarm failed, and the gateway retried it every second
+        (2026-12-04, ~32,000 refusals a day on a member's account)."""
+        if when_ms is None:
+            self._unschedule_cancel(account)
+            return
+        timeout = max(MIN_SCHEDULE_MS, int(when_ms - time.time() * 1000))
+        self.counters["posts"] += 1
         self._call(self.priv.cancel_all_orders_after(timeout, self._vault(account)),
                    ORDER_TIMEOUT_S)
+
+    def _unschedule_cancel(self, account: str) -> None:
+        """``scheduleCancel`` without ``time``: the account's switch removed.
+        Signed as CCXT signs its own (a sub-account by ``vaultAddress``)."""
+        x = self.priv
+        action: dict = {"type": "scheduleCancel"}
+        vault = x.format_vault_address(self._vault(account).get("vaultAddress"))
+
+        async def go():
+            nonce = x.incrementing_nonce()
+            request: dict = {"action": action, "nonce": nonce,
+                             "signature": x.sign_l1_action(action, nonce, vault)}
+            if vault is not None:
+                request["vaultAddress"] = vault
+            return await x.privatePostExchange(request)
+        self.counters["posts"] += 1
+        r = _jsonable(self._call(go(), ORDER_TIMEOUT_S)) or {}
+        if str(r.get("status") or "") != "ok":
+            raise RuntimeError(f"scheduleCancel (remove) refused: {r.get('response', r)}")
 
     # ── the address-based request quota ──────────────────────────────────────
     def rate_limit(self, account: str) -> dict:

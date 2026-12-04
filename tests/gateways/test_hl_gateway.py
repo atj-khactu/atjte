@@ -880,6 +880,166 @@ class QuotaTest(GatewayCase):
         self.assertNotIn("quota", gw.status())
 
 
+class QuotaSwitchTest(GatewayCase):
+    """Every scheduleCancel is an action on Hyperliquid's request quota
+    (2026-12-04: a member's account over its cap; ~32,000 refused disarms a
+    day, and an arm every 15 s while orders rested)."""
+
+    def make_upstream(self):
+        return QuotaUpstream()
+
+    def setUp(self):
+        # the test drives rearm_accounts itself, on its own clock
+        p = mock.patch.object(G, "REAP_INTERVAL_S", 3600.0)
+        p.start()
+        self.addCleanup(p.stop)
+        super().setUp()
+        self.t = [1000.0]
+        self.gw._clock = lambda: self.t[0]
+
+    def step(self, s):
+        self.t[0] += s
+        self.gw.rearm_accounts()
+
+    def test_rearmed_only_15s_before_its_deadline(self):
+        c = self.client()
+        c.place("sell", 10.0, 1.15)
+        self.gw.rearm_accounts()
+        self.assertEqual(len(self.up.dms), 1)                  # armed at once
+        self.step(30.0)
+        self.assertEqual(len(self.up.dms), 1)                  # a 15 s cadence would re-arm
+        self.step(15.0)
+        self.assertEqual(len(self.up.dms), 2)                  # 45 s: 15 s before the deadline
+        self.assertEqual(self.gw._dms_rearm_every(), 45.0)
+
+    def test_an_idle_account_is_disarmed_only_when_due(self):
+        c = self.client()
+        o = c.place("sell", 10.0, 1.15)
+        self.gw.rearm_accounts()
+        c.cancel(o["id"])
+        self.step(5.0)
+        self.assertEqual(len(self.up.dms), 1)                  # idle, still armed: nothing sent
+        o = c.place("sell", 10.0, 1.15)                        # orders back: costs nothing
+        self.step(5.0)
+        self.assertEqual(len(self.up.dms), 1)
+        c.cancel(o["id"])
+        self.step(40.0)                                        # due: disarm instead of re-arm
+        self.assertEqual(self.up.dms[-1], ("sub1", None))
+        self.step(100.0)
+        self.assertEqual(len(self.up.dms), 2)                  # and nothing more
+
+    def test_a_failing_disarm_is_never_retried(self):
+        c = self.client()
+        o = c.place("sell", 10.0, 1.15)
+        self.gw.rearm_accounts()
+        logs, calls = [], []
+        self.gw._log = logs.append
+
+        def refuse(account, when_ms):
+            calls.append(when_ms)
+            raise Exception('hyperliquid {"status":"err","response":"Scheduled cancel '
+                            'time too early, must be at least 5 seconds from now"}')
+        self.up.schedule_cancel = refuse
+        c.cancel(o["id"])
+        for _ in range(100):
+            self.step(1.0)
+        self.assertEqual(calls, [None])                        # once, not every second
+        self.assertEqual(sum("not disarmed" in m for m in logs), 1)
+        self.assertEqual(self.gw.status()["account_switch"]["sub1"], "idle")
+
+    def test_a_failing_arm_is_retried_no_sooner_than_15s_and_logged_rarely(self):
+        logs, calls = [], []
+        self.gw._log = logs.append
+
+        def refuse(account, when_ms):
+            calls.append(when_ms)
+            raise Exception("hyperliquid: some refusal")
+        self.up.schedule_cancel = refuse
+        c = self.client()
+        c.place("sell", 10.0, 1.15)
+        for _ in range(60):
+            self.step(1.0)
+        self.assertEqual(len(calls), 4)                        # 0, 15, 30, 45 s (+1 tick each)
+        self.assertEqual(sum("not re-armed" in m for m in logs), 1)
+        self.assertEqual(self.gw.counters["account_dms_failed"], 4)
+
+    def test_over_the_quota_the_switch_is_disarmed_once_and_left_off(self):
+        c = self.client()
+        c.place("sell", 10.0, 1.15)
+        self.gw.rearm_accounts()
+        self.up.quota = {**self.up.quota, "used": 49_805, "cap": 49_743}
+        self.gw.poll_quota(force=True)
+        self.step(1.0)
+        self.assertEqual(self.up.dms[-1], ("sub1", None))      # off, at once
+        for _ in range(10):
+            self.step(30.0)
+        self.assertEqual(len(self.up.dms), 2)                  # no arm spends the trickle
+        self.assertEqual(self.gw.status()["account_switch"]["sub1"],
+                         "off (over the request quota)")
+        self.up.quota = {**self.up.quota, "cap": 60_000}       # room again
+        self.gw.poll_quota(force=True)
+        self.step(1.0)
+        self.assertIsNotNone(self.up.dms[-1][1])               # armed again
+        self.assertEqual(self.gw.status()["account_switch"]["sub1"], "armed")
+
+    def test_a_quota_refusal_of_an_arm_holds_the_account(self):
+        def refuse(account, when_ms):
+            raise ccxt.ExchangeError(QUOTA_ERR)
+        self.up.schedule_cancel = refuse
+        c = self.client()
+        c.place("sell", 10.0, 1.15)
+        self.gw.rearm_accounts()
+        self.assertIn("sub1", self.gw._over_cap)
+
+
+class UnscheduleCancelTest(unittest.TestCase):
+    """Disarming sends scheduleCancel WITHOUT ``time`` — CCXT's
+    cancel_all_orders_after(0) sends time = now, which Hyperliquid refuses."""
+
+    MAIN_ADDR, SUB_ADDR = "0x" + "a" * 40, "0x" + "c" * 40
+
+    def setUp(self):
+        import asyncio
+        import ccxt.async_support as accxt
+        from atjte.gateways.hyperliquid import upstream as U
+        self.up = U.HyperliquidUpstream({"main": self.MAIN_ADDR, "sub": self.SUB_ADDR},
+                                        "k", self.MAIN_ADDR)
+        self.loop = asyncio.new_event_loop()
+        self.t = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.t.start()
+        self.up._loop = self.loop
+        self.priv = accxt.hyperliquid({"walletAddress": self.MAIN_ADDR,
+                                       "privateKey": "0x" + "1" * 64})
+        self.sent, self.reply = [], {"status": "ok", "response": {"type": "default"}}
+
+        async def post(request):
+            self.sent.append(request)
+            return self.reply
+        self.priv.privatePostExchange = post
+        self.up.priv = self.priv
+
+    def tearDown(self):
+        asyncio_close = self.priv.close()
+        asyncio_close.close()                                   # never awaited: no session
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.t.join(2)
+        self.loop.close()
+
+    def test_no_time_and_the_sub_account_named(self):
+        self.up.schedule_cancel("sub", None)
+        r = self.sent[-1]
+        self.assertEqual(r["action"], {"type": "scheduleCancel"})
+        self.assertEqual(r["vaultAddress"], self.SUB_ADDR[2:])
+        self.assertIn("r", r["signature"])
+        self.up.schedule_cancel("main", None)
+        self.assertNotIn("vaultAddress", self.sent[-1])
+
+    def test_a_refusal_raises(self):
+        self.reply = {"status": "err", "response": "nope"}
+        with self.assertRaises(RuntimeError):
+            self.up.schedule_cancel("main", None)
+
+
 class ReserveRequestFileTest(unittest.TestCase):
     def setUp(self):
         from atjte.gateways.hyperliquid import config as HC
