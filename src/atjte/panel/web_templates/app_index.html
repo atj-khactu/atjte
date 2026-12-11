@@ -111,8 +111,16 @@
       // browser's full screen. Stopped here, in the capture phase on the
       // window, before the terminal sees them; their default still runs.
       const BROWSER_KEYS = new Set(["F11"]);
+      // PASTE belongs to the browser too: the terminal turned Ctrl+V into a
+      // ^V keystroke and cancelled the browser's paste, so nothing (an API
+      // key, a secret) could be pasted into a field. Let through, the
+      // browser pastes into the terminal's own input box, and the terminal
+      // hands the text to the app as one bracketed paste.
+      const isPaste = (e) =>
+        ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "v" || e.key === "V")) ||
+        (e.shiftKey && !e.ctrlKey && !e.metaKey && e.key === "Insert");
       window.addEventListener("keydown", (e) => {
-        if (BROWSER_KEYS.has(e.key)) e.stopImmediatePropagation();
+        if (BROWSER_KEYS.has(e.key) || isPaste(e)) e.stopImmediatePropagation();
       }, true);
       // a right click belongs to the TUI (a strategy's menu on Main): the
       // terminal gets it as a mouse button, the browser's own menu stays shut

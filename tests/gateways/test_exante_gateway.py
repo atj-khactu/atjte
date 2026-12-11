@@ -1383,7 +1383,7 @@ class QuoteSourceConfigTest(ConfigTest):
 
     def test_a_bad_quote_source_is_refused(self):
         d = CFG.scaffold("exante_demo", "demo")
-        for bad in ("databento_cme", {"gateway": "Bad Name"}, {"gateway": "db", "x": 1},
+        for bad in ("databento_cme", {"gateway": "Bad/Name"}, {"gateway": "db", "x": 1},
                     {"gateway": "db", "symbols": ["GCZ6"]},
                     [{"gateway": "db"}, {"gateway": "db"}], ["db"]):
             raw = json.loads((d / CFG.CONFIG_NAME).read_text(encoding="utf-8"))

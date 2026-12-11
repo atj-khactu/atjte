@@ -632,7 +632,7 @@ class StrategyPanelApp(App):
             "ACCOUNT", "CCY", "EQUITY", "MARGIN USED", "FREE", "UNREAL.", "POSITIONS",
             "ORDERS")
         self.query_one("#t-gw", DataTable).add_columns(
-            "GATEWAY", "KIND", "VENUE", "PORT", "NETWORK", "STATUS", "PID", "CLIENTS", "HB")
+            "GATEWAY", "CONNECTOR", "VENUE", "PORT", "NETWORK", "STATUS", "PID", "CLIENTS", "HB")
         self.query_one("#t-days", DataTable).add_columns("DATE", "DAY NET", "CUMULATIVE")
         self.query_one("#t-tot", DataTable).add_columns("STRATEGY", "NET", "DAYS")
         self.query_one("#ws-add-row").display = False
@@ -687,7 +687,9 @@ class StrategyPanelApp(App):
         then Import. A template's level: Defaults, then its presets."""
         menu = self.query_one("#ov-add-menu", OptionList)
         root = import_screen.packages_root(self.ws)
-        found = [e for e in import_screen.entries(self.ws, root) if not e.broken]
+        favs = set(prefs.favorites(self.ws))
+        found = import_screen.favorites_first(
+            [e for e in import_screen.entries(self.ws, root) if not e.broken], favs)
         self._add_paths: dict[str, Path] = {}
         self._add_levels: dict[str, Path] = {}
         self._add_presets: dict[str, tuple[Path, presets.Preset]] = {}
@@ -716,7 +718,9 @@ class StrategyPanelApp(App):
                 for e in rows:
                     n_pre = len(presets.list_presets(self.ws, e.package.name)) \
                         if e.package is not None else 0
-                    line = Text("◆ " + e.label)
+                    line = Text("★ ", style=f"bold {AMBER}") if import_screen.is_fav(e, favs) \
+                        else Text("◆ ")
+                    line.append(e.label)
                     if n_pre:
                         oid = f"t{len(self._add_levels)}"
                         self._add_levels[oid] = e.path
@@ -1312,11 +1316,7 @@ class StrategyPanelApp(App):
                 self.ask_save_gateway(form)
                 return
             self.gateway_buttons(None)
-            self.query_one("#gw-info", Static).update(Text.assemble(
-                ("New gateway\n", f"bold {AMBER}"),
-                (f"in {self.ws.gateways_dir}\n\n", DIM),
-                ("Pick its kind and name and fill in its settings, then Create. "
-                 "Secrets go to its own gateway.env and are never shown again.", DIM)))
+            self.query_one("#gw-info", Static).update(Text("New gateway", style=f"bold {AMBER}"))
             self.query_one("#gw-logtext", Static).update("")
             form.load_new(self.ws, self._gw_draft)
             return

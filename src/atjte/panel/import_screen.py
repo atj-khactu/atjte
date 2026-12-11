@@ -34,7 +34,7 @@ from textual.widgets import Button, Checkbox, Input, Static, Tree
 
 from .. import custom_types as ct
 from .. import presets
-from . import data, importer
+from . import data, importer, prefs
 from .pickers import Picker
 from .theme import AMBER, DIM, GREEN, RED
 
@@ -62,6 +62,7 @@ CSS = f"""
                                  text-opacity: 100%; opacity: 100%; }}
 #ns-go {{ min-width: 19; }}
 #ns-preset-row Button, #ns-tpl-row Button {{ margin: 0 1 0 0; }}
+#tp-fav.-on {{ color: {AMBER}; text-style: bold; }}
 #new-strategy Checkbox {{ background: #1a1a1a; }}
 """
 
@@ -230,6 +231,15 @@ def entries(ws, root: Path) -> list[Entry]:
     return sorted(found, key=lambda e: (e.label.lower(), str(e.path)))
 
 
+def is_fav(e: Entry, favs: set[str]) -> bool:
+    return e.package is not None and e.package.name in favs
+
+
+def favorites_first(rows: list[Entry], favs: set[str]) -> list[Entry]:
+    """*rows* with the favorite templates first (each group keeps its order)."""
+    return sorted(rows, key=lambda e: not is_fav(e, favs))
+
+
 class StrategyTree(Tree):
     """The workspace's templates and presets in two collapsible SECTIONS
     split by a rule: TEMPLATES (the code: one line each, "N on Main" when a
@@ -247,7 +257,8 @@ class StrategyTree(Tree):
         self.ws = ws
         self.clear()
         self.root.data = ("root", root)
-        rows = entries(ws, root)
+        favs = set(prefs.favorites(ws))
+        rows = favorites_first(entries(ws, root), favs)
         by_name = {e.package.name: e for e in rows if e.package is not None}
         saved = presets.list_presets(ws)
         for i, (sec, title, n) in enumerate(((TEMPLATES, "TEMPLATES", len(rows)),
@@ -259,7 +270,7 @@ class StrategyTree(Tree):
             node = self.root.add(head, data=("cat", sec), allow_expand=True)
             if sec == TEMPLATES:
                 for e in rows:
-                    node.add_leaf(self.entry_label(e), data=("pkg", e.path))
+                    node.add_leaf(self.entry_label(e, is_fav(e, favs)), data=("pkg", e.path))
                 if not rows:
                     node.add_leaf(Text("none yet: Import one", style=DIM), data=None)
             else:
@@ -278,13 +289,13 @@ class StrategyTree(Tree):
         self.root.expand()
 
     @staticmethod
-    def entry_label(e: Entry) -> Text:
+    def entry_label(e: Entry, fav: bool = False) -> Text:
         if e.broken:
             return Text(f"✗ {e.label}  (strategy.json unreadable)", style=RED)
         if e.package is None:
             return Text(e.label + "  (zip)")
         single = e.package.base == importer.SINGLE
-        t = Text("◆ ", style=GREEN if single else DIM)
+        t = Text("★ ", style=f"bold {AMBER}") if fav else Text("◆ ", style=GREEN if single else DIM)
         t.append(e.label, style="bold" if single else DIM)
         if not single:
             t.append("  Cross-Exchange", style=DIM)
@@ -356,7 +367,8 @@ class ImportPane(Vertical):
     ContentSwitcher). :meth:`open` lists the repository; the import itself
     is the app's (:meth:`StrategyPanelApp.import_strategy`)."""
 
-    BINDINGS = [Binding("escape", "release", "back", show=False)]
+    BINDINGS = [Binding("escape", "release", "back", show=False),
+                Binding("f", "favorite", "favorite", show=False)]
 
     def __init__(self, **kw) -> None:
         super().__init__(**kw)
@@ -396,6 +408,7 @@ class ImportPane(Vertical):
                     yield Button("Export", id="ps-export", compact=True)
                     yield Button("Delete", id="ps-delete", compact=True)
                 with Horizontal(classes="ns-row", id="ns-tpl-row"):
+                    yield Button("☆ Favorite", id="tp-fav", compact=True)
                     yield Button("Export with strategies", id="tp-export", compact=True)
 
     def on_mount(self) -> None:
@@ -519,6 +532,24 @@ class ImportPane(Vertical):
             self.preset_command(bid[3:])
         elif bid == "tp-export" and self._checked is not None:
             self.export_bundle(self._checked[0])
+        elif bid == "tp-fav":
+            self.action_favorite()
+
+    # ── favorites: starred templates come first (here and in New Strategy) ──
+    def _fav_button(self) -> None:
+        on = prefs.is_favorite(self.ws, getattr(self, "_checked_name", "") or "")
+        b = self.query_one("#tp-fav", Button)
+        b.label = "★ Favorite" if on else "☆ Favorite"
+        b.set_class(on, "-on")
+
+    def action_favorite(self) -> None:
+        """Star / unstar the template shown (the button, or f on the tree)."""
+        name = getattr(self, "_checked_name", None)
+        if self._checked is None or not name or not Path(self._checked[0]).is_dir():
+            return
+        prefs.set_favorite(self.ws, name, not prefs.is_favorite(self.ws, name))
+        self._fav_button()
+        self._reload_at(self._checked[0])
 
     def export_bundle(self, pkg: Path) -> None:
         """The template with the workspace's presets of it, as one zip in
@@ -648,6 +679,8 @@ class ImportPane(Vertical):
                                                                        chk.manifest.name)
         self.query_one("#ns-trust", Checkbox).value = False
         self._checked = (chk.src, chk.code_hash)
+        self._checked_name = chk.manifest.name
+        self._fav_button()
         self._show_picks(True)
         self.query_one("#ns-tpl-row").display = Path(chk.src).is_dir()
         self._ready()

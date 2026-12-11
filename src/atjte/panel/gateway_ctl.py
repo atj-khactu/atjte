@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -236,12 +237,16 @@ KINDS: dict[str, Kind] = {k.id: k for k in (
         Field("contracts", "Contracts", "json", "list",
               hint="comma-separated SYMBOL EXCHANGE [CURRENCY], e.g. MGC COMEX USD"),
     )),
-    Kind("ccxt", "CCXT exchange (Kraken, Coinbase, Binance, OKX …)", "ccxt_gateway_token",
+    Kind("ccxt", "CCXT", "ccxt_gateway_token",
          5650, (
         Field("exchange", "Exchange", "json", "select", required=True, default="kraken",
               create_only=True, hint="one gateway per exchange"),
         Field("order_transport", "Orders over", "json", "select",
               options=("auto", "ws", "rest"), default="auto"),
+        # OKX only (shown for it alone): the entity whose API host the key
+        # was made on — a key exists on ONE (atjte.venues.OKX_REGIONS)
+        Field("region", "Region", "json", "select", options=("global", "eea", "us"),
+              default="global", hint="the OKX site the key was made on"),
         Field("api_key", "API key", "key", "secret", required=True,
               hint="trading permission, never withdrawal"),
         Field("api_secret", "API secret", "key", "secret", required=True),
@@ -265,6 +270,12 @@ def ccxt_exchanges() -> tuple[str, ...]:
     from .. import venues
     return tuple(x for x in venues.ids() if x not in ("hyperliquid", "lighter", "ibkr",
                                                       "mt5", "exante"))
+
+
+def shows(kind: str, key: str, exchange: str) -> bool:
+    """Does the form show field *key* for a *kind* gateway on *exchange*?
+    (The CCXT ``region`` is OKX's alone.)"""
+    return not (kind == "ccxt" and key == "region" and exchange != "okx")
 
 
 def options(f: Field) -> tuple:
@@ -311,16 +322,46 @@ def current(g: data.Gateway) -> dict:
     return out
 
 
-def suggest_port(ws, kind: str) -> int:
+def _ports_of(raw: dict) -> set[int]:
+    out = set()
+    for p in (raw.get("listen_port"), (raw.get("hedge") or {}).get("listen_port")
+              if isinstance(raw.get("hedge"), dict) else None):
+        if isinstance(p, int):
+            out.add(p)
+    return out
+
+
+def _port_in_use(port: int) -> bool:
+    """Something on this machine already listens on the loopback *port*."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
+def ports_taken(ws) -> set[int]:
+    """Every listen port a gateway holds: in this workspace, and in every
+    other listed workspace (a port is one connection: :mod:`identity`
+    refuses a second gateway on it anywhere on the machine)."""
     used = set()
     for g in data.gateways(ws):
         if g.port:
             used.add(g.port)
-        h = g.config.get("hedge")
-        if isinstance(h, dict) and isinstance(h.get("listen_port"), int):
-            used.add(h["listen_port"])
+        used |= _ports_of(g.config)
+    for other in identity.other_workspaces(ws):
+        for inst in identity.instances(other):
+            used |= _ports_of(identity.read(inst.folder)[0])
+    return used
+
+
+def suggest_port(ws, kind: str) -> int:
+    """The kind's default port, else the next one no gateway in any listed
+    workspace holds and nothing on this machine listens on."""
+    used = ports_taken(ws)
     port = KINDS[kind].port
-    while port in used:
+    while port in used or _port_in_use(port):
         port += 1
     return port
 
@@ -483,6 +524,8 @@ def _write(ws, k: Kind, folder: Path, values: dict, *, create: bool) -> list[str
                     updates[nm] = None            # a plain field emptied: removed
             elif f.required and not env.get(nm):
                 raise SetupError(f"{f.label} is required")
+    if k.id == "ccxt" and not shows(k.id, "region", str(raw.get("exchange") or "")):
+        raw.pop("region", None)                  # an OKX setting: the config refuses it elsewhere
     if k.id == "hyperliquid":
         _hl_account(raw, env, values, updates)
         if raw.get("network") == "testnet":

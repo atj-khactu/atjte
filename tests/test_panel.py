@@ -23,7 +23,7 @@ from pathlib import Path
 from atjte import custom_types as ct
 from atjte import workspace
 from atjte.literals import read_literals
-from atjte.panel import bars, data, edit, importer, prefs
+from atjte.panel import bars, data, edit, import_screen, importer, prefs
 
 SAMPLES = Path(ct.__file__).resolve().parent / "samples" / "strategy_types"
 SYMBOL = "BTC/USDC:USDC"                     # the mid_maker sample's venue leg
@@ -1039,6 +1039,59 @@ class ControlTests(PanelBase):
         asyncio.run(go())
 
 
+class OkxRegionTests(PanelBase):
+    """The CCXT connector's Region: OKX's alone (one API host per entity)."""
+
+    def _save(self, name, exchange, region):
+        from atjte.panel import gateway_ctl as ctl
+        vals = {"exchange": exchange, "api_key": "k", "api_secret": "s", "region": region}
+        folder, _ = ctl.save(self.ws, "ccxt", name, vals, create=True)
+        return json.loads((folder / "gateway.json").read_text(encoding="utf-8"))
+
+    def test_okx_keeps_its_region_and_loads_on_that_host(self):
+        from atjte.gateways.ccxt import config as C
+        raw = self._save("OKX EU", "okx", "eea")
+        self.assertEqual(raw["region"], "eea")
+        cfg = C.load(str(self.ws.gateways_dir / "ccxt" / "OKX EU"))
+        self.assertEqual(cfg.region, "eea")
+
+    def test_another_exchange_never_gets_a_region(self):
+        raw = self._save("Kraken", "kraken", "eea")
+        self.assertNotIn("region", raw)
+
+    def test_the_form_shows_region_for_okx_only(self):
+        from atjte.panel import gateway_ctl as ctl
+        self.assertTrue(ctl.shows("ccxt", "region", "okx"))
+        self.assertFalse(ctl.shows("ccxt", "region", "kraken"))
+        self.assertTrue(ctl.shows("ccxt", "order_transport", "kraken"))
+
+
+class FavoriteTests(PanelBase):
+    def test_favorites_are_saved_and_ordered(self):
+        self.assertEqual(prefs.favorites(self.ws), [])
+        prefs.set_favorite(self.ws, "fibo_grid", True)
+        prefs.set_favorite(self.ws, "mid_maker", True)
+        prefs.set_favorite(self.ws, "fibo_grid", True)          # twice: once
+        self.assertEqual(prefs.favorites(self.ws), ["fibo_grid", "mid_maker"])
+        prefs.set_favorite(self.ws, "fibo_grid", False)
+        self.assertEqual(prefs.favorites(self.ws), ["mid_maker"])
+        prefs.set_font_size(self.ws, 14)                         # the other prefs stay
+        self.assertEqual(prefs.favorites(self.ws), ["mid_maker"])
+
+    def test_the_tree_stars_a_favorite_and_lists_it_first(self):
+        root = self.ws.root / "packages"
+        for name in ("mid_maker", "spread_band"):
+            shutil.copytree(SAMPLES / name, root / name)
+        rows = import_screen.entries(self.ws, root)
+        last = rows[-1]
+        favs = {last.package.name}
+        ordered = import_screen.favorites_first(rows, favs)
+        self.assertEqual(ordered[0].path, last.path)
+        label = import_screen.StrategyTree.entry_label(ordered[0], True).plain
+        self.assertTrue(label.startswith("★ "), label)
+        self.assertTrue(import_screen.StrategyTree.entry_label(ordered[1]).plain.startswith("◆ "))
+
+
 class GatewayIdentityTests(PanelBase):
     """atjte.gateways.identity: what makes two gateways the same connection."""
 
@@ -1065,6 +1118,18 @@ class GatewayIdentityTests(PanelBase):
             for fp in fps:                                         # fingerprints only
                 self.assertNotIn("U1234567", fp)
                 self.assertEqual(len(fp), 64)
+
+    def test_a_suggested_port_is_free_in_every_listed_workspace(self):
+        from unittest import mock
+        from atjte.panel import gateway_ctl as ctl
+        other = workspace.ensure(self.ws_root / "other")
+        _gateway(other, "ccxt", "kraken_spot", {"exchange": "kraken", "listen_port": 5650})
+        _gateway(self.ws, "ccxt", "cb", {"exchange": "coinbase", "listen_port": 5651})
+        with mock.patch.object(ctl, "_port_in_use", return_value=False):
+            self.assertEqual(ctl.suggest_port(self.ws, "ccxt"), 5652)
+        # a port something on the machine already listens on is skipped too
+        with mock.patch.object(ctl, "_port_in_use", side_effect=lambda p: p == 5652):
+            self.assertEqual(ctl.suggest_port(self.ws, "ccxt"), 5653)
 
     def test_instances_skip_removed(self):
         from atjte.gateways import identity as gi
@@ -1331,6 +1396,30 @@ class PresetTests(PanelBase):
 
 
 class AppTests(PanelBase):
+    def test_favorite_templates_come_first_in_the_menu(self):
+        """A starred template is listed first in New Strategy's menu, with ★."""
+        from atjte.panel.app import StrategyPanelApp
+        root = self.ws.root / "packages"
+        for name in ("mid_maker", "spread_band"):
+            shutil.copytree(SAMPLES / name, root / name)
+        last = sorted(import_screen.entries(self.ws, root), key=lambda e: e.label.lower())[-1]
+        prefs.set_favorite(self.ws, last.package.name, True)
+
+        async def go():
+            app = StrategyPanelApp(self.ws)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(1.5)
+                await pilot.click("#ov-add")
+                await pilot.pause(0.5)
+                menu = app.query_one("#ov-add-menu")
+                lines = [menu.get_option_at_index(i).prompt.plain
+                         for i in range(menu.option_count)]
+                tpl = [x for x in lines if x.startswith(("★", "◆"))]
+                self.assertTrue(tpl[0].startswith("★ " + last.label), tpl)
+                self.assertTrue(all(x.startswith("◆") for x in tpl[1:]), tpl)
+
+        asyncio.run(go())
+
     def test_add_from_the_menu(self):
         """New Strategy -> a package: its row added at once, UNASSIGNED (no
         gateway, no symbol, DRY RUN, under Main's Unassigned header), its

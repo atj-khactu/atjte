@@ -888,6 +888,32 @@ class ConfigTest(unittest.TestCase):
         for secret in ("K1", "S1", "K2", "S2", "TT"):
             self.assertNotIn(f'"{secret}"', text)
 
+    def test_a_name_may_carry_capitals_and_spaces(self):
+        d = CFG.scaffold("Kraken Main", "kraken")
+        self.assertEqual(d.name, "Kraken Main")
+        cfg = CFG.load("Kraken Main")
+        self.assertEqual(cfg.name, "Kraken Main")
+        self.assertEqual(cfg.accounts, ["main"])
+
+    def test_a_name_differing_only_in_case_is_taken(self):
+        CFG.scaffold("OKX Main", "okx")
+        with self.assertRaises(CFG.ConfigError):
+            CFG.scaffold("okx main", "okx")
+
+    def test_bad_gateway_names_are_refused(self):
+        for bad in ("", "a", "1okx", " okx", "okx ", "okx/main", "okx-main", "OKX.main",
+                    "con", "COM1", "x" * 41):
+            with self.assertRaises(CFG.ConfigError, msg=repr(bad)):
+                CFG.scaffold(bad, "okx")
+
+    def test_account_names_keep_the_strict_rule(self):
+        d = CFG.scaffold("Coinbase Main", "coinbase")
+        raw = json.loads((d / "gateway.json").read_text(encoding="utf-8"))
+        raw["accounts"] = ["Sub One"]
+        (d / "gateway.json").write_text(json.dumps(raw), encoding="utf-8")
+        with self.assertRaises(CFG.ConfigError):
+            CFG.load("Coinbase Main")
+
     def test_a_venue_with_its_own_gateway_is_refused(self):
         with self.assertRaises(CFG.ConfigError):
             CFG.scaffold("hl", "hyperliquid")

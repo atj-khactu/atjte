@@ -32,7 +32,6 @@ status dict. This project is livestreamed.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -260,10 +259,10 @@ def scaffold(name: str, venue: str = "kraken") -> Path:
     overrides.
     """
     import shutil
-    if not re.fullmatch(r"[a-z][a-z0-9_]{1,39}", name or ""):
-        raise ConfigError(
-            f"{name!r}: a gateway name is 2-40 characters, lower-case letter "
-            f"first, then lower-case letters, digits or underscores")
+    from atjte.gateways import name_clash, name_problem
+    problem = name_problem(name)
+    if problem:
+        raise ConfigError(problem)
     vid = _venues.normalise(venue or "kraken")
     try:
         dialect = K.dialect_for(vid)
@@ -273,8 +272,9 @@ def scaffold(name: str, venue: str = "kraken") -> Path:
     if not (src / CONFIG_NAME).is_file():
         raise ConfigError(f"the template is missing: {src}")
     dest = gateways_dir() / name
-    if dest.exists():
-        raise ConfigError(f"{dest} already exists — pick another name, or "
+    taken = name_clash(dest)
+    if taken is not None:
+        raise ConfigError(f"{taken} already exists — pick another name, or "
                           f"edit the one that is there")
     dest.mkdir(parents=True)
     for f in sorted(src.iterdir()):

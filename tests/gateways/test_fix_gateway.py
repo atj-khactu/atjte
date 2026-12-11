@@ -445,7 +445,7 @@ class GatewayConfigTest(unittest.TestCase):
         # never clobbers an existing one: a gateway folder holds credentials
         with self.assertRaises(GC.ConfigError):
             GC.scaffold("zz_test_gateway")
-        for bad in ("", "Has Caps", "9leading", "x"):
+        for bad in ("", "has/slash", "9leading", "x", "trailing "):
             with self.assertRaises(GC.ConfigError):
                 GC.scaffold(bad)
 

@@ -26,6 +26,7 @@ this package, ``templates/<kind>/``.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 #: the gateway kinds, = the folder names under ``gateways/`` and ``templates/``
@@ -59,6 +60,44 @@ def template_dir(kind: str) -> Path:
     if kind not in KINDS:
         raise ValueError(f"unknown gateway kind {kind!r} (one of {', '.join(KINDS)})")
     return Path(__file__).resolve().parent / "templates" / kind
+
+
+# ── a gateway's NAME (= its folder under gateways/<kind>/) ──────────────────
+
+#: what a gateway name may be, as the refusals say it
+NAME_RULE = ("a gateway name is 2-40 characters: a letter first, then letters, "
+             "digits, _ or spaces (not at the end)")
+_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_ ]{0,38}[A-Za-z0-9_]")
+#: names Windows will not give a folder, whatever the case
+_RESERVED = frozenset({"con", "prn", "aux", "nul",
+                       *(f"com{i}" for i in range(1, 10)),
+                       *(f"lpt{i}" for i in range(1, 10))})
+
+
+def name_problem(name: str) -> str:
+    """Why *name* cannot name a gateway, or ``""`` when it can. Capitals and
+    spaces are allowed ("Kraken Main"); the name is only a folder and a label,
+    and every match on it ignores case. ACCOUNT names inside a gateway keep
+    the strict rule: they become env key suffixes."""
+    name = str(name or "")
+    if not _NAME_RE.fullmatch(name):
+        return f"{name!r}: {NAME_RULE}"
+    if name.lower() in _RESERVED:
+        return f"{name!r}: Windows reserves that name"
+    return ""
+
+
+def name_clash(folder: Path) -> Path | None:
+    """The folder that *folder*'s name is already taken by, ignoring case
+    ("OKX" and "okx" would share one folder on Windows and one identity
+    everywhere), else ``None``."""
+    folder = Path(folder)
+    want = folder.name.lower()
+    try:
+        same = next((p for p in folder.parent.iterdir() if p.name.lower() == want), None)
+    except OSError:
+        same = None
+    return same or (folder if folder.exists() else None)
 
 
 #: the gateway kinds that serve the HEDGE leg (``MT5_CLIENT``), all on the MT5

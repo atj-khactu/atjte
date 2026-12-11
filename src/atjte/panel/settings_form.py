@@ -43,7 +43,8 @@ CSS = f"""
 SettingsForm {{ height: 1fr; }}
 #sf-rows {{ height: 1fr; }}
 .sf-head {{ height: 1; margin: 1 0 0 0; color: {GREEN}; text-style: bold; }}
-.sf-row {{ height: 1; }}
+/* a thin rule between rows, as on the gateway form */
+.sf-row {{ height: 2; border-bottom: solid #333333; }}
 .sf-name {{ width: 26; }}
 .sf-name.-pending {{ color: {AMBER}; text-style: bold; }}
 .sf-name.-invalid {{ color: {RED}; text-style: bold; }}
