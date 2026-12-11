@@ -1,13 +1,13 @@
 """Crypto <-> MT5 market-making ENGINE — the code shared by every strategy
 under ``strategies/``, on a SPOT or a PERPETUAL crypto market.
 
-``ArbBot`` owns everything EXCEPT the quoting decision: venue connections,
+``CrossExchangeEngine`` owns everything EXCEPT the quoting decision: venue connections,
 the CCXT Pro websocket feed, fill accounting, immediate MT5 hedging, the
 reconcile state machine, margin / funding gates, the session gate,
 amend-chasing of resting quotes, risk limits, trading blackouts, state
 persistence and teardown. A strategy is a subclass living in its own folder
 (``strategies/<name>/<name>.py``) that implements
-:meth:`ArbBot._target_orders` (the desired order set) plus two small hooks,
+:meth:`CrossExchangeEngine._target_orders` (the desired order set) plus two small hooks,
 next to its own ``strategy_settings.py``:
 
 - ``strategies/fixed_bot`` — one buy and one sell at fixed spread levels
@@ -94,7 +94,7 @@ Shared mechanics (every strategy, either market kind):
   SLEEPS: every resting quote is cancelled and nothing is priced off REST
   snapshots. Only the exposure work keeps running while asleep (REST order
   poll, reconcile, margin gates), and quoting resumes by itself
-  (:meth:`ArbBot._ws_gate`).
+  (:meth:`CrossExchangeEngine._ws_gate`).
 - Hedging and reconcile act on REAL exposure — the venue's perp position vs
   the MT5 net book, both re-read from the venues — never on the bot's
   internal fill ledger, which can drift without changing what is at risk.
@@ -103,7 +103,7 @@ Shared mechanics (every strategy, either market kind):
   (15 s) and only hedged if it persists.
 - One bot per contract: all strategies share the position and the MT5
   hedge book (same ``MT5_MAGIC``), so a live start is refused while ANY
-  strategy folder's heartbeat is fresh (:meth:`ArbBot._assert_single_bot`).
+  strategy folder's heartbeat is fresh (:meth:`CrossExchangeEngine._assert_single_bot`).
 
 Risk controls (``atjte.engines.common.risk``, all off by default, every strategy
 inherits them):
@@ -111,7 +111,7 @@ inherits them):
 - **Daily limits** — ``MAX_DAILY_LOSS_USD``,
   ``MAX_DAILY_VENUE_VOLUME_USD``, ``MAX_DAILY_MT5_VOLUME_USD`` — REQUIRED for
   a LIVE start (the loss and a volume cap on each exchange:
-  :meth:`ArbBot._assert_daily_limits`). The day's
+  :meth:`CrossExchangeEngine._assert_daily_limits`). The day's
   PnL is **marked to market** (2026-10-19): the closing fills of both legs
   through one average-cost ledger each, in USD/unit, plus each funding period
   that settles, less the venue's fees and the MT5 commission + swap of the
@@ -315,7 +315,7 @@ BPS_NAMES = ("GRID_STEP", "GRID_CENTER", "GRID_TAKE_PROFIT", "GRID_FIRST_OFFSET"
              "SHORT_EXIT_SPREAD", "BASIS_RELEASE", "BUY_MAX_SPREAD", "SELL_MIN_SPREAD",
              "ORACLE_BASIS_MAX", "OPTIMIZE_LIMIT_OFFSET", "REQUOTE_MIN_MOVE")
 #: the limits: an amount (a plain number) or '2%' of the base LIMIT_BASE names,
-#: taken once per risk day (ArbBot._day_base)
+#: taken once per risk day (CrossExchangeEngine._day_base)
 LIMIT_BASE = {"MAX_DAILY_LOSS_USD": "capital", "MAX_DAILY_VOLUME_USD": "capital",
               "MAX_DAILY_VENUE_VOLUME_USD": "capital", "MAX_DAILY_MT5_VOLUME_USD": "capital",
               "MIN_VENUE_AVAILABLE_MARGIN_USD": "venue",
@@ -552,7 +552,7 @@ MARKET_PAIR = EXECUTION_MODE in ("market", "ioc")
 #: an IOC order is over once the venue answers; its record is settled (the
 #: final filled read, the fills booked, the key freed) this long after
 IOC_SETTLE_S = 0.5
-#: a market-mode DRY RUN is a PAPER run (:meth:`ArbBot._paper_fire`): it sends
+#: a market-mode DRY RUN is a PAPER run (:meth:`CrossExchangeEngine._paper_fire`): it sends
 #: nothing, so it attaches READ-ONLY to both gateways and keeps the account's
 #: own book out of everything it reads and reports - its position and hedge
 #: are the paper book's. So it runs BESIDE a live sibling on the same account,
@@ -597,7 +597,7 @@ POSITION_SYNC_S = 10.0
 #: a LIQUIDATION THRESHOLD reading arms the forced exit only when a balance
 #: read at least this much later still breaches it (_derisk_confirmed)
 DERISK_CONFIRM_S = 5.0
-#: the position-fault guard (:meth:`ArbBot._venue_read_contradicts`): a venue
+#: the position-fault guard (:meth:`CrossExchangeEngine._venue_read_contradicts`): a venue
 #: position read that disagrees with this bot's own fills since the last read
 #: is held back; still disagreeing after this long, it is a FAULT — entries
 #: stop, parity hedges freeze, the heartbeat says so — until a read agrees.
@@ -624,7 +624,7 @@ POSITION_READ_SETTLE_S = 2.0
 #: the freeze until a read agrees or the bot is restarted.
 POSITION_FAULT_ADOPT_S = 180.0
 #: a condition that is STILL blocking is said again this often
-#: (:meth:`ArbBot._log_restate`). Saying it once and then nothing reads as
+#: (:meth:`CrossExchangeEngine._log_restate`). Saying it once and then nothing reads as
 #: an idle bot; a line per pass floods the log. 0 = say it once.
 GATE_RESTATE_S = 300.0
 #: the same order key is not fired twice within this long
@@ -812,7 +812,7 @@ HISTORY_IN_THREAD = True
 
 
 class _HistoryRead:
-    """One read of the report's history (:meth:`ArbBot.history_closes`),
+    """One read of the report's history (:meth:`CrossExchangeEngine.history_closes`),
     every gateway request in it allowed :data:`HISTORY_READ_TIMEOUT_S`;
     ``done`` set when it has a ``result`` or an ``error``."""
 
@@ -854,7 +854,7 @@ PLACE_MARGIN_SAFETY = float(_cfg("PLACE_MARGIN_SAFETY"))
 SPOT_FUNDS_SAFETY = float(_cfg("SPOT_FUNDS_SAFETY"))
 MARGIN_REJECT_PAUSE_S = float(_cfg("MARGIN_REJECT_PAUSE_S") or 0.0)
 #: how long a fill's report record waits for a fee that follows the fill
-#: (IBKR's commission report, ArbBot._defer_until_fee) before it is written
+#: (IBKR's commission report, CrossExchangeEngine._defer_until_fee) before it is written
 #: without one
 FEE_WAIT_S = 10.0
 CLOSE_ONLY = _cfg("CLOSE_ONLY")
@@ -1102,7 +1102,9 @@ def _type_name() -> str:
 # settings module HERE, before its type reads them — every type imports this
 # engine first. Bollinger is the exception: its ladder is sized off the fixed
 # caps (fractions of them), so there they stay, the dynamic cap on top.
-FIXED_CAPS_KEPT = "bollinger" in _type_name()
+# (an imported type, ``custom:<name>``, is never the library's Bollinger,
+# whatever its name says)
+FIXED_CAPS_KEPT = "bollinger" in _type_name() and not _type_name().startswith("custom:")
 FIXED_CAPS_DROPPED = _dyn_alloc_on() and not FIXED_CAPS_KEPT
 if FIXED_CAPS_DROPPED:
     for _cap in FIXED_CAP_NAMES:
@@ -1443,7 +1445,7 @@ class OrderRec:
     inferred_t: float = 0.0  # ... when the last of it was booked
     inferred_src: str = ""   # ... and by what (poll, a settle reason)
     #: a REST ``filled`` that no venue trade stood behind, checked against the
-    #: account's trades (:meth:`ArbBot._rest_filled_units`): the figure checked,
+    #: account's trades (:meth:`CrossExchangeEngine._rest_filled_units`): the figure checked,
     #: what the trades confirmed of it, and when — so a resting order the
     #: venue resized is not re-checked on every poll
     trades_checked_f: float = -1.0
@@ -1474,7 +1476,7 @@ class OrderRec:
         :attr:`remaining` keys off ``booked`` alone, which is what the
         position has taken; this one also counts a fill that has ARRIVED and
         is not applied yet (``ws_cum`` / ``rest_cum`` run ahead of ``booked``
-        between the push and :meth:`ArbBot._book`). An amend lands in exactly
+        between the push and :meth:`CrossExchangeEngine._book`). An amend lands in exactly
         that window, so sizing a replacement off ``remaining`` would re-rest
         the fill that is still in flight."""
         return max(self.amount - max(self.booked, self.ws_cum, self.rest_cum), 0.0)
@@ -1493,7 +1495,7 @@ def _basis_pair(v_bid: float, v_ask: float, r_bid: float,
     return v_bid - r_bid, v_ask - r_ask
 
 
-class ArbBot:
+class CrossExchangeEngine:
     # defaults for the halt state (set again in __init__)
     hedge_halt: Optional[str] = None
     reconcile_fix_streak = 0
@@ -5284,6 +5286,15 @@ class ArbBot:
                     lock["side"] = "sell" if pos > 0 else "buy"
                     lock["floor"] = abs(pos)
                     lock["settle_until"] = now + LOCK_SETTLE_S
+                    # the figure predates an order sent since (a pair whose
+                    # venue leg timed out: "the order may still have reached
+                    # the book"): it may not hold that order, so the first
+                    # read after the lock sets the floor instead of judging it
+                    # (2026-12-03 08:44: a timed-out buy filled, the lock took
+                    # +39 from the read before it, and the +40 read HALTED a
+                    # bot at parity)
+                    lock["stale"] = (float(getattr(self, "_venue_read_t", 0.0) or 0.0)
+                                     < float(getattr(self, "_last_fire_t", 0.0) or 0.0))
                     _log(f"DIRECTION LOCK: {lock['side'].upper()}-ONLY ({lock['why']}) — this bot "
                          f"may only reduce the {pos:+g} {UNIT_LABEL} it holds; an order the "
                          f"other way is refused, and the exposure growing or crossing zero "
@@ -5335,6 +5346,16 @@ class ArbBot:
                        f"opened the opposite position")
             return
         if now < (lock["settle_until"] or 0.0):
+            lock["floor"] = max(lock["floor"] or 0.0, signed)
+            return
+        if lock.get("stale"):
+            # the lock's side came from a read older than an order sent
+            # before it: this, the first read since, is the floor
+            lock["stale"] = False
+            if signed > (lock["floor"] or 0.0) + tol:
+                _log(f"direction lock: {source} reads {float(pos):+g} {UNIT_LABEL}, not the "
+                     f"{lock['floor']:g} the lock started from — an order sent before the lock "
+                     f"(its reply lost) filled; this read is the floor now")
             lock["floor"] = max(lock["floor"] or 0.0, signed)
             return
         if signed > (lock["floor"] or 0.0) + tol:
@@ -10662,3 +10683,8 @@ class ArbBot:
 
 
 
+
+
+#: the engine class's old name (renamed CrossExchangeEngine on 2026-12-09):
+#: kept so a strategy or a script written against it still imports
+ArbBot = CrossExchangeEngine

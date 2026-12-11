@@ -43,7 +43,7 @@ _fixtures.bind(_STRATEGY)
 
 import atjte.engines.arb.arb_bot as pb  # noqa: E402
 from atjte.engines.common.grid_model import DesiredOrder  # noqa: E402
-from atjte.engines.arb.arb_bot import OrderRec, ArbBot, _classify_order_error  # noqa: E402
+from atjte.engines.arb.arb_bot import OrderRec, CrossExchangeEngine, _classify_order_error  # noqa: E402
 from atjte.clients.base import OrderStatus  # noqa: E402
 
 # the tolerances default to None (one MT5 min lot, resolved at startup,
@@ -287,9 +287,9 @@ def gateway_reads(bot):
 
 
 def make_bot(logs=None):
-    """An ArbBot with only the attributes the tested methods need — no
+    """An CrossExchangeEngine with only the attributes the tested methods need — no
     __init__ (no clients, no feed, no credentials)."""
-    bot = ArbBot.__new__(ArbBot)
+    bot = CrossExchangeEngine.__new__(CrossExchangeEngine)
     bot.orders = {}
     bot.intents = {}
     bot._retired = {}
@@ -1438,7 +1438,7 @@ class RestateTest(unittest.TestCase):
     silence reads as an idle bot (2026-11-06, PAXG)."""
 
     def _bot(self, logs):
-        bot = pb.ArbBot.__new__(pb.ArbBot)      # the two dicts are all it needs
+        bot = pb.CrossExchangeEngine.__new__(pb.CrossExchangeEngine)      # the two dicts are all it needs
         bot._last_msgs, bot._restated_t = {}, {}
         return bot
 
@@ -4574,6 +4574,35 @@ class DirectionLockTest(unittest.TestCase):
         self.assertIsNone(getattr(bot, "_halt_reason", None))
         self.assertEqual(bot.dir_lock["floor"], 27.0)
 
+    def test_an_order_sent_before_a_stale_lock_read_is_not_growth(self):
+        """2026-12-03 08:44: a pair's venue buy timed out (it filled); reads
+        failed, the lock took +39 from the read BEFORE the buy, and the +40
+        read after the settle HALTED a bot at parity. The first read after
+        such a lock is the floor; growth after it still halts."""
+        import time as _t
+        bot = self._bot(39.0)
+        bot._venue_read_t = _t.time() - 40.0        # the last good read
+        bot._last_fire_t = _t.time() - 30.0         # the buy sent after it
+        bot._update_direction_lock(["mt5 position read failed (timeout)"])
+        self.assertTrue(bot.dir_lock["stale"])
+        bot.dir_lock["settle_until"] = 0.0          # the settle is over
+        bot._check_exposure(40.0, "read")
+        self.assertIsNone(getattr(bot, "_halt_reason", None))
+        self.assertEqual(bot.dir_lock["floor"], 40.0)
+        bot._check_exposure(41.0, "read")
+        self.assertIn("GREW from 40", bot._halt_reason)
+
+    def test_a_lock_from_a_fresh_read_judges_at_once(self):
+        import time as _t
+        bot = self._bot(39.0)
+        bot._last_fire_t = _t.time() - 30.0
+        bot._venue_read_t = _t.time() - 1.0         # read after the last order
+        bot._update_direction_lock(["x"])
+        self.assertFalse(bot.dir_lock["stale"])
+        bot.dir_lock["settle_until"] = 0.0
+        bot._check_exposure(40.0, "read")
+        self.assertIn("GREW from 39", bot._halt_reason)
+
     def test_a_dry_run_never_halts(self):
         bot = self._locked(26.0)
         pb.LIVE_TRADING = False
@@ -6073,7 +6102,7 @@ class GatewayHistoryTest(unittest.TestCase):
         self.assertIsNone(bot._srv_offset_s)
         tick(now + 3 * 3600 - 0.4, 4101.0)             # live
         self.assertEqual(bot._srv_offset_s, 3 * 3600.0)
-        self.assertEqual(pb.ArbBot._live_srv_offset(now + 2.5 * 3600 + 30, now), 2.5 * 3600)
+        self.assertEqual(pb.CrossExchangeEngine._live_srv_offset(now + 2.5 * 3600 + 30, now), 2.5 * 3600)
 
     def test_history_comes_through_the_gateways_paged(self):
         t0 = 1_800_000_000
@@ -6701,7 +6730,7 @@ class RatioFitTest(unittest.TestCase):
         bot.contract_size = 1.0 / pb.HEDGE_RATIO
         bot.hedger = types.SimpleNamespace(contract_size=bot.contract_size)
         bot.mt5.k = 10.95
-        with mock.patch.object(ArbBot, "_rederive_lot_gates") as gates:
+        with mock.patch.object(CrossExchangeEngine, "_rederive_lot_gates") as gates:
             bot._refresh_ratio_fit(bot.ratio_fit["ts"] + 60)   # not due: nothing
             self.assertIsNone(bot._ratio_job)
             due = bot._ratio_fit_due(bot.ratio_fit["ts"])
@@ -6736,8 +6765,8 @@ class RatioFitTest(unittest.TestCase):
 
     def test_the_fit_is_due_at_the_utc_time(self):
         day = 1_763_510_400.0                               # a UTC midnight
-        self.assertEqual(ArbBot._ratio_fit_due(day + 3600), day + 21 * 3600 + 900)
-        self.assertEqual(ArbBot._ratio_fit_due(day + 22 * 3600),
+        self.assertEqual(CrossExchangeEngine._ratio_fit_due(day + 3600), day + 21 * 3600 + 900)
+        self.assertEqual(CrossExchangeEngine._ratio_fit_due(day + 22 * 3600),
                          day + 86400 + 21 * 3600 + 900)
 
 
@@ -8527,7 +8556,7 @@ class SpreadSampleFilterTest(unittest.TestCase):
     printed a closing mid — +14 spikes in the bands and the chart)."""
 
     def _bot(self, now):
-        bot = pb.ArbBot.__new__(pb.ArbBot)
+        bot = pb.CrossExchangeEngine.__new__(pb.CrossExchangeEngine)
         bot._spike = pb.SpikeFilter(3.0, 60, 30.0)
         bot._spike.seed([28.9] * 60)
         bot.sample_reject, bot._reject_run, bot.samples_dropped = None, None, 0

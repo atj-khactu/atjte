@@ -1,7 +1,7 @@
 """The EVENT hedger: one MT5 market order per venue fill, from the fill
 itself, on its own thread.
 
-The engine's original hedge (``ArbBot._hedge``) is a PARITY hedge: it
+The engine's original hedge (``CrossExchangeEngine._hedge``) is a PARITY hedge: it
 re-reads the venue position over REST and the MT5 book over IPC, and drives
 MT5 to −(venue position). That is the right definition of "hedged", but as
 the fast path it costs a REST round trip to the venue BEFORE the MT5 order

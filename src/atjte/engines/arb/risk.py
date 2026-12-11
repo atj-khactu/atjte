@@ -301,7 +301,7 @@ def daily_limit_reasons(day: DayBook, pnl_usd: Optional[float],
     rule): close-only while today's PnL is at or below -limit, trading
     normally again once it recovers above it. (It was sticky for the rest of
     the day.) Twice the limit is not a limit but a HALT - the engine's
-    (``ArbBot._loss_hard_stop``). A PnL of None cannot latch the loss limit
+    (``CrossExchangeEngine._loss_hard_stop``). A PnL of None cannot latch the loss limit
     but never clears one either.
 
     A VOLUME limit is sticky for the rest of the day: the traded volume

@@ -1,7 +1,7 @@
 """GRID strategy — a static, two-sided inventory grid of the spread.
 
 One of the three strategies this template ships. Like its siblings it is a
-``atjte.engines.arb.arb_bot.ArbBot`` subclass that supplies ONLY the quoting logic;
+``atjte.engines.arb.arb_bot.CrossExchangeEngine`` subclass that supplies ONLY the quoting logic;
 everything else (websocket fills, immediate MT5 hedging, amend-chasing,
 margin / funding gates, reconcile, session gate, risk limits, blackouts,
 state persistence, teardown) is the shared engine, and it works the same
@@ -73,7 +73,7 @@ from atjte.engines.common.grid_model import (                             # noqa
     DesiredOrder, dynamic_level_units, grid_two_sided, held_level_units, level_fills,
 )
 from atjte.engines.arb.arb_bot import (                                  # noqa: E402
-    POS_EPS, SYMBOL_MT5, UNIT_LABEL, ArbBot, _day, _dyn_alloc_on, _log,
+    POS_EPS, SYMBOL_MT5, UNIT_LABEL, CrossExchangeEngine, _day, _dyn_alloc_on, _log,
 )
 import strategy_settings as _S                                            # noqa: E402
 from strategy_settings import (                                           # noqa: E402
@@ -250,7 +250,7 @@ def _tp_lvl(k: int, sign: int) -> float:
                                        - TAKE_PROFIT_EFFECTIVE), 4) + 0.0
 
 
-class GridBot(ArbBot):
+class GridBot(CrossExchangeEngine):
     STRATEGY_KEY = "grid"
     STRATEGY_LABEL = "grid MM bot"
     # what SIZE_UNIT = 'contracts' multiplies by the contract size

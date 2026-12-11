@@ -1,6 +1,6 @@
 """BOLLINGER SMOOTH strategy — a laddered mean reversion of the SMOOTHED spread.
 
-An ``atjte.engines.arb.arb_bot.ArbBot`` subclass that supplies ONLY the
+An ``atjte.engines.arb.arb_bot.CrossExchangeEngine`` subclass that supplies ONLY the
 signal; fills, hedging, gates, risk limits, blackouts and state are the
 shared engine. It is the backtested PAXG/XAUUSD spread mean reversion,
 generalised to any pair, and the rules ``bollinger_bot`` has no setting for:
@@ -69,7 +69,7 @@ from atjte.engines.common.grid_model import (                                   
 )
 from atjte.engines.arb import arb_bot as _engine                              # noqa: E402
 from atjte.engines.arb.arb_bot import (                                      # noqa: E402
-    POS_EPS, UNIT_LABEL, ArbBot, _log,
+    POS_EPS, UNIT_LABEL, CrossExchangeEngine, _log,
 )
 import strategy_settings as _S                                      # noqa: E402
 from strategy_settings import (                                     # noqa: E402
@@ -130,7 +130,7 @@ _check()
 BARS_KEEP = SIGNAL_SMA_MIN + int(BB_PERIOD_MIN) + 60
 
 
-class BollingerSmoothBot(ArbBot):
+class BollingerSmoothBot(CrossExchangeEngine):
     STRATEGY_KEY = "bollinger_smooth"
     STRATEGY_LABEL = "Bollinger smooth bot"
     # what SIZE_UNIT = 'contracts' multiplies by the contract size (the

@@ -1,7 +1,7 @@
 """BOLLINGER strategy — quotes off the rolling mean ± kσ of the spread.
 
 One of the three strategies this template ships: a
-``atjte.engines.arb.arb_bot.ArbBot`` subclass that supplies ONLY the quoting logic.
+``atjte.engines.arb.arb_bot.CrossExchangeEngine`` subclass that supplies ONLY the quoting logic.
 Everything else (websocket fills, immediate MT5 hedging, amend-chasing,
 margin / funding gates, reconcile, session gate, risk limits, blackouts,
 state persistence, teardown) is the shared engine, and it works the same
@@ -95,7 +95,7 @@ from atjte.engines.common.grid_model import (                                   
 from atjte.engines.arb import arb_bot as _engine                              # noqa: E402
 from atjte.engines.common.spread_filter import bridged_cutoff, drop_spikes      # noqa: E402
 from atjte.engines.arb.arb_bot import (                                      # noqa: E402
-    POS_EPS, SYMBOL_MT5, SYMBOL_VENUE, UNIT_LABEL, ArbBot, _log,
+    POS_EPS, SYMBOL_MT5, SYMBOL_VENUE, UNIT_LABEL, CrossExchangeEngine, _log,
 )
 import strategy_settings as _S                                      # noqa: E402
 from strategy_settings import (                                     # noqa: E402
@@ -184,7 +184,7 @@ BB_DATABENTO_PORT = int(getattr(_S, "BB_DATABENTO_PORT", 5670) or 5670)
 BB_DATABENTO_SYMBOL = getattr(_S, "BB_DATABENTO_SYMBOL", None)
 
 
-class BollingerBot(ArbBot):
+class BollingerBot(CrossExchangeEngine):
     STRATEGY_KEY = "bollinger"
     STRATEGY_LABEL = "Bollinger MM bot"
     #: spot and futures are separate types (2026-12-01): a spot pair runs

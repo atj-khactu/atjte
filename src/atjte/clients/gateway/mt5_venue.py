@@ -49,6 +49,10 @@ from .mt5_gateway import MT5GatewayClient
 #: how long connect() waits between attach attempts, and how often it says so
 ATTACH_POLL_S = 5.0
 ATTACH_LOG_EVERY_S = 30.0
+#: a CCXT timeframe -> the terminal's, and its length in seconds
+MT5_TIMEFRAMES = {"1m": ("M1", 60), "5m": ("M5", 300), "15m": ("M15", 900),
+                  "30m": ("M30", 1800), "1h": ("H1", 3600), "4h": ("H4", 14400),
+                  "1d": ("D1", 86400)}
 #: a tick this far off a half hour lags, and gives no clock offset
 SRV_OFFSET_TOL_S = 120.0
 
@@ -284,10 +288,10 @@ class MT5VenueClient(GatewayConnector):
             return self._ccxt_ticker(gw.get_ticker(symbol or sym))
 
         def fetch_ohlcv(symbol=None, timeframe="1m", since=None, limit=None, params=None):
-            tf = {"1m": "M1", "5m": "M5", "15m": "M15", "1h": "H1"}.get(timeframe, "M1")
+            tf, step = MT5_TIMEFRAMES.get(timeframe, ("M1", 60))
             now = time.time()
-            frm = (since / 1000.0) if since else now - 3600
-            to = min(now, frm + 60 * (limit or 1000))
+            frm = (since / 1000.0) if since else now - step * (limit or 60)
+            to = min(now, frm + step * (limit or 1000))
             off = self._server_offset_s()
             rows = gw.rates(symbol or sym, datetime.fromtimestamp(frm + off, timezone.utc),
                             datetime.fromtimestamp(to + off, timezone.utc), tf) or []

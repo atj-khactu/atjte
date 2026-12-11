@@ -26,7 +26,7 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
-ENGINES = ("arb", "gamma")
+ENGINES = ("arb", "gamma", "single")
 #: the engines whose types the control panel's catalogue ("+ New strategy")
 #: offers when no engine is named: the gamma engine runs, but has no panel
 #: dialog or strategy page yet (2026-11-24, phase 1)
@@ -40,16 +40,20 @@ LISTED_ENGINES = ("arb",)
 LEGACY_ENGINES = {"perp": "arb", "spot": "arb", "ccxt": "arb"}
 #: the engine module (the bot base class lives there) per engine
 ENGINE_MODULES = {"arb": "atjte.engines.arb.arb_bot",
-                  "gamma": "atjte.engines.gamma.gamma_bot"}
+                  "gamma": "atjte.engines.gamma.gamma_bot",
+                  # one venue, no hedge: its strategies are imported types
+                  # (atjte.custom_types, base single_exchange)
+                  "single": "atjte.engines.single.single_engine"}
 #: what each engine trades — the crypto leg's exchange(s) (CCXT ids; None =
 #: any exchange in :mod:`atjte.venues`)
-ENGINE_VENUES = {"arb": None, "gamma": ("ibkr",)}
+ENGINE_VENUES = {"arb": None, "gamma": ("ibkr",), "single": None}
 #: the project IDENTITY per engine — the settings with no engine default,
 #: written into ``project_settings.py`` by whoever makes a project (the
 #: exchange, the crypto-leg symbol, the MT5 symbol, the hedge magic)
 IDENTITY_NAMES = {"arb": ("EXCHANGE_ID", "SYMBOL_VENUE", "SYMBOL_MT5", "MT5_MAGIC"),
                   "gamma": ("EXCHANGE_ID", "SIGNAL_SYMBOL", "OPTION_PREFIX", "SYMBOL_MT5",
-                            "MT5_MAGIC")}
+                            "MT5_MAGIC"),
+                  "single": ("EXCHANGE_ID", "SYMBOL_VENUE")}
 #: the engine whose types get the bare key (``grid``); any other would be
 #: prefixed (``<engine>_grid``) — the control panel's generator convention
 GENERATOR_ENGINE = "arb"

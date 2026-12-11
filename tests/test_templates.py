@@ -14,12 +14,16 @@ from atjte.literals import read_literals
 
 class TestEngines(unittest.TestCase):
     def test_files_exist_per_engine(self):
-        self.assertEqual(T.ENGINES, ("arb", "gamma"))
+        self.assertEqual(T.ENGINES, ("arb", "gamma", "single"))
         for eng in T.ENGINES:
             self.assertTrue(T.engine_settings_file(eng).is_file(), eng)
             self.assertTrue(T.project_settings_template(eng).is_file(), eng)
         self.assertEqual(T.engine_module_name("arb"), "atjte.engines.arb.arb_bot")
         self.assertEqual(T.engine_module_name("gamma"), "atjte.engines.gamma.gamma_bot")
+        # the single-exchange engine's strategies are imported types only
+        self.assertEqual(T.engine_module_name("single"),
+                         "atjte.engines.single.single_engine")
+        self.assertEqual(T.strategy_types("single"), {})
         # the catalogue offers only the engines with a panel dialog
         self.assertEqual(T.LISTED_ENGINES, ("arb",))
         self.assertEqual({t["engine"] for t in T.strategy_types().values()}, {"arb"})

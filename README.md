@@ -150,7 +150,9 @@ Everything runs inside a **workspace**: a folder marked by `atjte_workspace.json
 holding `strategies/` (the projects), `gateways/` (the gateway instances, with
 their keys), `env/.env` (the loopback tokens the bots present), `data/` and
 `archive/`. It is found through `ATJTE_HOME`, or by walking up from
-the strategy folder / the current directory to the marker.
+the strategy folder / the current directory to the marker. The full
+reference (the marker's keys, resolution, credentials, keeping it out of
+git) is [docs/workspaces.md](docs/workspaces.md).
 
 ```
 <workspace>/strategies/<project>/

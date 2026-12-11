@@ -1,0 +1,7 @@
+# Private atjte workspace: personal strategies, gateway keys, env files.
+# Never commit or push anything in it.
+/workspace/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

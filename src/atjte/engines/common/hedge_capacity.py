@@ -1,5 +1,5 @@
 """Will the hedge of an entry fit? — pure, the pre-place check of
-:meth:`ArbBot._place`.
+:meth:`CrossExchangeEngine._place`.
 
 An entry that fills on the venue is hedged on MT5 at once. If the broker
 cannot take that hedge the bot is left one-legged: MT5 refuses a symbol's

@@ -26,6 +26,8 @@ SUITES = {
     "legacy_perp": (HERE / "legacy_perp", HERE / "legacy_perp"),
     "legacy_spot": (HERE / "legacy_spot", HERE / "legacy_spot"),
     "gateways": (HERE / "gateways", HERE / "gateways"),
+    # the single-exchange engine binds its own fixture project
+    "single": (HERE / "single", HERE / "single"),
 }
 
 

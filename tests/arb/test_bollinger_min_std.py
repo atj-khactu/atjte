@@ -98,8 +98,8 @@ class FastPassSignatureTest(unittest.TestCase):
         """2026-11-16: the engine's loop calls fast_pass(now, xau); the
         Bollinger override took only ``now``, so every pass raised."""
         import inspect
-        from atjte.engines.arb.arb_bot import ArbBot
-        base = list(inspect.signature(ArbBot.fast_pass).parameters)
+        from atjte.engines.arb.arb_bot import CrossExchangeEngine
+        base = list(inspect.signature(CrossExchangeEngine.fast_pass).parameters)
         mine = list(inspect.signature(bb.BollingerBot.fast_pass).parameters)
         self.assertEqual(mine, base)
 

@@ -1,7 +1,7 @@
 """One process per strategy folder, enforced by the operating system.
 
 The engine already refuses to start while a sibling strategy's heartbeat is
-fresh (``ArbBot._assert_single_bot``), but a heartbeat is a poor lock:
+fresh (``CrossExchangeEngine._assert_single_bot``), but a heartbeat is a poor lock:
 
 - it is only read for a LIVE bot, so two dry runs could share a folder;
 - it goes stale after ``HEARTBEAT_FRESH_S``, and a bot wedged in an error

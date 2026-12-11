@@ -2,7 +2,7 @@
 SPOT pair. Spot trading and futures trading are separate types: this one
 runs ONLY on a spot pair (OKX's USDC/EUR), and ``bollinger`` ONLY on a
 perpetual or a dated future; each refuses the other's market at start
-(``ArbBot._check_market_kind``).
+(``CrossExchangeEngine._check_market_kind``).
 
 The quoting is ``bollinger``'s (:mod:`atjte.strategy_types.arb.
 bollinger_bot`), unchanged: entries on the ``BB_ENTRY_LADDER`` rungs below
