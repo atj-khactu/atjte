@@ -134,6 +134,8 @@ def about_text() -> Text:
 
 def status_text(st: dict) -> Text:
     if st.get("running"):
+        if st.get("quoting") is False:           # up, but no order out (its reason: the header)
+            return Text("● NOT QUOTING", style=AMBER)
         return Text("● RUNNING", style=GREEN)
     return Text("○ STOPPED", style=DIM)
 
@@ -272,6 +274,10 @@ def account_view(row: dict, nav: list[dict], tz=None):
     return Group(*parts)
 
 
+#: an account file older than this: its dot turns amber ("stale")
+ACCOUNT_STALE_S = 120.0
+
+
 # ── the data, on a worker thread ─────────────────────────────────────────────
 class Model:
     def __init__(self, ws) -> None:
@@ -288,11 +294,12 @@ class Model:
         status = {k: data.status(s) for k, s in strats.items()}
         gws = data.gateways(self.ws)
         tz = _clock.zone(self.ws)
-        accounts = data.account_rows(gws)
+        sgw = data.strategy_gateways(strats, gws)
+        accounts = data.account_rows(gws, data.spot_marks(strats, status, sgw))
         data.record_nav(self.ws, accounts, _clock.day_key(tz=tz))
         out = {"strategies": strats, "status": status, "gateways": gws,
                "accounts": accounts, "tz": tz,
-               "strategy_gateway": data.strategy_gateways(strats, gws)}
+               "strategy_gateway": sgw}
         if self.account:
             out["account_nav"] = (self.account, data.nav_history(self.ws, self.account))
         if self.pnl_now or time.time() - self._pnl_t > PNL_REFRESH_S \
@@ -381,7 +388,7 @@ Tree:focus > .tree--guides, Tree:focus > .tree--guides-hover {{ color: #555555; 
 #ov-add-menu:focus > .option-list--option-highlighted {{
     background: #11463a; color: {GREEN}; text-style: bold; }}
 #ov-low {{ height: 1fr; }}
-#ov-chart {{ width: 1fr; height: 1fr; }}
+#ov-chart {{ width: 2fr; height: 1fr; }}  /* the left column (strategies, accounts) a third */
 #ov-tabs {{ height: 1; }}
 #ov-right {{ height: 1fr; }}
 #ov-chart-body {{ height: 1fr; }}
@@ -638,11 +645,11 @@ class StrategyPanelApp(App):
             # the highlighted row keeps each cell's own colour
             table.cursor_foreground_priority = "renderable"
         self.query_one("#t-strat", DataTable).add_columns(
-            "STRATEGY", "STATUS", "MODE", Text("MTD", justify="right"),
-            Text("YTD", justify="right"))
-        self.query_one("#t-acct", DataTable).add_columns(
-            "ACCOUNT", "CCY", "EQUITY", "MARGIN USED", "FREE", "UNREAL.", "POSITIONS",
-            "ORDERS")
+            "STRATEGY", "STATUS", "MODE", Text("TODAY", justify="right"))
+        # two lines an account: name and equity, then its figures (dim)
+        acct_t = self.query_one("#t-acct", DataTable)
+        acct_t.add_columns("ACCOUNT", Text("EQUITY", justify="right"))
+        acct_t.show_header = False
         self.query_one("#t-gw", DataTable).add_columns(
             "GATEWAY", "CONNECTOR", "VENUE", "PORT", "NETWORK", "STATUS", "PID", "CLIENTS", "HB")
         self.query_one("#t-days", DataTable).add_columns("DATE", "DAY NET", "CUMULATIVE")
@@ -997,14 +1004,16 @@ class StrategyPanelApp(App):
         def cell(c):
             # rich's Text == ignores the style: a colour change must count
             return (c.plain, str(c.style), tuple(c.spans)) if isinstance(c, Text) else c
-        stamp = [(key, tuple(map(cell, cells))) for key, cells in rows]
+        stamp = [(row[0], tuple(map(cell, row[1])), row[2] if len(row) > 2 else 1)
+                 for row in rows]
         if getattr(table, "_panel_stamp", None) == stamp:
             return
         table._panel_stamp = stamp
         row, x, y = table.cursor_row, table.scroll_x, table.scroll_y
         table.clear()
-        for key, cells in rows:
-            table.add_row(*cells, key=key)
+        for item in rows:
+            # (key, cells) or (key, cells, height): a row of several lines
+            table.add_row(*item[1], key=item[0], height=item[2] if len(item) > 2 else 1)
         if rows:
             table.move_cursor(row=min(max(row, 0), len(rows) - 1), animate=False, scroll=False)
         table.scroll_to(x, y, animate=False, immediate=True)
@@ -1062,7 +1071,7 @@ class StrategyPanelApp(App):
                 gstate = Text("● RUNNING", style=GREEN) if g.running else                     Text("○ STOPPED", style=DIM)
             n = len(groups[name])
             head.append(f"  {n} strateg{'y' if n == 1 else 'ies'}", style=DIM)
-            rows.append((GW_ROW + name, [head, gstate, "", "", ""]))
+            rows.append((GW_ROW + name, [head, gstate, "", ""]))
             if not shut:
                 for key in groups[name]:
                     rows.append(self._strategy_row(d, key))
@@ -1216,8 +1225,15 @@ class StrategyPanelApp(App):
         s = d["strategies"][key]
         st = d["status"][key]
         mode = Text("LIVE", style=f"bold {GREEN}") if st["live"] else Text("DRY", style=AMBER)
-        return (key, [Text("  " + s.label, style="bold"), status_text(st), mode,
-                      signed(st.get("mtd")), signed(st.get("ytd"))])
+        # today's PnL: the bot's risk day figure, only while that day is today
+        # (a bot stopped yesterday still has yesterday's in its last heartbeat)
+        today = signed(st.get("day_pnl") if st.get("day") == _clock.day_key(tz=self.tz) else None)
+        name = Text("  " + s.label, style="bold")
+        if not st.get("running"):                  # a stopped bot's row: all grey
+            name.style = DIM
+            mode.style = DIM
+            today.style = DIM
+        return (key, [name, status_text(st), mode, today])
 
     def _skip_header(self, table: DataTable, step: int = 1) -> None:
         """A gateway's header row is not a strategy: the cursor moves off it
@@ -1239,17 +1255,15 @@ class StrategyPanelApp(App):
             self.call_after_refresh(self.open_strategy, added)
         acct = []
         for i, r in enumerate(d["accounts"]):
-            total = r.get("total")
-            name = Text(r["name"], style="bold" if total else "")
-            acct.append((f"total{i}" if total else "acct:" + str(r.get("key") or r["name"]), [name, r.get("ccy") or "", right(num(r.get("equity")),
-                                                                    "bold" if total else ""),
-                                   right(num(r.get("used"))), right(num(r.get("free"))),
-                                   signed(r.get("upnl")),
-                                   right("" if total else r.get("positions") if r.get("positions") is not None else "—"),
-                                   right("" if total else r.get("orders") if r.get("orders") is not None else "—")]))
+            if r.get("total"):
+                eq = Text(justify="right")
+                eq.append(("≈ " if r.get("unpriced") else "") + num(r.get("equity")), style="bold")
+                eq.append(f" {r.get('ccy') or ''}", style="#b3b3b3")
+                acct.append((f"total{i}", [Text("Total", style="bold"), eq]))
+                continue
+            acct.append(("acct:" + str(r.get("key") or r["name"]), self.account_cells(r), 2))
         if not acct:
-            acct.append(("none", [Text("no running gateway publishes an account", style=DIM)]
-                         + [""] * 7))
+            acct.append(("none", [Text("no running gateway publishes an account", style=DIM), ""]))
         table = self.query_one("#t-acct", DataTable)
         first_total = next((i for i, r in enumerate(d["accounts"]) if r.get("total")), None)
         if first_total:
@@ -1257,18 +1271,58 @@ class StrategyPanelApp(App):
         self.fill(table, acct)
 
     @staticmethod
+    def account_cells(r: dict) -> list:
+        """An account's two lines: ``● name`` and its equity, then free · in
+        orders (spot) or margin · uPnL · orders · positions, dim."""
+        stale = r.get("t") is not None and time.time() - float(r["t"]) > ACCOUNT_STALE_S
+        errs = r.get("errors") or []
+        name = Text()
+        name.append("● ", style=AMBER if (stale or errs) else GREEN)
+        name.append(str(r.get("name") or "—"), style="bold")
+        name.append("\n  ")
+        bits = [("free ", num(r.get("free")))]
+        if r.get("spot"):
+            if r.get("in_orders"):
+                bits.append(("in orders ", num(r.get("in_orders"))))
+        elif r.get("used"):
+            bits.append(("margin ", num(r.get("used"))))
+        for j, (k, v) in enumerate(bits):
+            name.append(("" if j == 0 else " · ") + k, style=DIM)
+            name.append(v, style="#b3b3b3")
+        if r.get("upnl") is not None:
+            name.append(" · uPnL ", style=DIM)
+            name.append_text(signed(r.get("upnl")))
+        n_ord, n_pos = r.get("orders"), r.get("positions")
+        if n_ord:
+            name.append(f" · {n_ord} order{'' if n_ord == 1 else 's'}", style=DIM)
+        if n_pos:
+            name.append(f" · {n_pos} position{'' if n_pos == 1 else 's'}", style=DIM)
+        elif n_pos is not None and not r.get("spot"):
+            name.append(" · flat", style=DIM)
+        if errs:
+            name.append(" · read errors: " + ", ".join(errs), style=AMBER)
+        elif stale:
+            name.append(" · stale", style=AMBER)
+        eq = Text(justify="right")
+        eq.append(("≈ " if r.get("unpriced") else "") + num(r.get("equity")), style="bold")
+        eq.append(f" {r.get('ccy') or ''}", style="#b3b3b3")
+        eq.append("\n")
+        return [name, eq]
+
+    @staticmethod
     def rule_row(table: DataTable, rows: list) -> list:
         """A separator row: a ─ rule as wide as each column is drawn, so it
         widens nothing."""
         def width(c) -> int:
-            return (c if isinstance(c, Text) else Text(str(c))).cell_len
+            t = c if isinstance(c, Text) else Text(str(c))
+            return max((Text(line).cell_len for line in t.plain.split("\n")), default=0)
 
         cells = []
         for j, col in enumerate(table.columns.values()):
             # the column as drawn (a DataTable keeps a width after clear()), or
             # what this fill puts in it
             w = max([col.content_width, col.label.cell_len]
-                    + [width(cells_[j]) for _, cells_ in rows if j < len(cells_)])
+                    + [width(row[1][j]) for row in rows if j < len(row[1])])
             cells.append(Text("─" * w, style=DIM))
         return cells
 
@@ -1505,15 +1559,16 @@ class StrategyPanelApp(App):
         t = Text()
         spans = []
         acct = self.right_mode == "account"
-        for i, name in enumerate(RIGHT_TABS):
-            start = t.cell_len
-            t.append(f" {name} ", style=f"bold {GREEN} on #11463a"
-                     if i == self.right_tab and not acct else "#b3b3b3")
-            spans.append((start, t.cell_len))
-            t.append(" ")
         if acct:
+            # an account has no strategy tabs: picking a strategy goes back
             t.append(" Account ", style=f"bold {GREEN} on #11463a")
-            t.append("   Overview / PnL / Settings / Docs: back to the strategy", style=DIM)
+        else:
+            for i, name in enumerate(RIGHT_TABS):
+                start = t.cell_len
+                t.append(f" {name} ", style=f"bold {GREEN} on #11463a"
+                         if i == self.right_tab else "#b3b3b3")
+                spans.append((start, t.cell_len))
+                t.append(" ")
         key = self.highlighted_strategy()
         if key and self.pending.get(key):
             t.append(f"  {len(self.pending[key])} unsaved", style=f"bold {AMBER}")
@@ -1629,6 +1684,11 @@ class StrategyPanelApp(App):
                 t.append(f"  pos {st['position']:+,.4f}", style=DIM)
             if st.get("day_pnl") is not None:
                 t.append("  day ", style=DIM).append_text(signed(st["day_pnl"]))
+            if st.get("quoting") is False:
+                t.append("   not quoting" + (": " + st["message"] if st.get("message") else ""),
+                         style=f"bold {AMBER}")
+            elif st.get("message"):              # quoting, with a note (close-only: exits)
+                t.append("   " + st["message"], style=AMBER)
         for w in st.get("warnings") or []:
             t.append(f"   ⚠ {w}", style=f"bold {AMBER}")
         self.query_one("#bot-state", Static).update(t)

@@ -41,18 +41,13 @@
   function build() {
     if (built) return;
     built = true;
-    const segs = el("chf-window");
+    const sel = el("chf-window");
     for (const [s, label] of WINDOWS) {
-      const b = document.createElement("span");
-      b.className = "ch-tool" + (s === cur.window ? " on" : "");
-      b.textContent = label;
-      b.onclick = () => {
-        cur.window = s;
-        for (const x of segs.children) x.classList.toggle("on", x === b);
-        poll(true);
-      };
-      segs.appendChild(b);
+      const o = document.createElement("option");
+      o.value = String(s); o.textContent = label; o.selected = s === cur.window;
+      sel.appendChild(o);
     }
+    sel.onchange = () => { cur.window = +sel.value; sel.blur(); poll(true); };
     const cb = el("chf-trades");
     cb.checked = cur.trades;
     cb.onchange = () => {
@@ -315,25 +310,32 @@
     const priceMarks = own.map((o) => ({ t: o.t, v: o.px, side: o.side, info: o.info }));
     const premMarks = own.filter((o) => o.f1).map((o) => ({
       t: o.t + 1000, v: (o.px / o.f1 - 1) * 1e4, side: o.side, info: o.info }));
-    lineChart(el("chf-price"), [
+    const drawPrice = () => lineChart(el("chf-price"), [
       { color: C.faint, pts: rows.map((r) => [r.t, r.b]), width: 1 },
       { color: C.faint, pts: rows.map((r) => [r.t, r.a]), width: 1 },
       { color: C.amber, pts: rows.map((r) => [r.t, r.m]), width: 1.4, tag: true },
       { color: C.purple, pts: rows.map((r) => [r.t, r.f]), width: 1.6, tag: true },   // atj.css --s5
       ...lv,
     ], { digits: pd, bubbles, marks: priceMarks, keep: d.symbol + "|" + d.window });
+    drawPrice();
     const perBp = last ? last.f / 1e4 : 0;
     el("chf-legend2").innerHTML = "<span>" + i(C.amber) + "mid</span><span>" + i(C.faint) + "bid, ask</span>" +
       (lvBps.length ? '<span><i class="dash" style="border-color:' + C.green + '"></i>our bid</span>' +
         '<span><i class="dash" style="border-color:' + C.red + '"></i>our ask</span>' : "") +
       (premMarks.length ? '<span class="faint">▲▼ our fills, priced against the fair value 1 s later</span>' : "") +
       '<span class="faint">1 bp ≈ ' + money(perBp) + " " + q + " at " + num(last ? last.f : null, pd) + "</span>";
-    lineChart(el("chf-prem"), [
+    const drawPrem = () => lineChart(el("chf-prem"), [
       { color: C.faint, pts: rows.map((r) => [r.t, (r.b / r.f - 1) * 1e4]), width: 1 },
       { color: C.faint, pts: rows.map((r) => [r.t, (r.a / r.f - 1) * 1e4]), width: 1 },
       { color: C.amber, pts: rows.map((r) => [r.t, (r.m / r.f - 1) * 1e4]), width: 1.4, tag: true },
     ], { zero: true, alt: (v) => money(v * perBp), marks: premMarks, hlines: hl,
          keep: d.symbol + "|" + d.window });
+    drawPrem();
+    // the two plots end at the same x: both take the wider price scale
+    const cp = el("chf-price"), cq = el("chf-prem");
+    const padR = Math.max(cp._padR || 0, cq._padR || 0);
+    if ((cp._padR || 0) < padR) { cp._padR = padR; drawPrice(); }
+    if ((cq._padR || 0) < padR) { cq._padR = padR; drawPrem(); }
     const bot = !L.running ? "bot stopped: no levels"
       : !L.quoting ? "bot not quoting: " + (L.message || "no reason given") : "";
     st.className = bot ? "err" : "";

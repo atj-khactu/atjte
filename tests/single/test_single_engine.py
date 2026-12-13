@@ -939,6 +939,10 @@ class OrderNotFound(Exception):
     """CCXT's, as the gateway re-raises it."""
 
 
+class RateLimitExceeded(Exception):
+    """CCXT's name, as the engine sees it."""
+
+
 class GoneOrderTests(unittest.TestCase):
     """2026-12-13, Kraken: a post-only amend was refused and the order was
     gone; the bot amended and cancelled it again and again ("Unknown order")
@@ -1139,6 +1143,167 @@ class NonBlockingAmendTests(unittest.TestCase):
         self.bot._finish_amends()
         self.assertEqual(self.bot._amending, {})
         self.assertEqual(self.bot.live["bid"].price, 104.0)
+
+
+class RateLimitTests(unittest.TestCase):
+    """2026-12-13 05:01, Kraken: "EOrder:Rate limit exceeded" x10 stopped the
+    bot. Now: every order pulled, a RATE_LIMIT_PAUSE_S pause, no error."""
+
+    def setUp(self):
+        saved = (se.LIVE_TRADING, se.AMEND_NONBLOCKING, se.RATE_LIMIT_PAUSE_S,
+                 se.MAX_ORDER_ERRORS_IN_A_ROW)
+        self.addCleanup(lambda: (setattr(se, "LIVE_TRADING", saved[0]),
+                                 setattr(se, "AMEND_NONBLOCKING", saved[1]),
+                                 setattr(se, "RATE_LIMIT_PAUSE_S", saved[2]),
+                                 setattr(se, "MAX_ORDER_ERRORS_IN_A_ROW", saved[3])))
+        se.LIVE_TRADING, se.AMEND_NONBLOCKING = True, False
+        se.RATE_LIMIT_PAUSE_S, se.MAX_ORDER_ERRORS_IN_A_ROW = 15.0, 3
+        self.bot = Maker()
+        self.bot.venue = FakeVenue()
+        self.bot.feed = FakeFeed()
+        self.bot.book = DayBook(day=se._day(), pos0=0.0, mid0=100.0)
+        self.events = []
+        self.bot._event = lambda action, **kw: self.events.append((action, kw))
+        self.bot._loop_once()                                # bid + ask resting
+        self.assertEqual(len(self.bot.live), 2)
+
+    def limit(self, *a, **k):
+        raise RateLimitExceeded("kraken {\"error\":[\"EOrder:Rate limit exceeded\"]}")
+
+    def test_a_refused_amend_pulls_everything_and_pauses(self):
+        self.bot.venue.edit_limit = self.limit
+        self.bot.feed.ticker = SimpleNamespace(bid=104.0, ask=106.0)
+        self.bot._loop_once()
+        self.assertEqual(self.bot.live, {})                  # both sides cancelled
+        self.assertGreater(self.bot._rate_pause_until - time.time(), 14)
+        self.assertEqual(getattr(self.bot, "errors_in_a_row", 0), 0)
+        self.assertIsNone(getattr(self.bot, "error_stop", None))
+        self.assertIn("rate_limit", [a for a, _ in self.events])
+        placed = len(self.bot.venue.placed)
+        for _ in range(5):                                   # paused: nothing goes out
+            self.bot._loop_once()
+        self.assertEqual(len(self.bot.venue.placed), placed)
+        self.assertIn("rate limited", self.bot.gate_reason)
+
+    def test_quoting_resumes_after_the_pause(self):
+        self.bot.venue.edit_limit = self.limit
+        self.bot.feed.ticker = SimpleNamespace(bid=104.0, ask=106.0)
+        self.bot._loop_once()
+        self.bot._rate_pause_until = time.time() - 0.01     # 15 s later
+        self.bot._loop_once()
+        self.assertIsNone(self.bot.gate_reason)
+        self.assertEqual(len(self.bot.live), 2)
+
+    def test_many_refusals_never_stop_the_bot(self):
+        self.bot.venue.place_limit = self.limit
+        self.bot.live.clear()
+        for _ in range(10):
+            self.bot._rate_pause_until = 0.0
+            self.bot._loop_once()
+        self.assertIsNone(getattr(self.bot, "error_stop", None))
+        self.assertEqual(getattr(self.bot, "errors_in_a_row", 0), 0)
+
+    def test_other_errors_still_count(self):
+        def boom(*a, **k):
+            raise RuntimeError("EGeneral:Internal error")
+        self.bot.venue.place_limit = boom
+        self.bot.live.clear()
+        for _ in range(3):
+            self.bot._loop_once()
+        self.assertTrue(getattr(self.bot, "error_stop", None))
+
+    def test_the_text_is_recognised(self):
+        self.assertTrue(se.rate_limited("place bid: RateLimitExceeded: EOrder:Rate limit exceeded"))
+        self.assertTrue(se.rate_limited(RateLimitExceeded("x")))
+        self.assertFalse(se.rate_limited("EOrder:Post only order"))
+
+
+class RateCounterTests(unittest.TestCase):
+    """A model of Kraken's per-pair order-rate counter."""
+
+    def test_points_decay_and_room(self):
+        c = _Clock()
+        rc = se.RateCounter(125, 2.34, reserve=10, clock=c)
+        for _ in range(115):
+            rc.add(1)
+        self.assertFalse(rc.room(1))                     # 115 + 1 > 125 - 10
+        self.assertAlmostEqual(rc.wait_s(1), 1 / 2.34, places=3)
+        c.t += 1.0
+        self.assertTrue(rc.room(1))
+        c.t += 100
+        self.assertEqual(rc.value(), 0.0)
+
+    def test_cancel_penalty_by_age(self):
+        rc = se.RateCounter(125, 2.34)
+        self.assertEqual(rc.cancel_points(1.0), 8)
+        self.assertEqual(rc.cancel_points(12.0), 5)
+        self.assertEqual(rc.cancel_points(60.0), 2)
+        self.assertEqual(rc.cancel_points(400.0), 0)
+        self.assertEqual(rc.cancel_points(None), 0)
+
+    def test_off_when_max_is_0(self):
+        rc = se.RateCounter(0, 2.34)
+        for _ in range(1000):
+            rc.add(1)
+        self.assertTrue(rc.room(1))
+
+    def test_the_5am_replay_crosses_125_just_before_krakens_refusal(self):
+        # 87 ops in 12 s, 3 cancels of young orders: the fitted model
+        c = _Clock()
+        rc = se.RateCounter(125, 2.34, clock=c)
+        rc._v = 60.0
+        for i in range(84):
+            c.t += 12 / 87
+            rc.add(1)
+        for _ in range(3):
+            c.t += 12 / 87
+            rc.add(rc.cancel_points(2.0))
+        self.assertGreater(rc.value(), 125)
+
+
+class RateCounterEngineTests(unittest.TestCase):
+    def setUp(self):
+        saved = (se.LIVE_TRADING, se.AMEND_NONBLOCKING, se.ORDER_OPS_PER_S)
+        self.addCleanup(lambda: (setattr(se, "LIVE_TRADING", saved[0]),
+                                 setattr(se, "AMEND_NONBLOCKING", saved[1]),
+                                 setattr(se, "ORDER_OPS_PER_S", saved[2])))
+        se.LIVE_TRADING, se.AMEND_NONBLOCKING, se.ORDER_OPS_PER_S = True, False, 1000
+        self.bot = Maker()
+        self.clock = _Clock()
+        self.bot.rate_counter = se.RateCounter(20, 2.0, reserve=2, clock=self.clock)
+        self.bot.venue = FakeVenue()
+        self.bot.feed = FakeFeed()
+        self.bot.book = DayBook(day=se._day(), pos0=0.0, mid0=100.0)
+        self.bot._event = lambda action, **kw: None
+        self.bot._loop_once()                            # 2 places: 2 points
+
+    def move(self, bid):
+        self.bot.feed.ticker = SimpleNamespace(bid=bid, ask=bid + 2)
+
+    def test_amends_wait_when_the_counter_is_full_and_go_once_it_drains(self):
+        self.assertAlmostEqual(self.bot.rate_counter.value(), 2.0)
+        bid = 100.0
+        for _ in range(12):                              # 2 amends a pass, no time passing
+            bid += 1
+            self.move(bid)
+            self.bot._loop_once()
+        rc = self.bot.rate_counter
+        self.assertLessEqual(rc.value(), 18.0)           # never past max - reserve
+        self.assertGreater(rc.waits, 0)
+        self.assertLess(self.bot.live["bid"].price, bid)       # held at an older price
+        self.assertEqual(len(self.bot.live), 2)          # resting orders kept
+        self.clock.t += 10                               # drained
+        self.bot._loop_once()
+        self.assertEqual(self.bot.live["bid"].price, bid)
+
+    def test_a_young_cancel_costs_its_penalty(self):
+        before = self.bot.rate_counter.value()
+        self.bot._cancel(self.bot.live["bid"], "test")
+        self.assertAlmostEqual(self.bot.rate_counter.value() - before, 8.0)
+
+    def test_a_venue_refusal_fills_the_counter(self):
+        self.bot.rate_limit_hit("EOrder:Rate limit exceeded")
+        self.assertGreaterEqual(self.bot.rate_counter.value(), 20)
 
 
 class SigtermTest(unittest.TestCase):

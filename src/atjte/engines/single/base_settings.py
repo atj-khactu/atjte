@@ -39,6 +39,10 @@ REQUOTE_MIN_MOVE_BPS = 0.0    # the same in bps of the order's price; both set: 
 LOSS_CONFIRM_S = 5.0          # a daily-loss breach must hold this long, on the venue's position, to halt
 MAX_ORDER_ERRORS_IN_A_ROW = 10   # failed order operations in a row that stop the bot (0 = never)
 AMEND_NONBLOCKING = False        # send an amend and go on (one per order in flight), its reply applied when it comes
+RATE_LIMIT_PAUSE_S = 15.0       # the venue says rate limit: every order pulled, no quoting for this long
+RATE_COUNTER_MAX = 0            # the venue's order-rate counter limit for this pair (Kraken: Starter 60, Intermediate 125, Pro 180; 0 = not tracked)
+RATE_COUNTER_DECAY_PER_S = 2.34 # how fast it drains (Kraken: Starter 1, Intermediate 2.34, Pro 3.75 per second)
+RATE_COUNTER_RESERVE = 10.0     # points kept free: amends and new orders wait above max - reserve (cancels always go)
 ORDER_OPS_PER_S = 2.0         # order operations per second (place + amend + cancel)
 VENUE_TICKER_STALE_S = 30.0   # a ticker unchanged this long is not priced against
 POSITION_READ_S = 15.0        # how often the venue's position is read back (the venue is the truth)

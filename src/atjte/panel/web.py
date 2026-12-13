@@ -197,7 +197,7 @@ class PanelServer(Server):
         # never runs a cached copy (its mtime changes with every edit)
         try:
             context["chart_v"] = int(max((PANEL_STATIC / f).stat().st_mtime
-                                         for f in ("panel_chart.js", "panel_feed.js")))
+                                         for f in ("panel_chart.js", "panel_feed.js", "panel_book.js")))
         except OSError:
             context["chart_v"] = 0
         if self._via_tailscale(request):
@@ -298,6 +298,31 @@ class PanelServer(Server):
         doc = await loop.run_in_executor(None, feed.reader().history, ws, s, window)
         return web.json_response(doc, headers={"Cache-Control": "no-store"})
 
+    async def handle_book(self, request: web.Request):
+        """The Overview's order book (``what=book``) or time & sales
+        (``what=trades``): the venue's, for the strategy's market, through
+        its gateway (read-only), with the bot's own orders / fills."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        from . import book
+        what = request.query.get("what", "book")
+        if what not in ("book", "trades"):
+            return web.json_response({"error": "unknown view"}, status=400)
+        ws = self._workspace_named(request.query.get("ws", ""))
+        if ws is None:
+            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+        key = request.query.get("key", "")
+        loop = asyncio.get_running_loop()
+        s = await loop.run_in_executor(None, lambda: data.strategies(ws).get(key))
+        if s is None:
+            return web.json_response({"error": "no such strategy"}, status=404)
+        try:
+            r = book.reader()
+            doc = await loop.run_in_executor(None, r.book if what == "book" else r.trades, s)
+        except Exception as e:                               # noqa: BLE001
+            doc = {"bids": [], "asks": [], "ours": [], "error": f"{type(e).__name__}: {e}"[:200]}
+        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+
     def _workspace_named(self, raw: str):
         """The workspace the page names, only if it is on the list (or the
         one the server started in): never an arbitrary folder."""
@@ -375,6 +400,7 @@ class PanelServer(Server):
         app = await super()._make_app()
         app.router.add_get("/api/chart", self.handle_chart)
         app.router.add_get("/api/feed", self.handle_feed)
+        app.router.add_get("/api/book", self.handle_book)
         app.router.add_get(apps.APPS["simulator"][1], self.handle_simulator_index)
         app.router.add_get("/ws/simulator", self.handle_simulator_websocket)
         if apps.enabled("backtester"):            # off for now: atjte.panel.apps

@@ -28,7 +28,7 @@ def _nolog(_msg: str) -> None:
     pass
 
 #: the base coins the feed aggregates, in dropdown order
-BASES = ("BTC", "ETH", "SOL", "XRP", "BNB", "DOGE")
+BASES = ("BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "PAXG")
 
 
 @dataclass(frozen=True)

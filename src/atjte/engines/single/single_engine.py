@@ -53,7 +53,7 @@ from dataclasses import dataclass
 from dataclasses import replace as _replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 try:
     import strategy_settings as _settings                            # noqa: E402
@@ -197,6 +197,77 @@ def venue_times(res) -> dict:
             "venue_in": round(t_in.timestamp(), 6)}
 
 
+class RateCounter:
+    """A model of the venue's per-pair order-rate counter (Kraken's spot
+    "trading rate limit"): every new order and every amend adds 1 point, a
+    cancel adds a penalty by the order's age, and the counter drains at
+    ``decay`` points a second. The venue refuses new orders and amends past
+    ``max``; here they wait while the counter is above ``max - reserve``.
+
+    Fitted on 2026-12-13 05:01 (Kraken, Intermediate: max 125, 2.34/s): the
+    replay crossed 125 at 05:01:09.6, Kraken's first refusal came 0.7 s later.
+    Amends counted 1 point each (an age penalty on amends overshot by far)."""
+
+    #: (age below s, points) for a cancel
+    CANCEL_PENALTY = ((5.0, 8.0), (10.0, 6.0), (15.0, 5.0), (45.0, 4.0), (90.0, 2.0),
+                      (300.0, 1.0))
+
+    def __init__(self, max_points: float, decay_per_s: float, reserve: float = 0.0,
+                 clock: Callable[[], float] = time.monotonic):
+        self.max = float(max_points)
+        self.decay = max(0.0, float(decay_per_s))
+        self.reserve = max(0.0, float(reserve))
+        self._clock = clock
+        self._v = 0.0
+        self._t = clock()
+        self.waits = 0
+
+    @property
+    def on(self) -> bool:
+        return self.max > 0
+
+    def value(self) -> float:
+        now = self._clock()
+        self._v = max(0.0, self._v - self.decay * (now - self._t))
+        self._t = now
+        return self._v
+
+    def add(self, points: float) -> None:
+        if self.on:
+            self._v = self.value() + points
+
+    def cancel_points(self, age_s: Optional[float]) -> float:
+        if age_s is None:
+            return 0.0
+        return next((p for lim, p in self.CANCEL_PENALTY if age_s < lim), 0.0)
+
+    def room(self, points: float = 1.0) -> bool:
+        return not self.on or self.value() + points <= self.max - self.reserve
+
+    def wait_s(self, points: float = 1.0) -> float:
+        """Seconds until *points* fit again."""
+        if not self.on or self.decay <= 0:
+            return 0.0
+        return max(0.0, (self.value() + points - (self.max - self.reserve)) / self.decay)
+
+    def full(self) -> None:
+        """The venue said so: the counter is at its limit."""
+        if self.on:
+            self.value()
+            self._v = max(self._v, self.max)
+
+
+def rate_limited(what) -> bool:
+    """An order op the venue refused for its RATE LIMIT (CCXT's
+    RateLimitExceeded, Kraken's "EOrder:Rate limit exceeded")."""
+    if isinstance(what, BaseException):
+        if any(c.__name__ in ("RateLimitExceeded", "DDoSProtection")
+               for c in type(what).__mro__):
+            return True
+    t = str(what).lower()
+    return "ratelimitexceeded" in t or "rate limit exceeded" in t
+
+
 def order_gone(e: BaseException) -> bool:
     """The venue says it has no such order (CCXT OrderNotFound, or its text)."""
     names = {c.__name__ for c in type(e).__mro__}
@@ -230,6 +301,18 @@ MAX_ORDER_ERRORS_IN_A_ROW = int(float(_cfg("MAX_ORDER_ERRORS_IN_A_ROW") or 0))
 #: (2026-12-13, Kraken from London: each amend waited ~75 ms for its reply,
 #: and a second order waited behind the first.)
 AMEND_NONBLOCKING = bool(_cfg("AMEND_NONBLOCKING"))
+#: the venue refused an order op for its rate limit: every order is pulled and
+#: nothing is quoted for this long, and the refusal is not an order error.
+#: (2026-12-13 05:01, Kraken: BTC +1.2% in a minute, 59 amends in 10 s, the
+#: account's order-rate counter full: 10 refusals in a row stopped the bot.)
+_rlp = _cfg("RATE_LIMIT_PAUSE_S")
+RATE_LIMIT_PAUSE_S = float(15.0 if _rlp is None else _rlp)
+#: the venue's order-rate counter, tracked here (see RateCounter): amends and
+#: new orders wait while it is above max - reserve; cancels always go
+RATE_COUNTER_MAX = float(_cfg("RATE_COUNTER_MAX") or 0.0)
+RATE_COUNTER_DECAY_PER_S = float(_cfg("RATE_COUNTER_DECAY_PER_S") or 2.34)
+_rcr = _cfg("RATE_COUNTER_RESERVE")
+RATE_COUNTER_RESERVE = float(10.0 if _rcr is None else _rcr)
 
 
 class IocTracker:
@@ -934,6 +1017,13 @@ class SingleExchangeEngine:
         self._touched: dict[str, float] = {}
         #: key -> until when it is not placed again (an order found gone)
         self._gone_until: dict[str, float] = {}
+        #: RATE_LIMIT_PAUSE_S: no quoting until then (the venue's rate limit)
+        self._rate_pause_until = 0.0
+        #: the venue's order-rate counter (RATE_COUNTER_MAX; 0 = not tracked)
+        self.rate_counter = RateCounter(RATE_COUNTER_MAX, RATE_COUNTER_DECAY_PER_S,
+                                        RATE_COUNTER_RESERVE)
+        #: order id -> when it was placed or last amended (a cancel's penalty)
+        self._born: dict[str, float] = {}
         #: AMEND_NONBLOCKING: key -> the amend on its way (one per order)
         self._amending: dict[str, dict] = {}
         self._amend_pool = None
@@ -1293,6 +1383,10 @@ class SingleExchangeEngine:
 
     def _gate(self) -> Optional[str]:
         """Websocket or sleep (see the module docstring)."""
+        left = self._rate_pause_until - time.time()
+        if left > 0:
+            return (f"rate limited by the venue — orders pulled, quoting again in "
+                    f"{left:.0f}s (RATE_LIMIT_PAUSE_S)")
         if getattr(self, "volume_stop", None):
             return f"TRADING DISABLED until restart — {self.volume_stop}"
         if getattr(self, "trading_disabled", None):
@@ -1433,6 +1527,16 @@ class SingleExchangeEngine:
     def _op_ok(self) -> bool:
         """The order-op budget (ORDER_OPS_PER_S over a 1 s window)."""
         now = time.time()
+        if now < self._rate_pause_until:
+            return False
+        rc = self.rate_counter
+        if not rc.room(1.0):
+            rc.waits += 1
+            self.log_once("rate_counter", f"holding amends and new orders: the venue's rate "
+                                          f"counter is at {rc.value():.0f}/{rc.max:g} — room "
+                                          f"again in {rc.wait_s(1.0):.1f}s (RATE_COUNTER_MAX)")
+            return False
+        self._last_msgs.pop("rate_counter", None)
         self._ops = [t for t in self._ops if now - t < 1.0]
         if len(self._ops) >= max(1.0, ORDER_OPS_PER_S):
             return False
@@ -1445,6 +1549,9 @@ class SingleExchangeEngine:
             self.reporter.record_order({"ts": time.time(), "action": action, **kw})
 
     def _place(self, q: Quote) -> None:
+        if time.time() < self._rate_pause_until:          # rate limited: nothing new goes
+            return
+        self.rate_counter.add(1.0)
         t0, t_send = time.perf_counter(), time.time()
         try:
             o = self.venue.place_limit(q.side, q.size, q.price, post_only=q.post_only,
@@ -1459,6 +1566,7 @@ class SingleExchangeEngine:
             return
         self.order_ok()
         self.counters["placed"] += 1
+        self._born[str(o.order_id)] = time.monotonic()
         self._last_msgs.pop(f"place:{q.key}", None)
         timing = self._with_venue(self._timing(t_send, t0), getattr(o, "raw", None), t_send)
         self.live[q.key] = Live(q.key, q.side, q.price, q.size, str(o.order_id), q.purpose,
@@ -1495,6 +1603,7 @@ class SingleExchangeEngine:
         self._last_msgs.pop(f"market_volume:{q.key}", None)
         t0 = time.perf_counter()
         try:
+            self.rate_counter.add(1.0)
             o = self.venue.place_market(q.side, q.size)
             filled = float(self.venue.to_units(float(o.filled or 0.0)))
         except Exception as e:                               # noqa: BLE001
@@ -1530,6 +1639,9 @@ class SingleExchangeEngine:
     def _cancel(self, lv: Live, why: str) -> bool:
         self._touch(lv.order_id)
         gone = False
+        born = self._born.pop(lv.order_id, None)
+        self.rate_counter.add(self.rate_counter.cancel_points(
+            None if born is None else time.monotonic() - born))
         try:
             self.venue.cancel(lv.order_id)
             ok = True
@@ -1551,6 +1663,8 @@ class SingleExchangeEngine:
         return ok
 
     def _amend(self, lv: Live, q: Quote) -> None:
+        if time.time() < self._rate_pause_until:
+            return
         if not self.venue.can_amend:
             if self._cancel(lv, "re-price (no amend on this path)"):
                 self._place(q)
@@ -1558,6 +1672,7 @@ class SingleExchangeEngine:
         if AMEND_NONBLOCKING:
             self._amend_async(lv, q)
             return
+        self.rate_counter.add(1.0)
         t0, t_send = time.perf_counter(), time.time()
         try:
             res = self.venue.edit_limit(lv.order_id, q.side, q.price, q.size)
@@ -1580,6 +1695,7 @@ class SingleExchangeEngine:
             return
         timing = self._with_venue(self._timing(t_send, t0), res, t_send)
         new_id = str((res or {}).get("id") or lv.order_id)
+        self._reborn(lv.order_id, new_id)
         self._touch(lv.order_id, new_id)
         self.order_ok()
         self.counters["amended"] += 1
@@ -1606,6 +1722,7 @@ class SingleExchangeEngine:
              "pre": pre}
         self._amending[q.key] = p
         self._touch(lv.order_id)
+        self.rate_counter.add(1.0)
         replies, venue, wake = self._amend_replies, self.venue, self._wake
 
         def work() -> None:
@@ -1659,6 +1776,7 @@ class SingleExchangeEngine:
                 self._cancel(lv, "amend failed")
             return
         new_id = str((res or {}).get("id") or p["order_id"])
+        self._reborn(p["order_id"], new_id)
         self._touch(p["order_id"], new_id)
         self.order_ok()
         self.counters["amended"] += 1
@@ -1939,7 +2057,11 @@ class SingleExchangeEngine:
 
     def order_error(self, what: str) -> None:
         """An order operation that failed: MAX_ORDER_ERRORS_IN_A_ROW of them in
-        a row (any kind, any market) stop the bot."""
+        a row (any kind, any market) stop the bot. A refusal for the venue's
+        RATE LIMIT is no error: it pauses the bot (RATE_LIMIT_PAUSE_S)."""
+        if RATE_LIMIT_PAUSE_S > 0 and rate_limited(what):
+            self.rate_limit_hit(what)
+            return
         if not MAX_ORDER_ERRORS_IN_A_ROW:
             return
         self.errors_in_a_row = getattr(self, "errors_in_a_row", 0) + 1
@@ -1950,6 +2072,33 @@ class SingleExchangeEngine:
 
     def order_ok(self) -> None:
         self.errors_in_a_row = 0
+
+    def _reborn(self, old_id: str, new_id: str) -> None:
+        """An amended order's age, for a later cancel's penalty: counted from
+        the amend (the venue's own rule is not published: the younger age
+        costs more points, so the counter errs on the safe side)."""
+        self._born.pop(old_id, None)
+        self._born[new_id] = time.monotonic()
+
+    def rate_limit_hit(self, what) -> None:
+        """The venue's rate limit: pull every order now (the gate keeps them
+        pulled) and quote again after RATE_LIMIT_PAUSE_S."""
+        self.rate_counter.full()
+        now = time.time()
+        first = now >= self._rate_pause_until
+        self._rate_pause_until = max(self._rate_pause_until, now + RATE_LIMIT_PAUSE_S)
+        self.rate_limits = getattr(self, "rate_limits", 0) + 1
+        if not first:
+            return
+        _log(f"RATE LIMITED by the venue ({str(what)[:200]}) — every order pulled, quoting "
+             f"again in {RATE_LIMIT_PAUSE_S:g}s (RATE_LIMIT_PAUSE_S)")
+        self._event("rate_limit", result="paused", msg=str(what)[:300],
+                    pause_s=RATE_LIMIT_PAUSE_S)
+        try:
+            self._pull_all("rate limited by the venue")
+        except Exception as e:                               # noqa: BLE001
+            _log(f"WARNING: pulling the orders after the rate limit failed: {e} "
+                 f"(the gate tries again on the next pass)")
 
     def pending_volume(self) -> float:
         """The notional of every immediate order sent and not yet confirmed
@@ -2089,6 +2238,9 @@ class SingleExchangeEngine:
                       "feed": self.feed.status() if self.feed is not None else None},
             "pos_units": round(self.pos_units, 8), "unit_label": UNIT_LABEL,
             "quoting": self.gate_reason is None, "message": self.gate_reason or "",
+            "rate_counter": ({"value": round(self.rate_counter.value(), 1),
+                              "max": self.rate_counter.max, "waits": self.rate_counter.waits}
+                             if self.rate_counter.on else None),
             "close_only_reasons": close_reasons,
             "risk": {"day": self.book.day, "pnl": tot_pnl,
                      "volume": tot_volume,

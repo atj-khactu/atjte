@@ -276,6 +276,25 @@ class DataTests(PanelBase):
         self.assertEqual(totals["EUR"]["upnl"], -1.0)
         self.assertEqual(data.for_venue(gws, "hyperliquid")[0].name, "hl_main")
 
+    def test_a_spot_account_is_valued_from_its_balances(self):
+        bal = [{"currency": "USDC", "total": 138.11, "used": 47.95},
+               {"currency": "BTC", "total": 0.002, "used": 0.0005},
+               {"currency": "GBP", "total": 2.29, "used": 0.0},
+               {"currency": "ETH", "total": 0.0}]
+        v = data.spot_value(bal, "USDC", {"BTC": (48000.0, "USDC")})
+        self.assertAlmostEqual(v["equity"], 138.11 + 96.0)
+        self.assertAlmostEqual(v["in_orders"], 47.95 + 24.0)
+        self.assertEqual(v["unpriced"], ["GBP"])                 # no price: left out
+        self.assertEqual(data.spot_value(bal, "USD", {})["unpriced"], ["BTC", "GBP"])
+
+    def test_spot_marks_from_running_bots(self):
+        from types import SimpleNamespace as NS
+        strats = {"a": NS(symbol="BTC/USDC"), "b": NS(symbol="ETH/USDC")}
+        status = {"a": {"running": True, "hb": {"venue": {"bid": 99.0, "ask": 101.0}}},
+                  "b": {"running": False, "hb": {"venue": {"bid": 1.0, "ask": 2.0}}}}
+        self.assertEqual(data.spot_marks(strats, status, {"a": "Kraken", "b": "Kraken"}),
+                         {"Kraken": {"BTC": (100.0, "USDC")}})
+
     def test_daily_total(self):
         out = data.daily_total({"a": [{"date": "2026-12-07", "net": 10.0},
                                       {"date": "2026-12-08", "net": -4.0}],
@@ -2310,6 +2329,14 @@ class AppTests(PanelBase):
                 t = app.query_one("#t-acct", DataTable)
                 self.assertEqual([k.value for k in t.rows],
                                  ["acct:ibkr_live · main", "sep", "total1"])
+                name, eq = t.get_row("acct:ibkr_live · main")
+                self.assertEqual(name.plain.split("\n"),
+                                 ["● ibkr_live · main",
+                                  "  free 9,761.42 · margin 961.20 · uPnL +51.14 · 1 position"])
+                self.assertEqual(eq.plain.split("\n")[0], "10,722.62 EUR")
+                self.assertEqual(next(r for k, r in t.rows.items()
+                                      if k.value == "acct:ibkr_live · main").height, 2)
+                self.assertEqual(t.get_row("total1")[0].plain, "Total")
                 sep = t.get_row("sep")
                 self.assertTrue(all(set(c.plain) == {"─"} for c in sep))
                 widths = [c.content_width for c in t.columns.values()]
@@ -2360,6 +2387,11 @@ class AppTests(PanelBase):
                 await pilot.pause(0.5)
                 self.assertEqual(app.right_mode, "account")
                 self.assertEqual(app.model.account, "hl/main")
+                tabs = app.query_one("#ov-tabs", Static).render().plain
+                self.assertIn("Account", tabs)                # the strategy's tabs gone
+                for gone in ("Overview", "PnL", "Settings", "Docs"):
+                    self.assertNotIn(gone, tabs)
+                self.assertEqual(app._right_spans, [])
                 self.assertFalse(app.chart_state()["show"])
                 app.data["accounts"] = rows               # (the refresh re-read the workspace)
                 app.data["account_nav"] = ("hl/main", hist)
@@ -2376,6 +2408,7 @@ class AppTests(PanelBase):
                 await pilot.pause(0.5)
                 self.assertEqual(app.right_mode, "strategy")
                 self.assertTrue(app.chart_state()["show"])
+                self.assertIn("Overview", app.query_one("#ov-tabs", Static).render().plain)
         asyncio.run(go())
 
     def test_chart_pane(self):
@@ -2394,7 +2427,8 @@ class AppTests(PanelBase):
                 self.assertTrue(state["show"])
                 self.assertEqual(state["key"], key)
                 self.assertEqual((state["cols"], state["rows"]), (160, 40))
-                self.assertGreater(state["x"], 60)                       # the right half
+                self.assertTrue(45 < state["x"] < 65)                     # the right two thirds
+                self.assertGreater(state["w"], 95)
                 self.assertIn("browser version",
                               app.query_one("#ov-chart-text", Static).render().plain)
                 await pilot.press("3")                                   # another tab

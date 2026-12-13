@@ -290,8 +290,24 @@ def status(s: Strategy) -> dict:
             # near expiry, say): shown over every tab while it runs
             "warnings": [str(w) for w in ((hb.get("custom") or {}).get("warnings") or [])
                          if w][:3] if running else [],
-            "quoting": hb.get("quoting"), "message": hb.get("message") or "",
+            **dict(zip(("quoting", "message"), quoting_state(hb))),
             "halted": risk.get("halted")}
+
+
+def quoting_state(hb: dict) -> tuple[Optional[bool], str]:
+    """``(quoting, message)`` from a heartbeat. The engine's ``quoting`` is
+    its gate only (feed, venue, ...): a bot CLOSE-ONLY (``CLOSE_ONLY``, a
+    daily loss or volume limit reached) still says True. Close-only with no
+    order wanted is not quoting; with one (an exit) it quotes, the reason
+    said."""
+    quoting, message = hb.get("quoting"), str(hb.get("message") or "")
+    reasons = [str(r) for r in (hb.get("close_only_reasons") or []) if r]
+    if quoting and reasons:
+        why = "; ".join(reasons)
+        if not hb.get("intended"):
+            return False, f"close-only, nothing to close ({why})"
+        return True, f"close-only, exits only ({why})"
+    return quoting, message
 
 
 def log_tail(s: Strategy, lines: int = 14) -> str:
@@ -413,6 +429,23 @@ ENGINE_SPECS: tuple[ct.Input, ...] = (
              help="Send an amend and go on: both sides re-price at once, and a price "
                   "that moves meanwhile goes out once the reply is in (one amend per "
                   "order in flight)."),
+    ct.Input("RATE_LIMIT_PAUSE_S", "number", "Pause after a venue rate limit (s)",
+             default=15.0, has_default=True, minimum=0, maximum=3600,
+             help="When the venue refuses an order for its rate limit: every order is "
+                  "pulled and nothing is quoted for this long. Not counted as an order "
+                  "error. 0 = off (the refusal counts as an error)."),
+    ct.Input("RATE_COUNTER_MAX", "number", "Venue rate counter limit (points)",
+             default=0.0, has_default=True, minimum=0, maximum=10000,
+             help="The venue's order-rate counter for this pair, tracked by the bot: an "
+                  "order or amend adds 1, a cancel of a young order more. Amends and new "
+                  "orders wait while it is full; cancels always go. Kraken: Starter 60, "
+                  "Intermediate 125, Pro 180. 0 = not tracked."),
+    ct.Input("RATE_COUNTER_DECAY_PER_S", "number", "Venue rate counter drain (points/s)",
+             default=2.34, has_default=True, minimum=0.01, maximum=1000,
+             help="Kraken: Starter 1, Intermediate 2.34, Pro 3.75."),
+    ct.Input("RATE_COUNTER_RESERVE", "number", "Venue rate counter reserve (points)",
+             default=10.0, has_default=True, minimum=0, maximum=1000,
+             help="Points kept free below the limit, for the cancels that pull orders."),
     ct.Input("ORDER_OPS_PER_S", "number", "Order operations per second", default=2.0,
              has_default=True, minimum=0.1, maximum=50),
     ct.Input("POLL_INTERVAL_S", "number", "Poll interval (s): cancels only", default=1.0,
@@ -822,10 +855,57 @@ def for_venue(gws: list[Gateway], exchange_id: str) -> list[Gateway]:
             and (g.kind != "ccxt" or g.exchange == ex)]
 
 
-def account_rows(gws: list[Gateway]) -> list[dict]:
+def spot_marks(strats: dict, status: dict, strategy_gateway: dict) -> dict:
+    """Per gateway name: ``{coin: (mid, quote)}`` from its running bots'
+    heartbeats (a spot account's coins valued at the market its bot trades)."""
+    out: dict = {}
+    for key, s in strats.items():
+        gname = strategy_gateway.get(key)
+        hb = ((status.get(key) or {}).get("hb") or {}) if (status.get(key) or {}).get("running") else {}
+        v = hb.get("venue") or {}
+        bid, ask = _num(v.get("bid")), _num(v.get("ask"))
+        sym = str(s.symbol or "")
+        if not gname or not bid or not ask or "/" not in sym:
+            continue
+        base, quote = sym.split(":")[0].split("/", 1)
+        out.setdefault(gname, {})[base.upper()] = ((bid + ask) / 2.0, quote.upper())
+    return out
+
+
+def _same_money(a: str, b: str) -> bool:
+    a, b = a.upper(), b.upper()
+    return a == b or (a in USD_LIKE and b in USD_LIKE)
+
+
+def spot_value(balances: list, ccy: str, marks: dict) -> dict:
+    """A spot account's balances in *ccy*: ``{"equity", "in_orders",
+    "unpriced": [coins held with no price]}`` (USD stable coins 1:1, other
+    coins at a mark of a bot on this account)."""
+    eq = held = 0.0
+    unpriced = []
+    for b in balances or []:
+        cur = str(b.get("currency") or "").upper()
+        total, used = _num(b.get("total")) or 0.0, _num(b.get("used")) or 0.0
+        if not cur or total <= 0:
+            continue
+        if _same_money(cur, ccy):
+            px = 1.0
+        elif cur in marks and _same_money(marks[cur][1], ccy):
+            px = marks[cur][0]
+        else:
+            unpriced.append(cur)
+            continue
+        eq += total * px
+        held += used * px
+    return {"equity": eq, "in_orders": held, "unpriced": unpriced}
+
+
+def account_rows(gws: list[Gateway], marks: Optional[dict] = None) -> list[dict]:
     """One row per (gateway, account) a gateway publishes, then a TOTAL per
     currency (the USD stable coins counted as USD). A stopped gateway removes
-    its file, so a row is always a running gateway's."""
+    its file, so a row is always a running gateway's. A SPOT account (no
+    equity from the venue, no positions) is valued from its balances
+    (:func:`spot_value`, *marks* from :func:`spot_marks`)."""
     rows = []
     for g in gws:
         doc = g.accounts_doc or {}
@@ -837,10 +917,16 @@ def account_rows(gws: list[Gateway]) -> list[dict]:
             ccy = str(a.get("equity_ccy") or margin.get("currency")
                       or ((bal[0] or {}).get("currency") if bal else "") or "")
             summ = a.get("summary") or {}
+            equity = _num(a.get("equity"))
+            spot = (equity is None and bool(bal) and not (a.get("positions") or [])
+                    and not summ.get("positions"))
+            sv = spot_value(bal, ccy, (marks or {}).get(g.name) or {}) if spot else None
             rows.append({"name": f"{g.name} · {a.get('account') or '—'}", "ccy": ccy,
                          "key": f"{g.name}/{a.get('account') or ''}", "gateway": g.name,
                          "kind": g.kind, "t": _num(doc.get("t")), "raw": a,
-                         "equity": _num(a.get("equity")),
+                         "equity": sv["equity"] if sv else equity,
+                         "spot": spot, "in_orders": sv["in_orders"] if sv else None,
+                         "unpriced": sv["unpriced"] if sv else [],
                          "used": _num(margin.get("used")), "free": _num(margin.get("free")),
                          "upnl": _num(summ.get("upnl")),
                          "positions": summ.get("positions"), "orders": summ.get("orders"),
@@ -855,7 +941,8 @@ def account_rows(gws: list[Gateway]) -> list[dict]:
         eq = [r["equity"] for r in rs if r["equity"] is not None]
         up = [r["upnl"] for r in rs if r["upnl"] is not None]
         totals.append({"name": f"TOTAL {ccy}", "total": True, "ccy": ccy,
-                       "equity": sum(eq) if eq else None, "upnl": sum(up) if up else None})
+                       "equity": sum(eq) if eq else None, "upnl": sum(up) if up else None,
+                       "unpriced": sorted({c for r in rs for c in (r.get("unpriced") or [])})})
     return rows + totals
 
 

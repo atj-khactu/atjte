@@ -68,7 +68,7 @@ class EngineSectionTests(unittest.TestCase):
         m = ct.load_manifest(FEED_MAKER)
         self.assertEqual(data.engine_setting_sections(m),
                          {"MAX_DAILY_VOLUME_USD": "Risk Limits", "DAILY_VOLUME_ACTION": "Risk Limits",
-                          "MAX_ORDER_ERRORS_IN_A_ROW": "Risk Limits",
+                          "MAX_ORDER_ERRORS_IN_A_ROW": "Risk Limits", "RATE_LIMIT_PAUSE_S": "Risk Limits", "RATE_COUNTER_MAX": "Risk Limits", "RATE_COUNTER_DECAY_PER_S": "Risk Limits", "RATE_COUNTER_RESERVE": "Risk Limits",
                           "ORDER_OPS_PER_S": "Order specifications",
                           "AMEND_NONBLOCKING": "Order specifications",
                           "MAX_SHORT_UNITS": "Exposure Settings"})

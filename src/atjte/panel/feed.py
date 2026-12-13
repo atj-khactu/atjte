@@ -82,13 +82,14 @@ class FeedReader:
             while q and q[0][0] < (now - LEVELS_KEPT_S) * 1000:
                 q.popleft()
             rows = [r for r in q if r[0] >= since_ms]
+        quoting, message = data.quoting_state(hb)       # close-only counted
         return {"t": [r[0] for r in rows],
                 "buy": [r[1][0] if r[1] else None for r in rows],
                 "buy_purpose": [r[1][1] if r[1] else None for r in rows],
                 "sell": [r[2][0] if r[2] else None for r in rows],
                 "sell_purpose": [r[2][1] if r[2] else None for r in rows],
-                "running": fresh, "quoting": bool(hb.get("quoting")) if fresh else False,
-                "message": str(hb.get("message") or "") if fresh else "",
+                "running": fresh, "quoting": bool(quoting) if fresh else False,
+                "message": message if fresh else "",
                 "live_trading": bool(hb.get("live_trading")),
                 # the strategy's bands (bps from the fair value), where it says
                 "bands": _bands(hb) if fresh else None}

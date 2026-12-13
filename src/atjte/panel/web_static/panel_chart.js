@@ -173,14 +173,20 @@
     const days = seg("days shown");
     DAYS.forEach((d) => days.appendChild(tool(d + "D", () => cur.days === d,
                                               () => { cur.days = d; })));
-    el("ch").addEventListener("mouseup", refocus);
+    // a form control (the fair value charts' window select, a checkbox) keeps
+    // the focus: taking it away on mouseup shut a select's list as it opened.
+    // Its change hands the keys back instead
+    const control = (e) => e.target instanceof Element &&
+      e.target.closest("select, option, input, textarea, label");
+    el("ch").addEventListener("mouseup", (e) => { if (!control(e)) refocus(); });
+    el("ch").addEventListener("change", refocus);
     // the chart sits over the terminal: hand a click to the terminal too, so
     // the panel focuses the pane underneath (its border lights up). Only once
     // the button is RELEASED, as a whole click at the press: a press handed
     // over while the chart's drag starts broke the drag (dragging an axis or
     // the plot did nothing)
     el("ch").addEventListener("mousedown", (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || control(e)) return;
       const at = { bubbles: true, cancelable: true, clientX: e.clientX, clientY: e.clientY,
                    screenX: e.screenX, screenY: e.screenY, button: 0 };
       window.addEventListener("mouseup", () => setTimeout(() => {
@@ -269,6 +275,8 @@
     const num = (v, d) => (v === null || v === undefined) ? '<span class="dim">—</span>' : n(v, d);
     const money = (v) => (v === null || v === undefined) ? '<span class="dim">—</span>'
       : '<span class="' + (v > 0 ? "long" : v < 0 ? "short" : "") + '">' + signed(v) + "</span>";
+    // fees come as a cost (> 0): shown as what they do to the PnL, −cost (a rebate +)
+    const fee = (v) => (v === null || v === undefined) ? money(v) : money(-v);
     const size = (v) => '<span class="' + (v > 0 ? "long" : v < 0 ? "short" : "dim") + '">'
       + (v > 0 ? "+" : v < 0 ? "−" : "") + n(Math.abs(v), 6) + "</span>";
     head.innerHTML = "POSITIONS · " + (p.live ? '<span class="live">live</span>'
@@ -280,7 +288,7 @@
       h += "<tr><td>" + esc(r.leg) + "</td><td>" + esc(r.symbol) + "</td><td>" + size(r.size)
         + "</td><td>" + num(r.avg, pr) + "</td><td>" + num(r.mark, pr) + "</td><td>"
         + num(r.value, 2) + "</td><td>" + money(r.upnl) + "</td><td>" + money(r.realized)
-        + "</td><td>" + num(r.fees, 2) + "</td></tr>";
+        + "</td><td>" + fee(r.fees) + "</td></tr>";
     }
     const t = p.totals || {};
     h += '<tr class="total"><td>Total</td><td></td><td>'
@@ -289,7 +297,7 @@
       + (t.gross !== null && t.gross !== undefined && p.rows.length > 1
          ? ' <span class="dim">(gross ' + n(t.gross, 2) + ")</span>" : "")
       + "</td><td>" + money(t.upnl) + "</td><td>" + money(t.realized) + "</td><td>"
-      + num(t.fees, 2) + "</td></tr>";
+      + fee(t.fees) + "</td></tr>";
     table.innerHTML = h;
     alignSoon();
   }
