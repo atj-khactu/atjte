@@ -42,7 +42,7 @@ COMMANDS = ("bot", "migrate", "workspace", "version", "mt5-probe", "report",
 #: requires it to pass)
 GATEWAY_LIBS = (("ccxt", "ccxt.pro"), ("kraken FIX", "simplefix"),
                 ("mt5", "MetaTrader5"), ("ctrader", "google.protobuf"),
-                ("ibkr", "ib_async"), ("databento", "databento"))
+                ("ibkr", "ib_async"), ("databento", "databento"), ("atjfeed", "websockets"))
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -126,6 +126,30 @@ def _parser() -> argparse.ArgumentParser:
     pn.add_argument("--allow-user", action="append", default=[], metavar="LOGIN",
                     help="--web: a Tailscale login allowed in over the tailnet (repeatable; "
                          "none = every device on the tailnet)")
+    pa = pn.add_argument_group("sign-in (--web; atjte.panel.auth)")
+    pa.add_argument("--google-login", action="store_true",
+                    help="sign in with Google first (needs --allow-email and the OAuth client)")
+    pa.add_argument("--allow-email", action="append", default=[], metavar="ADDRESS",
+                    help="a Google account allowed to sign in (repeatable)")
+    pa.add_argument("--google-client", type=Path, metavar="FILE",
+                    help="the OAuth client's JSON from Google Cloud (default: "
+                         "ATJTE_PANEL_GOOGLE_CLIENT_ID / _SECRET)")
+    pa.add_argument("--2fa", dest="totp", action="store_true",
+                    help="after Google, an authenticator-app code (set up at the first sign-in)")
+    pa.add_argument("--pin", action="store_true",
+                    help="ask for a PIN first: ATJTE_PANEL_PIN from the environment, else the "
+                         "workspace's env/.env (6+ digits)")
+    pa.add_argument("--session-hours", type=float, default=None, metavar="H",
+                    help="sign in again after H hours (default 12)")
+    pa.add_argument("--allow-ip", action="append", default=[], metavar="ADDR/NET",
+                    help="only these addresses or networks, e.g. 100.101.102.103 or "
+                         "100.64.0.0/10 (repeatable; over Tailscale: the device's tailnet "
+                         "address)")
+    pa.add_argument("--reset-2fa", metavar="ADDRESS",
+                    help="delete ADDRESS's 2FA setup (it sets up again at its next sign-in), "
+                         "then exit")
+    pa.add_argument("--sign-out-everyone", action="store_true",
+                    help="end every session (a new signing key), then exit")
 
     sm = sub.add_parser("simulator", help="the Simulator: a strategy on the Strategy Panel "
                                          "replayed over its market's history — in the "
@@ -297,11 +321,25 @@ def _panel_cmd(args) -> int:
     except OSError as e:
         print(f"atjte panel: could not save the workspace list ({e})", file=sys.stderr)
     workspaces.activate(ws)
+    if args.reset_2fa or args.sign_out_everyone:
+        from .panel import auth
+        store = auth.Store(ws.root)
+        if args.reset_2fa:
+            done = store.reset(args.reset_2fa)
+            print(f"2FA of {args.reset_2fa}: " + ("deleted; it sets up again at its next "
+                                                  "sign-in" if done else "none was set up"))
+        if args.sign_out_everyone:
+            store.new_key()
+            print("every session ended: restart the panel, then sign in again")
+        return 0
+    signin = (args.google_login or args.allow_email or args.google_client or args.totp
+              or args.allow_ip or args.session_hours or args.pin)
     web_only = (args.open or args.tailscale or args.tailscale_name or args.allow_user
-                or args.tailscale_port or args.port)
+                or args.tailscale_port or args.port or signin)
     if not args.web:
         if web_only:
-            print("atjte panel: --port / --open / --tailscale* / --allow-user need --web",
+            print("atjte panel: --port / --open / --tailscale* / --allow-user and the "
+                  "sign-in flags need --web",
                   file=sys.stderr)
             return 2
         try:
@@ -328,8 +366,18 @@ def _panel_cmd(args) -> int:
               "--tailscale-name", file=sys.stderr)
         return 2
     port = args.port or int(os.environ.get("ATJTE_PANEL_PORT") or web.DEFAULT_PORT)
+    from .panel import auth
+    try:
+        cfg = auth.make_config(google=args.google_login, emails=args.allow_email,
+                               totp=args.totp, allow_ips=args.allow_ip,
+                               session_h=args.session_hours or auth.SESSION_H,
+                               client_file=args.google_client, pin=args.pin,
+                               env_file=getattr(ws, "env_file", None))
+    except auth.AuthConfigError as e:
+        print(f"atjte panel: {e}", file=sys.stderr)
+        return 2
     server = web.make_server(ws, port, ts_name=ts_name, ts_port=args.tailscale_port,
-                             allow_users=args.allow_user)
+                             allow_users=args.allow_user, auth_cfg=cfg)
     if args.open:
         import webbrowser
         webbrowser.open(f"http://{web.HOST}:{port}")

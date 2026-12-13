@@ -208,6 +208,9 @@ class CcxtUpstream:
         res = c.exchange.private_get_account_config()
         rows = (res or {}).get("data") or [{}]
         check_okx_account(account, rows[0] if rows else {})
+        if not hasattr(self, "_acct_lv"):
+            self._acct_lv: dict[str, str] = {}
+        self._acct_lv[account] = str((rows[0] if rows else {}).get("acctLv") or "")
         self._log(f"ccxt upstream: OKX account {account}: position mode "
                   f"{rows[0].get('posMode')}, account mode {rows[0].get('acctLv')}")
 
@@ -442,6 +445,12 @@ class CcxtUpstream:
             # OKX's tdMode: without it CCXT sends 'cross' (2026-11-30: both
             # OKX bots asked for isolated and traded cross)
             params["marginMode"] = margin_mode
+        elif self.spot_needs_cross(account, symbol):
+            # CCXT sends a spot order as tdMode 'cash', which OKX refuses in
+            # multi-currency / portfolio margin ("51000 Parameter tdMode
+            # error"): there a spot order trades 'cross' (OKX docs-v5 trick:
+            # "Multi-currency Margin | Spot/Margin | Cross | cross")
+            params["marginMode"] = "cross"
         path = self._refuse_unsupported(account, symbol)
         if path == "ws":
             self.counters["ws_calls"] += 1
@@ -455,6 +464,14 @@ class CcxtUpstream:
             if o.get(k) in (None, ""):
                 o[k] = v
         return o
+
+    def spot_needs_cross(self, account: str, symbol: str) -> bool:
+        """An OKX SPOT order on an account in multi-currency (acctLv 3) or
+        portfolio (4) margin mode: its tdMode must be 'cross', not 'cash'.
+        The account mode is the one read at the gateway's start."""
+        if self.exchange_id != "okx" or ":" in str(symbol):    # contracts carry ':'
+            return False
+        return (getattr(self, "_acct_lv", None) or {}).get(account) in ("3", "4")
 
     #: venues whose leverage / margin mode the gateway sets (a bot's
     #: LEVERAGE / MARGIN_MODE at start)
@@ -512,10 +529,15 @@ class CcxtUpstream:
                                     f"amend — cancel and place")
         if path == "ws":
             self.counters["ws_calls"] += 1
-            o = self._feed(account, symbol).amend_order(order_id, side, price, amount=amount)
+            # an order placed post-only stays post-only when amended: the
+            # venue refuses an amend that would take, rather than filling it
+            # as a taker at the taker fee
+            o = self._feed(account, symbol).amend_order(order_id, side, price, amount=amount,
+                                                        post_only=post_only)
         else:
+            params = {"postOnly": True} if post_only else {}
             o = self._rest_call(account, lambda x: x.edit_order(
-                order_id, symbol, "limit", side, amount, price))
+                order_id, symbol, "limit", side, amount, price, dict(params)))
         o = jsonable(o or {})
         o.setdefault("id", order_id)
         return o

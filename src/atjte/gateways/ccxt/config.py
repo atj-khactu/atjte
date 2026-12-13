@@ -51,6 +51,8 @@ from atjte.credentials import key_names, parse_env_text
 CONFIG_NAME = "gateway.json"
 ENV_NAME = "gateway.env"
 STATE_NAME = "gateway_state.json"
+#: the markets it loaded, for the panel's symbol pickers (written at each start)
+MARKETS_NAME = "markets.json"
 STOP_NAME = "stop.signal"
 OWNERS_NAME = "owners.json"
 LOG_DIR_NAME = "logs"

@@ -17,6 +17,7 @@ the gateway, and sends every order op to it.
 | `ibkr` | `gateways/ibkr` | Interactive Brokers futures through TWS / IB Gateway (the login stays in TWS) | TWS login (API client id) |
 | `mt5` | `gateways/mt5` | one MetaTrader 5 terminal | terminal |
 | `ctrader` | `gateways/ctrader` | one cTrader account as the HEDGE (the MT5 gateway's wire and machinery over the Open API) | account (ctidTraderAccountId) |
+| `atjfeed` | `gateways/atjfeed` | market DATA only: the ATJ Feed, a volume-weighted spot mid per coin from the largest venues' public websockets, as a bot's fair value | as many as you like (one port each) |
 
 What every gateway owns, and why none of it can live in a bot:
 

@@ -16,9 +16,10 @@ from typing import Any
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
+from textual.containers import Horizontal
 from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import Input, OptionList, Select
+from textual.widgets import Input, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
 from .theme import GREEN
@@ -29,7 +30,11 @@ Dropdown > Select {{ width: auto; }}
 Dropdown > Select > SelectCurrent {{ background: #262626; }}
 Dropdown > Select:focus > SelectCurrent {{ background: #11463a; }}
 FilterSelect {{ height: 1; width: 1fr; }}
-FilterSelect > Input {{ width: 1fr; padding: 0 1; }}
+FilterSelect > #fs-box {{ height: 1; width: 1fr; }}
+FilterSelect > #fs-box > Input {{ width: 1fr; padding: 0 1; }}
+FilterSelect > #fs-box > #fs-arrow {{ width: 3; height: 1; background: #262626; color: #9e9e9e;
+                           content-align: center middle; }}
+FilterSelect:focus-within > #fs-box > #fs-arrow {{ background: #11463a; color: {GREEN}; }}
 FilterSelect > #fs-list {{
     display: none; overlay: screen; constrain: none inside; width: 1fr;
     height: auto; max-height: 12; border: none; background: #383838; padding: 0;
@@ -167,7 +172,8 @@ class Dropdown(Picker):
 
 
 class FilterSelect(Picker):
-    """A text box that filters the choices as it is typed."""
+    """A drop-down whose text box filters the choices as it is typed: a
+    click (on the box or its ▼) opens the whole list."""
 
     BINDINGS = [Binding("down", "move(1)", show=False),
                 Binding("up", "move(-1)", show=False)]
@@ -179,8 +185,36 @@ class FilterSelect(Picker):
         self._matches: list[tuple[str, Any]] = []
 
     def compose(self) -> ComposeResult:
-        yield Input(self.label(), placeholder=self.placeholder, compact=True, id="fs-input")
+        with Horizontal(id="fs-box"):
+            yield Input(self.label(), placeholder=self.placeholder, compact=True, id="fs-input")
+            yield Static("▼", id="fs-arrow")
         yield OptionList(id="fs-list")
+
+    def on_click(self, event: events.Click) -> None:
+        """A click on the box or the ▼ opens the list (the ▼ closes it
+        again); a click in the list is the list's own."""
+        w = event.widget
+        try:
+            ol = self.query_one("#fs-list", OptionList)
+        except Exception:                                    # noqa: BLE001 (not mounted)
+            return
+        if w is ol or (w is not None and ol in w.ancestors):
+            return
+        arrow = w is not None and w.id == "fs-arrow"
+        if self.has_class("-open"):
+            if arrow:
+                self.close()
+        else:
+            self._filter("")
+        self.input.focus()
+        # its text selected: what is typed next replaces it (a filter)
+        self.call_after_refresh(self._select_text)
+
+    def _select_text(self) -> None:
+        inp = self.input
+        sel = getattr(inp, "select_all", None) or getattr(inp, "action_select_all", None)
+        if sel is not None:
+            sel()
 
     @property
     def input(self) -> Input:

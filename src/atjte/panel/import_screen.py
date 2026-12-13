@@ -385,7 +385,7 @@ class ImportPane(Vertical):
     def compose(self) -> ComposeResult:
         with Horizontal(id="ns-body"):
             with Vertical(id="ns-left", classes="pane") as left:
-                left.border_title = "Templates"
+                left.border_title = "Strategies"
                 with Horizontal(id="ns-tools"):
                     yield Static(id="ns-repo")             # a spacer: buttons on the right
                     yield Button("Import", id="ns-add", compact=True)

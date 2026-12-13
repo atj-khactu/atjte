@@ -725,7 +725,7 @@ def switch_gateway(ws, project_dir: Path, gateway: Optional[str]) -> Path:
     raises ValueError, writing nothing, when that gateway cannot carry it."""
     project_dir = Path(project_dir)
     proj = project_dir / "project_settings.py"
-    _refuse_running(project_dir, "change its gateway")
+    # a running bot keeps what it started with until restarted (the panel says so)
     lit = literals.read_literals(proj)
     if not gateway:
         settings_io.write_settings(proj, {
@@ -787,7 +787,7 @@ def set_symbol(ws, project_dir: Path, symbol: Optional[str]) -> Path:
     raises ValueError, writing nothing."""
     project_dir = Path(project_dir)
     proj = project_dir / "project_settings.py"
-    _refuse_running(project_dir, "change its symbol")
+    # a running bot keeps what it started with until restarted (the panel says so)
     symbol = str(symbol or "").strip()
     if not symbol:
         settings_io.write_settings(proj, {"SYMBOL_VENUE": repr("")})

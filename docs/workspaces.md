@@ -92,6 +92,43 @@ atjte panel --workspace <folder>                 # in the terminal
 Without `--workspace`, the panel opens the workspace last chosen on its
 Settings tab, otherwise the one `ATJTE_HOME` or the marker resolves.
 
+### Sign-in for the browser panel (optional)
+
+Off by default. Switch each part on with flags when you deploy:
+
+```
+atjte panel --web --tailscale --workspace <folder> \
+    --google-login --allow-email you@example.com --google-client <client.json> \
+    --2fa --allow-ip 100.101.102.103 [--session-hours 12]
+```
+
+- `--google-login`: sign in with Google. Only addresses given with
+  `--allow-email` get in. Any other Google account is refused, even after it
+  signs in at Google. You need a Google Cloud OAuth client of type
+  "Web application". Register its redirect URI as
+  `https://<machine>.<tailnet>.ts.net/auth/callback`; to sign in on this
+  machine too, also register `http://127.0.0.1:8069/auth/callback`. The panel
+  prints both at start. Give the client with `--google-client` (the JSON
+  Google lets you download), or set `ATJTE_PANEL_GOOGLE_CLIENT_ID` and
+  `ATJTE_PANEL_GOOGLE_CLIENT_SECRET`. Keep the file inside the workspace (not
+  tracked by git), never in the repository.
+- `--2fa`: after Google, a 6-digit code from an authenticator app.
+  - Setup happens at the first sign-in: scan the QR code
+    (`pip install segno` shows one) or type the setup key, confirm with a
+    code, and save the 8 one-time recovery codes that are shown once.
+  - Five wrong codes lock that address for 5 minutes.
+  - `atjte panel --reset-2fa ADDRESS` deletes that address's setup, so it
+    sets up again at its next sign-in.
+- `--allow-ip ADDR/NET` (repeatable): only those addresses. Over Tailscale,
+  this is the device's tailnet address (100.x.y.z, shown in the Tailscale
+  admin console or by `tailscale ip`). A refused address is printed in the
+  panel's console. This machine itself is always allowed.
+- A session lasts 12 hours from sign-in (`--session-hours`). After that, open
+  pages disconnect, and a reload shows the sign-in page.
+  `atjte panel --sign-out-everyone` ends every session at once.
+
+The keys and the 2FA setups are kept in `<workspace>/.panel_auth/`.
+
 Or create one from Python:
 
 ```python

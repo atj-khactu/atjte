@@ -32,8 +32,8 @@ from textual.css.query import NoMatches
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import (Button, ContentSwitcher, DataTable, Input, OptionList, Sparkline,
-                             Static)
+from textual.widgets import (Button, ContentSwitcher, DataTable, Input, Markdown, OptionList,
+                             Sparkline, Static)
 from textual.widgets.option_list import Option
 
 from .. import clock as _clock
@@ -55,8 +55,8 @@ APP_NAME = "Strategy Panel"
 CREDIT = "ATJ Research"
 ATJTE_URL = "https://github.com/atj-khactu/atjte"
 #: the tabs, in order; a tab's number key is its place here + 1
-SCREENS = ["Main", "Templates", "Gateways", "Reporting", "Settings", "About"]
-STRATEGIES = SCREENS.index("Templates")
+SCREENS = ["Main", "Strategies", "Gateways", "Reporting", "Settings", "About"]
+STRATEGIES = SCREENS.index("Strategies")
 SETTINGS = SCREENS.index("Settings")
 ABOUT = SCREENS.index("About")
 #: the screens with a table: tab -> (its ContentSwitcher id, what gets focus)
@@ -78,7 +78,8 @@ CHART_SCHEME = "atjte-panel:"
 #: the text chart's PnL days (a terminal has no Lightweight chart)
 CHART_TEXT_DAYS = 14
 #: the right pane's tabs on Main
-RIGHT_TABS = ("Chart", "Settings")
+RIGHT_TABS = ("Overview", "PnL", "Settings", "Docs")
+TAB_CHART, TAB_PNL, TAB_SETTINGS, TAB_DOCS = range(len(RIGHT_TABS))
 #: lines of the bot's terminal output the Settings tab shows
 LOG_LINES = 200
 GW_LOG_LINES = 200
@@ -305,10 +306,20 @@ class Model:
         if s is not None:
             out["detail"] = {"key": s.key, "status": status[s.key],
                              "sections": data.settings_sections(s, self.ws),
-                             "log": data.log_tail(s, LOG_LINES)}
+                             "log": data.log_tail(s, LOG_LINES),
+                             "price": _rough_price(self.ws, s)}
         out["took_s"] = time.time() - t0
         out["root"] = self.ws.root
         return out
+
+
+def _rough_price(ws, s):
+    """The settings form's rough USD figures: a price of the coin (or None)."""
+    from . import bars, feed
+    try:
+        return bars.rough_price(ws, s, lambda: feed.reader().usd_price(ws, s))
+    except Exception:                                        # noqa: BLE001
+        return None
 
 
 # ── the app ──────────────────────────────────────────────────────────────────
@@ -319,6 +330,9 @@ Screen {{ background: #1a1a1a; color: #ededed; overflow: hidden; }}
      scrollbar-color-hover: #00d9a5; scrollbar-color-active: {GREEN};
      scrollbar-corner-color: #262626;
      scrollbar-size-vertical: 1; scrollbar-size-horizontal: 1; }}
+/* a one-row text box scrolls with the cursor: a scrollbar there would cover
+   the text itself (a long pasted key showed as a green bar, not its dots) */
+Input {{ scrollbar-size-horizontal: 0; }}
 #main {{ height: 1fr; }}
 #main > * {{ height: 1fr; }}
 #top {{ height: 1; background: #303030; }}
@@ -372,6 +386,14 @@ Tree:focus > .tree--guides, Tree:focus > .tree--guides-hover {{ color: #555555; 
 #ov-right {{ height: 1fr; }}
 #ov-chart-body {{ height: 1fr; }}
 #ov-settings {{ height: 1fr; }}
+#ov-docs {{ height: 1fr; padding: 0 1; }}
+#docs-md {{ background: transparent; }}
+#docs-md MarkdownH1, #docs-md MarkdownH2, #docs-md MarkdownH3, #docs-md MarkdownH4 {{
+    color: {GREEN}; background: transparent; text-style: bold; }}
+#docs-md MarkdownTableContent > .header {{ color: {GREEN}; }}
+#docs-md MarkdownBullet {{ color: {GREEN}; }}
+#docs-md MarkdownBlock > .code_inline {{ color: {GREEN}; background: {GREEN} 10%; }}
+#docs-md MarkdownBlockQuote {{ border-left: outer {GREEN} 50%; }}
 #bot-msg {{ height: auto; }}
 #bot-changes {{ width: 1fr; }}
 #bot-log-head, #gw-log-head {{ height: 1; margin: 1 0 0 0; color: {DIM}; }}
@@ -429,29 +451,17 @@ class StrategyTable(DataTable):
     """Main's strategies: remembers when it was last clicked, so a click on
     the highlighted row (a double click) is told from Enter. A click on a
     gateway's header row collapses / expands its strategies (the cursor
-    stays where it was). A right click on a strategy opens its menu (Rename,
-    Remove…: "are you sure" asked in that same menu); F2 / Delete do the same
-    from the keyboard (Delete's question opens at the row)."""
+    stays where it was). A strategy is renamed, duplicated, saved or deleted
+    on its Settings tab."""
     clicked_t = 0.0
-    BINDINGS = [Binding("f2", "strategy_menu('rename')", "rename", show=False),
-                Binding("delete", "strategy_menu('remove')", "remove", show=False)]
-
-    def action_strategy_menu(self, what: str) -> None:
-        key = self.app.highlighted_strategy()
-        if key and key != NEW_ROW and not key.startswith(GW_ROW):
-            y = self.region.y + self.header_height + self.cursor_row - round(self.scroll_y)
-            self.app.strategy_command(key, what, (self.region.x + 4, y + 1))
 
     async def _on_click(self, event) -> None:
         row = (event.style.meta or {}).get("row")
         if isinstance(row, int) and 0 <= row < self.row_count:
             key = str(self.ordered_rows[row].key.value or "")
-            if event.button == 3:
+            if event.button == 3:              # no menu here: the Settings tab has them
                 event.stop()
                 event.prevent_default()
-                if key and key != NEW_ROW and not key.startswith(GW_ROW):
-                    self.move_cursor(row=row)
-                    self.app.strategy_menu(key, (event.screen_x, event.screen_y))
                 return
             if key.startswith(GW_ROW):
                 event.stop()
@@ -540,24 +550,26 @@ class StrategyPanelApp(App):
                     yield pane(DataTable(id="t-acct", cursor_type="row"),
                                "Accounts", "ov-low")
                 with Vertical(id="ov-chart", classes="pane") as oc:
-                    oc.border_title = "Chart"
+                    oc.border_title = "Overview"
                     yield Static(id="ov-tabs")
+                    # the bot's state and Start / Stop / Restart: on every tab
+                    with Horizontal(classes="ctl", id="bot-ctl"):
+                        yield Static(id="bot-state", classes="ctl-spacer")
+                        yield Button("Start", id="bot-start", compact=True)
+                        yield Button("Stop", id="bot-stop", compact=True)
+                        yield Button("Restart", id="bot-restart", compact=True)
+                    yield Static(id="bot-msg")
                     with ContentSwitcher(initial="ov-chart-body", id="ov-right"):
                         yield VerticalScroll(Static(id="ov-chart-text"), id="ov-chart-body")
                         yield VerticalScroll(Static(id="acct-text"), id="ov-account")
+                        yield VerticalScroll(Markdown(id="docs-md"), id="ov-docs")
                         with Vertical(id="ov-settings"):
-                            with Horizontal(classes="ctl"):
-                                yield Static(id="bot-state", classes="ctl-spacer")
-                                yield Button("Start", id="bot-start", compact=True)
-                                yield Button("Stop", id="bot-stop", compact=True)
-                                yield Button("Restart", id="bot-restart", compact=True)
-                            yield Static(id="bot-msg")
                             yield SettingsForm(id="bot-form")
                             with Horizontal(classes="ctl"):
                                 yield Static(id="bot-changes")
                                 yield Button("Save changes", id="bot-save", compact=True)
                                 yield Button("Discard", id="bot-discard", compact=True)
-                            yield Static("TERMINAL OUTPUT", id="bot-log-head")
+                            yield Static("CONSOLE", id="bot-log-head")
                             yield VerticalScroll(Static(id="st-logtext"), id="bot-log")
             with Vertical(id="pnl"):
                 with Vertical(id="pnl-chart", classes="pane") as ch:
@@ -592,7 +604,7 @@ class StrategyPanelApp(App):
                     yield Static(id="gw-msg")
                     yield VerticalScroll(Static(id="gw-info"), id="gw-scroll")
                     yield GatewayForm(id="gw-form")
-                    yield Static("TERMINAL OUTPUT", id="gw-log-head")
+                    yield Static("CONSOLE", id="gw-log-head")
                     yield VerticalScroll(Static(id="gw-logtext"), id="gw-log")
             yield import_screen.ImportPane(id="new-strategy")
             with VerticalScroll(id="settings-screen", classes="pane") as se:
@@ -626,8 +638,8 @@ class StrategyPanelApp(App):
             # the highlighted row keeps each cell's own colour
             table.cursor_foreground_priority = "renderable"
         self.query_one("#t-strat", DataTable).add_columns(
-            "STRATEGY", "PROJECT", "MARKET", "STATUS", "MODE", "PID", "HB", "POSITION",
-            "RISK DAY")
+            "STRATEGY", "STATUS", "MODE", Text("MTD", justify="right"),
+            Text("YTD", justify="right"))
         self.query_one("#t-acct", DataTable).add_columns(
             "ACCOUNT", "CCY", "EQUITY", "MARGIN USED", "FREE", "UNREAL.", "POSITIONS",
             "ORDERS")
@@ -1049,10 +1061,8 @@ class StrategyPanelApp(App):
             if g is not None:
                 gstate = Text("● RUNNING", style=GREEN) if g.running else                     Text("○ STOPPED", style=DIM)
             n = len(groups[name])
-            rows.append((GW_ROW + name, [head, Text(f"{n} strateg{'y' if n == 1 else 'ies'}",
-                                                    style=DIM),
-                                         Text(data.venue_label(g.exchange) if g else "", style=DIM),
-                                         gstate, "", "", "", "", ""]))
+            head.append(f"  {n} strateg{'y' if n == 1 else 'ies'}", style=DIM)
+            rows.append((GW_ROW + name, [head, gstate, "", "", ""]))
             if not shut:
                 for key in groups[name]:
                     rows.append(self._strategy_row(d, key))
@@ -1068,14 +1078,6 @@ class StrategyPanelApp(App):
         self._render_overview_rest(d)
 
     # ── a strategy's menu: rename, remove ────────────────────────────────────
-    def strategy_menu(self, key: str, at: tuple[int, int]) -> None:
-        """Right click on a strategy row: its menu at the pointer."""
-        def picked(what: Optional[str]) -> None:
-            if what:
-                self.strategy_command(key, what, at)
-        open_menu(self.screen, [("rename", "Rename…"), ("preset", "Save strategy…"),
-                                ("duplicate", "Duplicate"), ("remove", "Remove…")], at, picked)
-
     def strategy_command(self, key: str, what: str,
                          at: tuple[int, int] = (4, 4)) -> None:
         """A right-click menu's pick (or F2 / Delete) on strategy *key*; *at* =
@@ -1091,6 +1093,24 @@ class StrategyPanelApp(App):
             return
         if what == "preset":
             self.save_preset(s)
+            return
+        if what == "rename":                     # the name Main shows: a running bot keeps on
+            def named(name: Optional[str]) -> None:
+                if name is None:
+                    return
+                try:
+                    data.set_display_name(proj, name)
+                except OSError as e:
+                    self.notify(f"Cannot rename: {e}", severity="error")
+                    return
+                self.notify(f"Renamed to {name.strip() or s.type_label}.")
+                self.action_refresh()
+            self.push_screen(TextScreen(
+                "Rename strategy", f"The name shown for it (empty: its template's, "
+                f"{s.type_label}). Its project folder stays {proj.name}.",
+                s.label, "Rename",
+                lambda n: f"at most {data.MAX_NAME} characters" if len(n.strip()) > data.MAX_NAME
+                else None), named)
             return
         if what == "duplicate":
             try:
@@ -1108,7 +1128,7 @@ class StrategyPanelApp(App):
         if data.status(s)["running"]:
             self.notify(f"{proj.name}'s bot is running: stop it first.", severity="warning")
             return
-        if what == "rename":
+        if what == "folder":
             def check(name: str) -> Optional[str]:
                 return None if name == proj.name else importer.name_error(self.ws, name)
 
@@ -1164,7 +1184,7 @@ class StrategyPanelApp(App):
                 self.notify(str(e), title="Cannot save the strategy", severity="error")
                 return
             self.notify(f"{tpl} ▸ {p.name}: {len(p.inputs)} settings, {p.market_text}. "
-                        f"Templates → Strategies lists it.", title="Strategy saved")
+                        f"Strategies lists it.", title="Strategy saved")
 
         def named(name: Optional[str]) -> None:
             if not name:
@@ -1180,7 +1200,7 @@ class StrategyPanelApp(App):
             write(name, False)
         self.push_screen(TextScreen(
             f"Save {s.project}",
-            f"Saved to Templates → Strategies ({s.label}): its settings and its market "
+            f"Saved to Templates → Strategies ({s.type_label}): its settings and its market "
             f"({s.market if s.symbol else 'none'}), never its gateway, account or run "
             f"mode. New Strategy offers it under the template.",
             presets.slugify(s.project) or tpl, "Save", presets.name_error), named)
@@ -1196,13 +1216,8 @@ class StrategyPanelApp(App):
         s = d["strategies"][key]
         st = d["status"][key]
         mode = Text("LIVE", style=f"bold {GREEN}") if st["live"] else Text("DRY", style=AMBER)
-        pos = st["position"]
-        return (key, [Text("  " + s.label, style="bold"), s.project, s.market,
-                           status_text(st), mode, right(st["pid"] or "—", DIM),
-                           right(age(st["hb_age_s"]), GREEN if st["running"] else DIM),
-                           right("—" if pos is None else f"{pos:+,.4f} {s.unit_label}"
-                                 .replace("-", "−")),
-                           signed(st["day_pnl"])])
+        return (key, [Text("  " + s.label, style="bold"), status_text(st), mode,
+                      signed(st.get("mtd")), signed(st.get("ytd"))])
 
     def _skip_header(self, table: DataTable, step: int = 1) -> None:
         """A gateway's header row is not a strategy: the cursor moves off it
@@ -1498,7 +1513,7 @@ class StrategyPanelApp(App):
             t.append(" ")
         if acct:
             t.append(" Account ", style=f"bold {GREEN} on #11463a")
-            t.append("   Chart / Settings: back to the strategy", style=DIM)
+            t.append("   Overview / PnL / Settings / Docs: back to the strategy", style=DIM)
         key = self.highlighted_strategy()
         if key and self.pending.get(key):
             t.append(f"  {len(self.pending[key])} unsaved", style=f"bold {AMBER}")
@@ -1511,13 +1526,36 @@ class StrategyPanelApp(App):
         self.model.account = None
         self.render_chart_text()                  # the pane's title: the strategy
         self.query_one("#ov-right", ContentSwitcher).current = (
-            "ov-chart-body" if i == 0 else "ov-settings")
-        self.model.selected = self.highlighted_strategy() if i == 1 else None
+            "ov-settings" if i == TAB_SETTINGS else "ov-docs" if i == TAB_DOCS
+            else "ov-chart-body")
+        self.model.selected = self.highlighted_strategy() if i == TAB_SETTINGS else None
         self.render_right_tabs()
         self.sync_chart()
-        if i == 1:
-            self.render_bot()
+        self.render_bot()                         # its controls show on every tab
+        if i == TAB_SETTINGS:
             self.action_refresh()
+        if i == TAB_DOCS:
+            self.render_docs()
+
+    def render_docs(self) -> None:
+        """The Docs tab: the highlighted strategy's type explained, and its
+        settings with this strategy's values (:func:`data.strategy_docs`)."""
+        if self.right_tab != TAB_DOCS or self.right_mode != "strategy" or not self.data:
+            return
+        key = self.highlighted_strategy()
+        s = (self.data.get("strategies") or {}).get(key or "")
+        if s is None:
+            md = "Highlight a strategy to read how it works."
+        else:
+            try:
+                md = data.strategy_docs(s, self.ws)
+            except Exception as e:                           # noqa: BLE001
+                md = f"The documentation could not be read: {e}"
+        if md == getattr(self, "_docs_shown", None):
+            return
+        self._docs_shown = md
+        self.query_one("#docs-md", Markdown).update(md)
+        self.query_one("#ov-docs", VerticalScroll).scroll_home(animate=False)
 
     def bot_state(self, s: data.Strategy, st: dict) -> str:
         """running | stopping | starting | stopped."""
@@ -1531,20 +1569,48 @@ class StrategyPanelApp(App):
     def render_bot(self) -> None:
         """The Settings tab: the highlighted strategy's controls, its input
         settings (with the changes not saved yet) and its terminal output."""
-        if self.right_tab != 1 or not self.data:
+        state = self.render_controls()
+        if self.right_tab != TAB_SETTINGS or not self.data:
             return
         key = self.highlighted_strategy()
         strats = self.data.get("strategies") or {}
         det = self.data.get("detail") or {}
-        for b in ("#bot-start", "#bot-stop", "#bot-restart"):
-            self.query_one(b, Button).disabled = True
-        if key is None or key not in strats:
-            self.query_one("#bot-state", Static).update(
-                Text("Highlight a strategy on the left.", style=DIM))
+        if state is None:
             self.query_one("#bot-form", SettingsForm).clear()
             self.query_one("#st-logtext", Static).update("")
             self.render_unsaved(None)
             return
+        s = strats[key]
+        self._delete_disabled = state != "stopped"
+        for b in self.query("#bot-delete").results(Button):    # the form's last row
+            b.disabled = self._delete_disabled
+        pend = self.pending.get(key) or {}
+        if det.get("key") == key:
+            self.query_one("#bot-form", SettingsForm).load(
+                s, det["sections"], pend, force=self._form_force, price=det.get("price"))
+            self._form_force = False
+            log = det.get("log") or ""
+            self.query_one("#st-logtext", Static).update(
+                Text(log) if log else Text("no output yet: the bot has not run", style=DIM))
+            box = self.query_one("#bot-log", VerticalScroll)
+            if box.scroll_y >= box.max_scroll_y - 1:
+                box.call_after_refresh(box.scroll_end, animate=False)
+        self.render_unsaved(key)
+
+    def render_controls(self) -> Optional[str]:
+        """The row over every tab: the highlighted strategy's state and
+        Start / Stop / Restart. Its state (None: no strategy)."""
+        self.query_one("#bot-ctl").display = self.right_mode != "account"
+        for b in ("#bot-start", "#bot-stop", "#bot-restart"):
+            self.query_one(b, Button).disabled = True
+        if not self.data:
+            return None
+        key = self.highlighted_strategy()
+        strats = self.data.get("strategies") or {}
+        if key is None or key not in strats:
+            self.query_one("#bot-state", Static).update(
+                Text("Highlight a strategy on the left.", style=DIM))
+            return None
         s = strats[key]
         st = (self.data.get("status") or {}).get(key) or {}
         state = self.bot_state(s, st)
@@ -1555,7 +1621,7 @@ class StrategyPanelApp(App):
                  AMBER if state != "stopped" else DIM)
         t.append("  ")
         t.append("LIVE" if st.get("live") else "DRY RUN",
-                 style=f"bold {RED}" if st.get("live") else AMBER)
+                 style=f"bold {GREEN}" if st.get("live") else AMBER)
         if state == "running":
             if st.get("pid"):
                 t.append(f"  pid {st['pid']}", style=DIM)
@@ -1563,25 +1629,16 @@ class StrategyPanelApp(App):
                 t.append(f"  pos {st['position']:+,.4f}", style=DIM)
             if st.get("day_pnl") is not None:
                 t.append("  day ", style=DIM).append_text(signed(st["day_pnl"]))
+        for w in st.get("warnings") or []:
+            t.append(f"   ⚠ {w}", style=f"bold {AMBER}")
         self.query_one("#bot-state", Static).update(t)
         if not s.assigned:
-            t.append("   UNASSIGNED: pick its GATEWAY and SYMBOL below", style=f"bold {AMBER}")
+            t.append("   UNASSIGNED: pick its GATEWAY and SYMBOL on Settings", style=f"bold {AMBER}")
             self.query_one("#bot-state", Static).update(t)
         self.query_one("#bot-start", Button).disabled = state != "stopped" or not s.assigned
         self.query_one("#bot-stop", Button).disabled = state not in ("running", "starting")
         self.query_one("#bot-restart", Button).disabled = state != "running"
-        pend = self.pending.get(key) or {}
-        if det.get("key") == key:
-            self.query_one("#bot-form", SettingsForm).load(
-                s, det["sections"], pend, force=self._form_force)
-            self._form_force = False
-            log = det.get("log") or ""
-            self.query_one("#st-logtext", Static).update(
-                Text(log) if log else Text("no output yet: the bot has not run", style=DIM))
-            box = self.query_one("#bot-log", VerticalScroll)
-            if box.scroll_y >= box.max_scroll_y - 1:
-                box.call_after_refresh(box.scroll_end, animate=False)
-        self.render_unsaved(key)
+        return state
 
     def render_unsaved(self, key: Optional[str]) -> None:
         """The row under the settings: what is not saved, Save changes / Discard."""
@@ -1656,8 +1713,12 @@ class StrategyPanelApp(App):
         self._form_force = True
         self._follow = key                    # its gateway may have changed
         running = self.bot_state(s, (self.data.get("status") or {}).get(key) or {}) == "running"
-        self.bot_message("Saved." + (" The bot reads its settings at start: Restart to "
-                                     "apply them." if running else ""), GREEN)
+        if running:
+            # a running bot read its settings at start: it trades on the old ones
+            self.bot_message("Saved. The bot is running on its old settings: Restart it to "
+                             "apply the new ones.", AMBER)
+        else:
+            self.bot_message("Saved.", GREEN)
         self.render_unsaved(key)
         self.action_refresh()
         return True
@@ -1669,28 +1730,9 @@ class StrategyPanelApp(App):
         pend = self.pending.get(key) or {}
         if s is None or not pend:
             return
-        goes_live = any(st.kind == "live" and v is True for st, v in pend.values())
-
-        def save() -> None:
-            if not self.save_pending(key):
-                return
-            st = (self.data.get("status") or {}).get(key) or {}
-            if self.bot_state(s, st) == "running":
-                self.push_screen(ConfirmScreen(
-                    "Saved. Restart the bot to apply them?",
-                    "A running bot reads its settings at start. A restart cancels its "
-                    "orders, stops it and starts it again.",
-                    [("restart", "Restart now", False), ("later", "Later", False)]),
-                    lambda c: self.bot_action("bot-restart") if c == "restart" else None)
-        if goes_live:
-            self.push_screen(ConfirmScreen(
-                f"Save LIVE_TRADING = True for {s.label}?",
-                f"At its next start the bot sends REAL orders to {s.market} with the "
-                f"account's money.",
-                [("go", "Save — go LIVE", True), ("cancel", "Cancel", False)]),
-                lambda c: save() if c == "go" else None)
-            return
-        save()
+        # going LIVE was confirmed next to the input (SettingsForm); a running
+        # bot is told to Restart (the message under the buttons)
+        self.save_pending(key)
 
     def discard_pending(self, key: str) -> None:
         self.pending.pop(key, None)
@@ -1735,6 +1777,10 @@ class StrategyPanelApp(App):
             return
         if s is None:
             return
+        if bid == "bot-delete":
+            b = self.query_one("#bot-delete", Button).region
+            self.strategy_command(key, "remove", (b.x, max(0, b.y - 5)))
+            return
         if bid in ("bot-start", "bot-restart") and self.pending.get(key):
             verb = "start" if bid == "bot-start" else "restart"
             self.ask_save(key, lambda: self.bot_action(bid), action=f"{verb} the bot")
@@ -1751,13 +1797,7 @@ class StrategyPanelApp(App):
             if not s.assigned:
                 self.bot_message("✗ pick its GATEWAY and SYMBOL first (Market, below)", RED)
                 return
-            if s.live_setting:
-                self.push_screen(ConfirmScreen(
-                    f"Start {s.label} LIVE?",
-                    f"It sends REAL orders to {s.market} with the account's money.",
-                    [("go", "Start LIVE", True), ("cancel", "Cancel", False)]),
-                    lambda c: self.start_bot(s) if c == "go" else None)
-                return
+            # LIVE was confirmed when LIVE_TRADING was set (next to the input)
             self.start_bot(s)
         elif bid == "bot-restart":
             if self.bot_state(s, st) != "running":
@@ -1987,7 +2027,7 @@ class StrategyPanelApp(App):
         name = SCREENS[i]
         sw = self.query_one("#main", ContentSwitcher)
         self.model.selected = (self.highlighted_strategy()
-                               if i == 0 and self.right_tab == 1 else None)
+                               if i == 0 and self.right_tab == TAB_SETTINGS else None)
         if i == STRATEGIES:
             sw.current = "new-strategy"
             self.query_one("#new-strategy", import_screen.ImportPane).open()
@@ -2022,7 +2062,7 @@ class StrategyPanelApp(App):
         self.action_screen(0)
         if key in self._strategy_keys:
             self.query_one("#t-strat", DataTable).move_cursor(row=self._strategy_keys.index(key))
-        self.show_right_tab(1)
+        self.show_right_tab(TAB_SETTINGS)
         self.call_after_refresh(self.query_one("#bot-form", SettingsForm).focus_first)
 
     def show_new_strategy(self) -> None:
@@ -2086,10 +2126,13 @@ class StrategyPanelApp(App):
             if left and left != key and self.pending.get(left):
                 self.ask_save(left)
             self.render_chart_text()
-            if self.right_tab == 1:
+            if self.right_tab == TAB_SETTINGS:
                 self.model.selected = key
                 self.render_bot()
                 self.action_refresh()
+            else:
+                self.render_controls()              # the row over every tab
+                self.render_docs()
             self.render_right_tabs()
             self.sync_chart()
 
@@ -2109,6 +2152,7 @@ class StrategyPanelApp(App):
         self.model.account = key
         self.model.selected = None
         self.query_one("#ov-right", ContentSwitcher).current = "ov-account"
+        self.render_controls()                    # hidden: an account has no bot
         self.render_right_tabs()
         self.render_account()
         self.sync_chart()
@@ -2147,12 +2191,14 @@ class StrategyPanelApp(App):
         highlighted and no dialog open."""
         key = self.highlighted_strategy() if self.main_shown else None
         s = ((self.data or {}).get("strategies") or {}).get(key or "")
-        show = (bool(key) and s is not None and s.assigned and self.right_tab == 0 and self.right_mode == "strategy"
+        show = (bool(key) and s is not None and s.assigned
+                and self.right_tab in (TAB_CHART, TAB_PNL) and self.right_mode == "strategy"
                 and self.query_one("#main", ContentSwitcher).current == "overview")
         if not show:
             return {"v": 1, "show": False}
         r = self.query_one("#ov-chart-body").content_region
         return {"v": 1, "show": r.width > 4 and r.height > 3, "key": key,
+                "view": "pnl" if self.right_tab == TAB_PNL else "chart",
                 "ws": str(self.ws.root), "x": r.x, "y": r.y,
                 "w": r.width, "h": r.height, "cols": self.size.width, "rows": self.size.height}
 
@@ -2182,7 +2228,7 @@ class StrategyPanelApp(App):
         if self.right_mode == "account":
             return                                 # the pane shows an account
         if key is None or key not in self.data.get("strategies", {}):
-            box.border_title = "Chart"
+            box.border_title = "Overview"
             out.update(Text("Highlight a strategy to chart it.", style=DIM))
             return
         s = self.data["strategies"][key]

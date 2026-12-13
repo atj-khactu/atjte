@@ -21,15 +21,27 @@ BASE_INVENTORY_UNITS = 0.0    # spot: base coin held that is not this bot's posi
 # --- Risk (a LIVE start needs both position caps and the daily loss limit) ---
 MAX_POSITION_UNITS = None     # longest position (base units); every resting buy counts as filled
 MAX_SHORT_UNITS = None        # shortest (base units, positive); None = MAX_POSITION_UNITS
+REQUIRE_POSITION_CAP = True   # False: the strategy's position_caps() sets the caps (a LIVE
+                              # start then does without MAX_POSITION_UNITS; a cap it leaves
+                              # unset pulls that market's orders while LIVE)
 MAX_DAILY_LOSS_USD = None     # mark-to-market loss of the risk day that stops entries (quote ccy)
+REQUIRE_DAILY_LOSS_LIMIT = True   # False: a LIVE start does without MAX_DAILY_LOSS_USD (a
+                                  # strategy type that sets it says why, e.g. a hedged book)
 MAX_DAILY_VOLUME_USD = None   # traded notional of the risk day that stops entries (quote ccy)
+DAILY_VOLUME_ACTION = 'close_only'  # past it: 'close_only' (until the next risk day) or
+                              # 'stop' (every order pulled, no trading until the bot restarts)
 
 # --- Quoting mechanics ---
-QUOTE_INTERVAL_S = 1.0        # the loop's pace; a ticker push wakes it sooner
+POLL_INTERVAL_S = 1.0         # longest wait for a websocket event; a pass it starts only polls
+                              # and cancels (orders are placed and amended on events)
 REQUOTE_MIN_MOVE = 0.0        # price points an order's wanted price must move before it is amended
+REQUOTE_MIN_MOVE_BPS = 0.0    # the same in bps of the order's price; both set: the larger applies
+LOSS_CONFIRM_S = 5.0          # a daily-loss breach must hold this long, on the venue's position, to halt
+MAX_ORDER_ERRORS_IN_A_ROW = 10   # failed order operations in a row that stop the bot (0 = never)
+AMEND_NONBLOCKING = False        # send an amend and go on (one per order in flight), its reply applied when it comes
 ORDER_OPS_PER_S = 2.0         # order operations per second (place + amend + cancel)
 VENUE_TICKER_STALE_S = 30.0   # a ticker unchanged this long is not priced against
-POSITION_READ_S = 30.0        # how often the venue's position is read back (the venue is the truth)
+POSITION_READ_S = 15.0        # how often the venue's position is read back (the venue is the truth)
 
 # --- Reporting / supervision ---
 REPORT_SNAPSHOT_S = 5.0       # report/snapshot.json cadence

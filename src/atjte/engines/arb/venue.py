@@ -39,6 +39,7 @@ process holds no venue key and opens no venue connection.
 
 from __future__ import annotations
 
+import math
 import time as _time
 from typing import Any, Optional
 
@@ -97,6 +98,7 @@ class Venue:
         self.base = ""
         self.quote = ""
         self.contract_size = 1.0
+        self.expiry_ms: Optional[int] = None
         self.price_tick = 0.01
         self.amount_step = 0.001        # in BASE UNITS, not contracts
         self.amount_min = 0.001         # in BASE UNITS
@@ -241,6 +243,12 @@ class Venue:
         self.maker_fee = _fee(m.get("maker"))
         self.taker_fee = _fee(m.get("taker"))
         self.contract_size = float(m.get("contractSize") or 1.0) if self.is_perp else 1.0
+        # a dated contract's expiry (epoch ms; None: none — a perpetual, spot).
+        # OKX's EEA X-Perps are such: ~5-year futures traded as perpetuals
+        try:
+            self.expiry_ms = int(m["expiry"]) if m.get("expiry") else None
+        except (TypeError, ValueError):
+            self.expiry_ms = None
         # CCXT states precision/limits in the venue's own amount unit
         # (contracts on a contract market); the engine works in base units.
         step = float(prec.get("amount") or 0.0) or 0.001
@@ -475,8 +483,11 @@ class Venue:
         well as buy (spot itself can never go negative, so the short side
         bottoms out at −BASE_INVENTORY_UNITS)."""
         self._keep_balances(self.exchange.fetch_balance())
-        self.position_units = round(self.base_balance - self.base_inventory
-                                    - self.position_base, 8)
+        # the balance FLOORED to 1e-8 (not rounded): a holding of 0.0009999973
+        # read as 0.001 had every exit refused for insufficient funds (Kraken,
+        # 2026-12-12) — never offer more than the account holds
+        held = math.floor(float(self.base_balance) * 1e8 + 1e-6) / 1e8
+        self.position_units = round(held - self.base_inventory - self.position_base, 8)
         # a spot holding has no venue-side entry price, unrealized PnL,
         # funding or liquidation level; the engine's own ledgers cover PnL
         self.entry_px = self.upnl = self.ufunding = self.liq_px = None

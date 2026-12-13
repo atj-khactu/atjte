@@ -4,7 +4,8 @@
 // The TUI (atjte.panel.app) says where that half is and which strategy is
 // highlighted through Textual's open_url — textual-serve hands it to this
 // page as window.open("atjte-panel:<json>"), caught here and never opened:
-//   {v: 1, show, key, x, y, w, h, cols, rows}   (cells of the terminal grid)
+//   {v: 1, show, key, view, x, y, w, h, cols, rows}   (cells of the terminal grid;
+//   view "chart": the price chart, "pnl": the PnL by day)
 // The data is the panel server's /api/chart (same origin): the strategy's
 // candles (through its gateway, cached), its fills as arrows, its PnL by day.
 (function () {
@@ -21,9 +22,10 @@
   let msg = null;                       // the TUI's last word
   const cur = { tf: "1h", days: 30 };   // the chart's own choice
   let shownKey = null, shownTf = null, shownDays = null;
-  let timer = null, seq = 0;
+  let timer = null, seq = 0, loading = false;
   let price = null, candles = null, marks = null, pnl = null, hist = null, cum = null;
   let byTime = new Map(), daily = new Map(), bars = new Map(), tz = "";
+  let plines = [], plinesOn = null;      // the strategy's price lines, on that series
 
   // ── the TUI's messages ────────────────────────────────────────────────────
   const realOpen = window.open.bind(window);
@@ -39,10 +41,15 @@
   function el(id) { return document.getElementById(id); }
 
   function onMessage(m) {
+    const was = msg && msg.view;
     msg = m;
     place();
+    if (m.show && m.view !== was) viewChanged();
     if (!m.show) { stop(); return; }
     if (m.key !== shownKey) { shownKey = null; load(); }
+    // shown again after a hide (a dialog, another screen): the hide stopped
+    // the polling, and the same strategy is no reason for a reload: restart it
+    else if (!timer && !loading) load();
   }
 
   function place() {
@@ -61,6 +68,18 @@
     box.style.height = Math.max(0, msg.h * chh) + "px";
     box.hidden = false;
     build();
+    const view = msg.view === "pnl" ? "pnl" : "chart";
+    box.classList.toggle("-view-chart", view === "chart");
+    box.classList.toggle("-view-pnl", view === "pnl");
+  }
+
+  // the plot just shown had no size while hidden: fit it to its data again
+  function viewChanged() {
+    if (!price) return;
+    setTimeout(() => {
+      (msg && msg.view === "pnl" ? pnl : price).timeScale().fitContent();
+      alignSoon();
+    }, 0);
   }
   window.addEventListener("resize", place);
   new MutationObserver(place).observe(document.body, { attributes: true,
@@ -148,6 +167,7 @@
     const seg = (title) => bar.appendChild(Object.assign(document.createElement("span"),
                                                          { className: "ch-seg", title }));
     const tfs = seg("timeframe");
+    tfs.classList.add("-tf");            // the PnL tab has no candles: no timeframe
     TIMEFRAMES.forEach((tf) => tfs.appendChild(tool(tf.toUpperCase(), () => cur.tf === tf,
                                                     () => { cur.tf = tf; })));
     const days = seg("days shown");
@@ -183,6 +203,11 @@
   }
   function align() {
     if (!price) return;
+    if (msg && msg.view) {               // one plot shown: nothing to line up with
+      el("ch-price").style.marginLeft = "";
+      for (const c of [price, pnl]) c.priceScale("right").applyOptions({ minimumWidth: 0 });
+      return;
+    }
     const left = pnl.priceScale("left").width();
     const box = el("ch-price");
     const inset = left + "px";
@@ -216,16 +241,170 @@
   function signed(v) { return (v >= 0 ? "+" : "−") + n(Math.abs(v), 2); }
   function dayTs(date) { return Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10)) / 1000; }
 
+  // the strategy's own horizontal lines (state()["chart_lines"]): a grid's
+  // levels, its high, a stop. Live ones in colour, a stopped bot's last ones dim.
+  function drawLines(doc) {
+    if (plinesOn === candles) {
+      for (const l of plines) { try { candles.removePriceLine(l); } catch (e) { /* gone */ } }
+    }
+    plines = [];
+    plinesOn = candles;
+    const live = !!doc.lines_live;
+    for (const x of doc.lines || []) {
+      const col = !live ? C.dim : x.kind === "high" ? C.amber : x.kind === "stop" ? C.red
+        : x.kind === "low" ? C.dim : C.green;
+      plines.push(candles.createPriceLine({
+        price: x.price, color: col, lineWidth: 1, lineStyle: x.kind === "high" ? 0 : 2,
+        axisLabelVisible: true, title: x.label,
+      }));
+    }
+  }
+
+  // the Chart tab's bottom half: every market's position, then the totals
+  function positions(p, unit) {
+    const head = el("ch-pos-head"), table = el("ch-pos-table");
+    if (!p || !p.rows) { head.textContent = ""; table.innerHTML = ""; return; }
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;",
+                                                               ">": "&gt;", '"': "&quot;" })[c]);
+    const num = (v, d) => (v === null || v === undefined) ? '<span class="dim">—</span>' : n(v, d);
+    const money = (v) => (v === null || v === undefined) ? '<span class="dim">—</span>'
+      : '<span class="' + (v > 0 ? "long" : v < 0 ? "short" : "") + '">' + signed(v) + "</span>";
+    const size = (v) => '<span class="' + (v > 0 ? "long" : v < 0 ? "short" : "dim") + '">'
+      + (v > 0 ? "+" : v < 0 ? "−" : "") + n(Math.abs(v), 6) + "</span>";
+    head.innerHTML = "POSITIONS · " + (p.live ? '<span class="live">live</span>'
+      : '<span class="stale">bot stopped: sizes from the fills on file, no mark</span>');
+    let h = "<tr><th>Market</th><th>Symbol</th><th>Size " + esc(unit) + "</th><th>Avg entry</th>"
+      + "<th>Mark</th><th>Value</th><th>uPnL</th><th>Realized</th><th>Fees</th></tr>";
+    for (const r of p.rows) {
+      const pr = precision(r.mark || r.avg || 1);
+      h += "<tr><td>" + esc(r.leg) + "</td><td>" + esc(r.symbol) + "</td><td>" + size(r.size)
+        + "</td><td>" + num(r.avg, pr) + "</td><td>" + num(r.mark, pr) + "</td><td>"
+        + num(r.value, 2) + "</td><td>" + money(r.upnl) + "</td><td>" + money(r.realized)
+        + "</td><td>" + num(r.fees, 2) + "</td></tr>";
+    }
+    const t = p.totals || {};
+    h += '<tr class="total"><td>Total</td><td></td><td>'
+      + (t.net_size === null || t.net_size === undefined ? '<span class="dim">—</span>' : size(t.net_size))
+      + "</td><td></td><td></td><td>" + num(t.value, 2)
+      + (t.gross !== null && t.gross !== undefined && p.rows.length > 1
+         ? ' <span class="dim">(gross ' + n(t.gross, 2) + ")</span>" : "")
+      + "</td><td>" + money(t.upnl) + "</td><td>" + money(t.realized) + "</td><td>"
+      + num(t.fees, 2) + "</td></tr>";
+    table.innerHTML = h;
+    alignSoon();
+  }
+
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;",
+                                                             ">": "&gt;", '"': "&quot;" })[c]);
+  const dash = '<span class="dim">—</span>';
+
+  // bought and sold at their VWAPs, and the nets: today and every fill on file
+  function vwap(v) {
+    const head = el("ch-vwap-head"), table = el("ch-vwap-table");
+    if (!v || !v.rows) { head.textContent = ""; table.innerHTML = ""; return; }
+    const unit = esc(v.unit || ""), q = esc((v.symbol || "").split("/")[1] || "");
+    const pr = precision(v.rows.map((r) => r.buy_vwap || r.sell_vwap).find((x) => x) || 1);
+    const signedCell = (x, d) => (x === null || x === undefined) ? dash
+      : '<span class="' + (x > 0 ? "pos" : x < 0 ? "neg" : "") + '">' + (x > 0 ? "+" : x < 0 ? "−" : "")
+        + n(Math.abs(x), d) + "</span>";
+    head.innerHTML = "VWAP · sizes in " + unit + ", prices and net cash in " + q
+      + ' · <span class="dim">spread = sell VWAP / buy VWAP − 1</span>';
+    let h = "<tr><th>Period</th><th>Fills</th><th>Bought</th><th>Buy VWAP</th><th>Sold</th>"
+      + "<th>Sell VWAP</th><th>Net size</th><th>Net cash</th><th>Spread</th></tr>";
+    for (const r of v.rows) {
+      const inactive = !r.fills;
+      h += "<tr" + (inactive ? ' class="dim"' : "") + "><td>" + esc(r.label) + "</td><td>" + r.fills
+        + "</td><td>" + (r.buy_size ? n(r.buy_size, 6) : dash) + "</td><td>" + fx(r.buy_vwap, pr)
+        + "</td><td>" + (r.sell_size ? n(r.sell_size, 6) : dash) + "</td><td>" + fx(r.sell_vwap, pr)
+        + "</td><td>" + (r.fills ? signedCell(r.net_size, 6) : dash) + "</td><td>"
+        + (r.fills ? signedCell(r.net_cash, 2) : dash) + "</td><td>"
+        + (r.spread_bps === null || r.spread_bps === undefined ? dash : signedCell(r.spread_bps, 2) + " bps")
+        + "</td></tr>";
+    }
+    table.innerHTML = h;
+  }
+  const fx = (v, d) => (v === null || v === undefined) ? dash : n(v, d);
+  const sideCell = (s) => '<span class="' + (s === "buy" ? "long" : s === "sell" ? "short" : "")
+    + '">' + esc(s.toUpperCase()) + "</span>";
+
+  function orders(o, unit) {
+    const head = el("ch-ord-head"), table = el("ch-ord-table");
+    if (!o) { head.innerHTML = ""; table.innerHTML = ""; return; }
+    head.innerHTML = "<span>ORDERS · " + o.rows.length + " open</span>";
+    if (!o.rows.length) {
+      table.innerHTML = '<tr><td class="empty">' + (o.live ? "no open orders"
+        : "bot stopped: no open orders") + "</td></tr>";
+      return;
+    }
+    let h = "<tr><th>Market</th><th>Symbol</th><th>Side</th><th>Price</th><th>Size "
+      + esc(unit) + "</th><th>Value</th><th>Purpose</th></tr>";
+    for (const r of o.rows) {
+      const pr = precision(r.price || 1);
+      h += "<tr><td>" + esc(r.leg) + "</td><td>" + esc(r.symbol) + "</td><td>" + sideCell(r.side)
+        + "</td><td>" + fx(r.price, pr) + "</td><td>" + fx(r.size, 6) + "</td><td>"
+        + fx(r.value, 2) + "</td><td>" + esc(r.purpose) + "</td></tr>";
+    }
+    table.innerHTML = h;
+  }
+
+  // today's fills, 10 a page: the page kept while the same strategy refreshes
+  const FILLS_PER_PAGE = 10;
+  let fillPage = 0, fillKey = null, fillDoc = null, fillUnit = "";
+  function fills(f, unit) {
+    if (fillKey !== (msg && msg.key)) { fillKey = msg && msg.key; fillPage = 0; }
+    fillDoc = f; fillUnit = unit;
+    paintFills();
+  }
+  function paintFills() {
+    const head = el("ch-fill-head"), table = el("ch-fill-table"), f = fillDoc;
+    if (!f) { head.innerHTML = ""; table.innerHTML = ""; return; }
+    const pages = Math.max(1, Math.ceil(f.rows.length / FILLS_PER_PAGE));
+    fillPage = Math.min(fillPage, pages - 1);
+    head.innerHTML = "<span>TODAY'S FILLS · " + f.total + " since 00:00 UTC"
+      + (f.more ? " (newest " + f.rows.length + " shown)" : "") + "</span>"
+      + (pages > 1 ? '<span class="grow"></span><span class="pager"><button id="ch-fill-prev">'
+         + "‹ Newer</button><span>page " + (fillPage + 1) + " / " + pages
+         + '</span><button id="ch-fill-next">Older ›</button></span>' : "");
+    if (pages > 1) {                      // the pager only when there is a second page
+      const prev = el("ch-fill-prev"), next = el("ch-fill-next");
+      prev.disabled = fillPage <= 0; next.disabled = fillPage >= pages - 1;
+      prev.onclick = () => { fillPage = Math.max(0, fillPage - 1); paintFills(); };
+      next.onclick = () => { fillPage = Math.min(pages - 1, fillPage + 1); paintFills(); };
+    }
+    if (!f.rows.length) { table.innerHTML = '<tr><td class="empty">no fills today</td></tr>'; return; }
+    let h = "<tr><th>Time</th><th>Market</th><th>Symbol</th><th>Side</th><th>Price</th><th>Size "
+      + esc(fillUnit) + "</th><th>Value</th><th>Fee</th><th>Purpose</th></tr>";
+    for (const r of f.rows.slice(fillPage * FILLS_PER_PAGE, (fillPage + 1) * FILLS_PER_PAGE)) {
+      const pr = precision(r.price || 1);
+      const when = r.ts ? new Date(r.ts * 1000).toLocaleTimeString([], { hour12: false }) : "";
+      h += "<tr><td>" + esc(when) + "</td><td>" + esc(r.leg) + "</td><td>" + esc(r.symbol)
+        + "</td><td>" + sideCell(r.side) + "</td><td>" + fx(r.price, pr) + "</td><td>"
+        + fx(r.size, 6) + "</td><td>" + fx(r.value, 2) + "</td><td>" + fx(r.fee, 4)
+        + "</td><td>" + esc(r.purpose + (r.maker ? " · " + r.maker : "")) + "</td></tr>";
+    }
+    table.innerHTML = h;
+  }
+
   function render(doc, fresh) {
     build();
     if (!price) return;
     tz = doc.tz || "";
     F = fmts(tz);
     el("ch-title").textContent = doc.label + "  ·  " + doc.market;
+    // a strategy priced off the ATJ Feed: its fair value charts (panel_feed.js)
+    // take the candles' place
+    el("ch").classList.toggle("-feed", !!doc.feed);
+    el("ch").dataset.ws = (msg && msg.ws) || "";
+    el("ch").dataset.key = doc.key;
+    positions(doc.positions, doc.unit || "");
+    vwap(doc.vwap);
+    orders(doc.orders, doc.unit || "");
+    fills(doc.fills_today, doc.unit || "");
     const last = doc.bars.length ? doc.bars[doc.bars.length - 1].close : 0;
     const pr = precision(last);
     candles.applyOptions({ priceFormat: { type: "price", precision: pr, minMove: Math.pow(10, -pr) } });
     candles.setData(doc.bars);
+    drawLines(doc);
     bars = new Map(doc.bars.map((b) => [b.time, b]));
     byTime = new Map();
     const have = new Set(doc.bars.map((b) => b.time));
@@ -248,6 +427,7 @@
     el("ch-pnl-empty").hidden = doc.daily.length > 0;
     const f = doc.fetch || {};
     let st = doc.fills + " fills";
+    if ((doc.lines || []).length && !doc.lines_live) st += "  ·  lines from the last run";
     if (f.running) st = "fetching candles…  ·  " + st;
     else if (!doc.bars.length && !f.error) st = "no candles yet  ·  " + st;
     const s = el("ch-status");
@@ -290,6 +470,11 @@
   async function load() {
     stop();
     if (!msg || !msg.show || !msg.key) return;
+    loading = true;
+    try { await loadOnce(); } finally { loading = false; }
+  }
+
+  async function loadOnce() {
     paintTools();
     const want = { key: msg.key, ws: msg.ws || "", tf: cur.tf, days: String(cur.days) };
     const fresh = want.key !== shownKey || want.tf !== shownTf || want.days !== shownDays;
@@ -298,6 +483,7 @@
     let doc;
     try {
       const r = await fetch("api/chart?" + new URLSearchParams(want), { cache: "no-store" });
+      if (r.status === 401) { location.href = "auth/login"; return; }   // the session ended
       doc = await r.json();
       if (!r.ok) throw new Error(doc.error || ("HTTP " + r.status));
     } catch (e) {
@@ -306,7 +492,14 @@
     }
     if (mine !== seq || !msg || msg.key !== want.key) return;   // overtaken
     shownKey = want.key; shownTf = want.tf; shownDays = want.days;
-    render(doc, fresh);
-    later(doc.fetch && doc.fetch.running ? 3000 : 30000);
+    try {
+      render(doc, fresh);
+    } catch (e) {                    // one bad redraw must not stop the polling
+      console.error("panel chart: render failed", e);
+      el("ch-status").textContent = "chart: " + e.message;
+      el("ch-status").className = "err";
+    }
+    // positions, orders and fills move with every fill: 5 s (a poll is ~10 ms)
+    later(doc.fetch && doc.fetch.running ? 3000 : 5000);
   }
 })();

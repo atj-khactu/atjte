@@ -110,6 +110,13 @@ class CcxtGateway(HlGateway):
     #: on OKX each took ~345 ms and the bot's next amend queued behind it.
     #: Places and cancels keep arrival order on the connection thread.
     OFF_THREAD_OPS = frozenset({P.AMEND})
+    #: reads answered on a thread of their own: the connection thread serves
+    #: a client's messages one at a time, and CCXT throttles REST to about one
+    #: call a second (Kraken), so an amend sent while the bot's position read
+    #: was out waited for it (2026-12-13). Places and cancels stay in order.
+    OFF_THREAD_READS = ("fetch_balance", "fetch_positions", "fetch_open_orders",
+                        "fetch_closed_orders", "fetch_order", "fetch_my_trades",
+                        "fetch_ohlcv", "fetch_funding_history")
     READ_TTL_S = READ_TTL_S
     _account_args = staticmethod(A.positional_args)
 

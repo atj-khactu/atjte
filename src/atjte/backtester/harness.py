@@ -37,7 +37,7 @@ modules imported runs on the bar's clock (``time.time()`` /
 ``time.monotonic()``; the rest is the real module).
 
 What a backtest cannot replay: one that samples ``mid()`` per loop turn
-sees one sample per BAR (the live loop turns every ``QUOTE_INTERVAL_S``),
+sees one sample per BAR (the live loop turns every ``POLL_INTERVAL_S``),
 and ``from time import time`` keeps the wall clock. Said in the result's
 ``notes`` when the code shows them.
 """
@@ -272,8 +272,16 @@ def patch_engine(market: dict) -> None:
             bid=bid, ask=ask, last=last, close=last, symbol=market.get("symbol") or "",
             timestamp=datetime.fromtimestamp(ts, timezone.utc))
 
+    def remember(self, key, value):
+        self.__dict__.setdefault("_bt_memory", {})[key] = value
+
+    def recall(self, key, default=None):
+        return self.__dict__.get("_bt_memory", {}).get(key, default)
+
     E.__init__ = __init__
     E.bt_set = bt_set
+    E.remember = remember                # a backtest keeps nothing on disk
+    E.recall = recall
     E.now = lambda self: self._bt_t
     E.ticker = lambda self: self._bt_ticker
     E.min_order_size = lambda self: max(float(market.get("min_size") or 0.0), 1e-9)

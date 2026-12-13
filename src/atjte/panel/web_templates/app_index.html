@@ -102,9 +102,87 @@
       #ch-pnl-empty { position: absolute; inset: 0; display: flex; align-items: center;
                       justify-content: center; color: #9e9e9e; pointer-events: none; }
       #ch-pnl-empty[hidden] { display: none; }
+      /* one plot at a time: the Chart tab's price, the PnL tab's PnL by day */
+      #ch.-view-chart #ch-pnl-box { display: none; }
+      #ch.-view-pnl #ch-price { display: none; }
+      #ch.-view-pnl #ch-pnl-box { border-top: none; margin-top: 0; }
+      #ch.-view-pnl .ch-seg.-tf { display: none; }
+      /* the Chart tab's bottom half: the position in every market, then the totals */
+      #ch-pos { flex: 0 1 auto; max-height: 40%; min-height: 0; overflow: auto;
+                border-top: 1px solid #333333; margin-top: 4px; padding: 4px 6px 2px; }
+      #ch.-view-pnl #ch-pos { display: none; }
+      /* the overlay's scrollbars: the TUI's look (thin, green on dark) */
+      #ch, #ch * { scrollbar-width: thin; scrollbar-color: #00a37c #262626; }
+      #ch ::-webkit-scrollbar { width: 8px; height: 8px; background: #262626; }
+      #ch ::-webkit-scrollbar-track { background: #262626; }
+      #ch ::-webkit-scrollbar-thumb { background: #00a37c; border-radius: 0; }
+      #ch ::-webkit-scrollbar-thumb:hover { background: #00d9a5; }
+      #ch ::-webkit-scrollbar-thumb:active { background: #00ffc2; }
+      #ch ::-webkit-scrollbar-corner { background: #262626; }
+      #ch ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+      /* the Chart tab: the price chart a third of the page high, the positions below */
+      #ch.-view-chart #ch-price { flex: 0 0 auto; height: 33.3vh; }
+      #ch.-view-chart #ch-pos { flex: 1 1 auto; max-height: none; }
+      #ch-pos-head { color: #b3b3b3; margin-bottom: 3px; }
+      #ch-pos-head .live { color: #00ffc2; }
+      #ch-pos-head .stale { color: #fbbf24; }
+      #ch-pos table { width: 100%; border-collapse: collapse; }
+      #ch-pos th { color: #9e9e9e; font-weight: 400; text-align: right; padding: 1px 6px;
+                   border-bottom: 1px solid #333333; white-space: nowrap; }
+      #ch-pos td { text-align: right; padding: 2px 6px; white-space: nowrap; color: #d4d4d4; }
+      #ch-pos th:first-child, #ch-pos td:first-child,
+      #ch-pos th:nth-child(2), #ch-pos td:nth-child(2) { text-align: left; }
+      #ch-pos tr.total td { border-top: 1px solid #555555; font-weight: 700; color: #ededed; }
+      #ch-pos .long { color: #00ffc2; }
+      #ch-pos .short { color: #ff6b6b; }
+      #ch-pos .dim { color: #6b6b6b; }
+      #ch-ord-table th:nth-child(3), #ch-ord-table td:nth-child(3),
+      #ch-fill-table th:nth-child(3), #ch-fill-table td:nth-child(3),
+      #ch-fill-table th:nth-child(4), #ch-fill-table td:nth-child(4),
+      #ch-ord-table th:last-child, #ch-ord-table td:last-child,
+      #ch-fill-table th:last-child, #ch-fill-table td:last-child { text-align: left; }
+      #ch-pos .sec-head { color: #b3b3b3; margin: 10px 0 3px; display: flex; gap: 10px;
+                          align-items: baseline; }
+      #ch-pos .sec-head .grow { flex: 1; }
+      #ch-pos .empty { color: #6b6b6b; padding: 2px 6px; }
+      #ch-pos .pager { flex: none; display: flex; align-items: center; white-space: nowrap; }
+      #ch-pos .pager button { background: #252525; color: #d4d4d4; border: 1px solid #3a3a3a;
+                              font: inherit; padding: 0 8px; cursor: pointer; }
+      #ch-pos .pager button:disabled { color: #555555; cursor: default; }
+      #ch-pos .pager span { color: #9e9e9e; margin: 0 6px; }
+      /* a strategy priced off the ATJ Feed: its fair value charts (panel_feed.js) in
+         place of the candles, the positions below */
+      #ch-feed { display: none; flex: 0 0 auto; height: 52vh; min-height: 0; flex-direction: column; }
+      #ch.-feed.-view-chart #ch-feed { display: flex; }
+      #ch.-feed.-view-chart #ch-price, #ch.-feed.-view-chart #ch-tools .ch-seg,
+      #ch.-feed.-view-chart #ch-status { display: none; }
+      #chf-head { display: flex; align-items: center; gap: 12px; padding: 0 4px 4px; flex: none; color: #b3b3b3; }
+      #chf-head label { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+      #chf-head input { accent-color: #00ffc2; margin: 0; }
+      #chf-status { margin-left: auto; color: #9e9e9e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #chf-status.err { color: #fbbf24; }
+      .chf-pane { position: relative; border: 1px solid #555555; border-radius: 4px; margin: 8px 2px 0;
+                  padding: 12px 6px 4px; display: flex; flex-direction: column; min-height: 0; }
+      .chf-pane > .t { position: absolute; top: -8px; left: 10px; padding: 0 6px; background: #1a1a1a; color: #b3b3b3; }
+      #chf-p1 { flex: 60 1 0; }
+      #chf-p2 { flex: 40 1 0; }
+      .chf-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: #b3b3b3; padding: 0 2px 4px; flex: none; }
+      .chf-legend i { display: inline-block; width: 10px; height: 2px; margin-right: 5px; vertical-align: 3px; }
+      .chf-legend i.bub { width: 8px; height: 8px; border: 1.5px solid; border-radius: 50%; vertical-align: -1px; background: none; }
+      .chf-legend .faint { color: #6b6b6b; }
+      .chf-legend i.dash { width: 12px; height: 0; background: none; border-top: 2px dashed; vertical-align: 3px; }
+      .chf-pane canvas { flex: 1 1 0; min-height: 0; width: 100%; display: block; }
+      #chf-tip { position: fixed; z-index: 20; pointer-events: none; background: #262626; border: 1px solid #555555;
+                 border-radius: 4px; padding: 6px 9px; line-height: 1.5; white-space: nowrap; color: #ededed;
+                 font-variant-numeric: tabular-nums; }
+      #chf-tip[hidden] { display: none; }
+      #chf-tip .k { color: #9e9e9e; display: inline-block; min-width: 10ch; }
+      #ch-pos .pos { color: #00ffc2; }
+      #ch-pos .neg { color: #ff6b6b; }
     </style>
     <script defer src="panel-static/lightweight-charts/lightweight-charts.standalone.production.js"></script>
-    <script defer src="panel-static/panel_chart.js"></script>
+    <script defer src="panel-static/panel_chart.js?v={{ chart_v }}"></script>
+    <script defer src="panel-static/panel_feed.js?v={{ chart_v }}"></script>
     <script>
       // keys that belong to the BROWSER, not the TUI: the terminal (xterm.js)
       // takes every key and cancels its default, so F11 never reached the
@@ -176,7 +254,24 @@
         <span id="ch-tools"></span>
         <span id="ch-status"></span>
       </div>
+      <div id="ch-feed">
+        <div id="chf-head">
+          <span class="ch-seg" id="chf-window" title="window"></span>
+          <label><input type="checkbox" id="chf-trades"> show trades</label>
+          <span id="chf-status"></span>
+        </div>
+        <div class="chf-pane" id="chf-p1"><span class="t">market vs fair value</span>
+          <div class="chf-legend" id="chf-legend"></div><canvas id="chf-price"></canvas></div>
+        <div class="chf-pane" id="chf-p2"><span class="t">premium vs fair value (bps): market / fair − 1</span>
+          <div class="chf-legend" id="chf-legend2"></div><canvas id="chf-prem"></canvas></div>
+      </div>
+      <div id="chf-tip" hidden></div>
       <div id="ch-price"><div id="ch-legend" class="ch-legend"></div></div>
+      <div id="ch-pos"><div id="ch-pos-head"></div><table id="ch-pos-table"></table>
+        <div class="sec-head" id="ch-vwap-head"></div><table id="ch-vwap-table"></table>
+        <div class="sec-head" id="ch-ord-head"></div><table id="ch-ord-table"></table>
+        <div class="sec-head" id="ch-fill-head"></div><table id="ch-fill-table"></table>
+      </div>
       <div id="ch-pnl-box">
         <div id="ch-pnl-legend" class="ch-legend"></div>
         <div id="ch-pnl"></div>

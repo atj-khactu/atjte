@@ -1198,7 +1198,8 @@ def _reject_kind(text: str) -> str:
 #: the gateways that are not Kraken FIX: venue -> its config module
 #: (cTrader and EXANTE first: the others take any folder PATH holding a
 #: gateway.json as theirs; these two check its venue)
-_OTHER_VENUES = {"ctrader": "atjte.gateways.ctrader.config",
+_OTHER_VENUES = {"atjfeed": "atjte.gateways.atjfeed.config",
+                 "ctrader": "atjte.gateways.ctrader.config",
                  "exante": "atjte.gateways.exante.config",
                  "hyperliquid": "atjte.gateways.hyperliquid.config",
                  "lighter": "atjte.gateways.lighter.config",
@@ -1280,6 +1281,9 @@ def main(argv=None) -> int:
     if other == "databento":
         from atjte.gateways.databento.daemon import main as db_main
         return db_main(args_in)
+    if other == "atjfeed":
+        from atjte.gateways.atjfeed.daemon import main as feed_main
+        return feed_main(args_in)
     if other == "sim":
         from atjte.gateways.sim.daemon import main as sim_main
         return sim_main([a for a in args_in if a not in ("--venue", "sim", "--venue=sim")])

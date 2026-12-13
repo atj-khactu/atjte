@@ -5,3 +5,12 @@
 # Python bytecode
 __pycache__/
 *.py[cod]
+
+# Private research scratch area: never commit.
+/research/
+
+# Deployment keys and server settings: never commit.
+/deployments/
+
+# IDE settings (PyCharm): per machine
+/.idea/

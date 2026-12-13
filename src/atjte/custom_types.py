@@ -224,6 +224,8 @@ class Manifest:
     min_acp_version: str = ""
     metadata: Metadata = field(default_factory=Metadata)
     raw: dict = field(default_factory=dict)
+    #: its own tabs under the price chart (:mod:`atjte.strategy_tabs`)
+    tabs: list = field(default_factory=list)
 
     @property
     def engine(self) -> str:
@@ -462,6 +464,11 @@ def parse_manifest(raw: Any) -> Manifest:
                  min_atjte_version=str(raw.get("min_atjte_version") or ""),
                  min_acp_version=str(raw.get("min_acp_version") or ""),
                  metadata=parse_metadata(raw.get("metadata")), raw=raw)
+    from . import strategy_tabs
+    try:
+        m.tabs = strategy_tabs.parse(raw.get("tabs"))
+    except strategy_tabs.TabsError as e:
+        raise ManifestError(str(e)) from None
     if m.min_atjte_version:
         from . import __version__
         have = _version_tuple(__version__)
@@ -915,7 +922,7 @@ def new_package(parent: Path, name: str, base: str = "single_exchange", *, label
                     "category": "Exposure Settings"},
                    {"name": "MAX_DAILY_LOSS_USD", "label": "Daily loss limit",
                     "type": "number", "required": True, "min": 0,
-                    "category": "Maximum Loss Settings"}]}
+                    "category": "Risk Limits"}]}
     parse_manifest(manifest)                     # what it writes must load
     folder.mkdir(parents=True)
     (folder / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

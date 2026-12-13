@@ -86,6 +86,23 @@ class TestNormalizing(unittest.TestCase):
         self.assertAlmostEqual(m["pct"], 100 * 67596.52 / 72757.45)
         self.assertAlmostEqual(m["level"], 100 * 72757.45 / 67596.52)
 
+    def test_okx_states_the_whole_account_in_usd(self):
+        """Multi-currency margin: BTC and USDC together, in OKX's own USD
+        figures (totalEq; adjEq and imr for the margin)."""
+        bal = {"total": {"USDC": 10.81, "BTC": 0.0211633},
+               "info": {"data": [{"totalEq": "999.05", "adjEq": "985.2", "imr": "3.93"}]}}
+        eq = A.venue_equity(bal)
+        self.assertEqual(eq["currency"], "USD")
+        self.assertAlmostEqual(eq["equity"], 999.05)
+        self.assertAlmostEqual(eq["margin"]["used"], 3.93)
+        self.assertAlmostEqual(eq["margin"]["free"], 985.2 - 3.93)
+        # single-currency mode: no adjEq / imr — the equity alone
+        eq = A.venue_equity({"info": {"data": [{"totalEq": "500", "adjEq": "", "imr": ""}]}})
+        self.assertAlmostEqual(eq["equity"], 500.0)
+        self.assertIsNone(eq["margin"])
+        self.assertIsNone(A.venue_equity({"total": {"USDC": 1.0}}))      # another venue
+        self.assertIsNone(A.venue_equity({"info": {"data": [{"totalEq": ""}]}}))
+
     def test_margin_fills_in_the_missing_side_and_survives_nothing(self):
         m = A.margin_of(A.balances_of({"total": {"USDC": 100.0},
                                        "free": {"USDC": 40.0}}))

@@ -136,8 +136,13 @@ def ccxt_account(read: Callable[[str, dict], Any], *,
                  "errors": {}, "scope": {}}
 
     try:
-        out["balances"] = balances_of(read("fetch_balance", args("fetch_balance", None)))
+        raw = read("fetch_balance", args("fetch_balance", None))
+        out["balances"] = balances_of(raw)
         out["margin"] = margin_of(out["balances"])
+        eq = venue_equity(raw)
+        if eq is not None:                    # the venue's own whole-account figures
+            out["equity"], out["equity_ccy"] = eq["equity"], eq["currency"]
+            out["margin"] = eq["margin"] or out["margin"]
     except Exception as e:                                  # noqa: BLE001
         out["errors"]["balances"] = _err(e)
 
@@ -214,6 +219,31 @@ def positional_args(what: str, symbol: Optional[str]) -> dict:
     if symbol and what == "fetch_open_orders":
         return {"a": [symbol]}
     return {}
+
+
+def venue_equity(bal: Optional[dict]) -> Optional[dict]:
+    """The account's equity as the VENUE states it across every currency,
+    where it does: OKX's account balance carries ``totalEq`` (USD, all
+    currencies at their USD value, unrealized PnL included) and, in the
+    multi-currency / portfolio margin modes, ``adjEq`` (the collateral after
+    discounts) and ``imr`` (the initial margin in use). Without it a balance
+    of several coins has no one total (``margin_of`` sees one row only).
+    None: the venue states no such figure."""
+    info = bal.get("info") if isinstance(bal, dict) else None
+    data = info.get("data") if isinstance(info, dict) else None
+    d = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else None
+    if d is None or _num(d.get("totalEq")) is None:
+        return None
+    total = _num(d.get("totalEq"))
+    adj = _num(d.get("adjEq"))
+    used = _num(d.get("imr"))
+    base = adj if adj is not None else total
+    margin = None
+    if used is not None:
+        margin = {"currency": "USD", "used": used, "free": base - used, "total": base,
+                  "level": (base / used * 100.0) if used else None,
+                  "pct": (used / base * 100.0) if base else None}
+    return {"currency": "USD", "equity": total, "margin": margin}
 
 
 def margin_of(balances: Optional[list]) -> Optional[dict]:

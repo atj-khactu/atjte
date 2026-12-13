@@ -14,7 +14,10 @@ the platform connection and leases it to the bots over a loopback socket:
 - :mod:`atjte.gateways.mt5` — one MetaTrader 5 terminal;
 - :mod:`atjte.gateways.ctrader` — one cTrader account (the hedge, like MT5);
 - :mod:`atjte.gateways.databento` — market DATA from Databento (historical
-  and live bars, for the Spread History page); it trades nothing.
+  and live bars, for the Spread History page); it trades nothing;
+- :mod:`atjte.gateways.atjfeed` — market DATA: the ATJ Feed, a volume-weighted
+  spot mid per coin across the largest venues' public websockets (a bot's
+  fair value); it trades nothing.
 
 The bot side of each is a connector in :mod:`atjte.clients.gateway`.
 
@@ -31,7 +34,7 @@ from pathlib import Path
 
 #: the gateway kinds, = the folder names under ``gateways/`` and ``templates/``
 KINDS = ("fix", "hyperliquid", "lighter", "ccxt", "ibkr", "mt5", "ctrader", "databento",
-         "exante")
+         "exante", "atjfeed")
 
 #: overrides where the instances live (tests, a standalone gateway host)
 ENV_DIR = "ATJTE_GATEWAYS_DIR"

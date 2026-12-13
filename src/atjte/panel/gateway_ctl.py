@@ -253,6 +253,21 @@ KINDS: dict[str, Kind] = {k.id: k for k in (
         Field("api_password", "Passphrase", "key", "secret",
               hint="only where the exchange has one (OKX)"),
     )),
+    Kind("atjfeed", "ATJ Feed (aggregated spot data)", "atjfeed_gateway_token", 5680, (
+        Field("bases", "Coins", "json", "list", default=("BTC",),
+              hint="comma-separated: BTC, ETH, SOL, XRP, BNB, DOGE (BTC = BTC/USD, BTC/USDC, "
+                   "BTC/USDT)"),
+        Field("venues", "Venues", "json", "list",
+              default=("binance", "okx", "bybit", "coinbase", "bitget", "kraken", "gate",
+                       "htx", "hyperliquid"),
+              hint="the spot venues aggregated (public data, no key); empty = every one"),
+        Field("min_vol_usd", "Min 24 h volume (USD)", "json", "number", default=500000,
+              hint="a market with less 24 h notional is left out"),
+        Field("outlier_bps", "Outlier (bps)", "json", "number", default=100,
+              hint="a market this far from the others' median is left out"),
+        Field("stale_s", "Stale after (s)", "json", "number", default=30),
+        Field("hz", "Quotes per second", "json", "number", default=20),
+    )),
     Kind("ctrader", "cTrader", "ct_gateway_token", 5625, (
         Field("network", "Account", "json", "select", options=("demo", "live"),
               default="demo"),

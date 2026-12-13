@@ -30,7 +30,7 @@ from textual import events, on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
-from textual.widgets import Input, Select, Static
+from textual.widgets import Button, Input, Select, Static
 
 from . import data, edit
 from .pickers import DROPDOWN_MIN, FilterSelect, Picker, dropdown_width
@@ -58,14 +58,60 @@ SettingsForm {{ height: 1fr; }}
 .sf-row Select > SelectCurrent {{ background: #262626; }}
 .sf-row Select:focus > SelectCurrent {{ background: #11463a; }}
 .sf-row Select.-pending > SelectCurrent {{ color: {AMBER}; text-style: bold; }}
-.sf-row FilterSelect > Input {{ background: #262626; }}
-.sf-row FilterSelect > Input:focus {{ background: #11463a; }}
+.sf-row FilterSelect Input {{ background: #262626; }}
+.sf-row FilterSelect Input:focus {{ background: #11463a; }}
 .sf-row FilterSelect.-pending > Input {{ color: {AMBER}; text-style: bold; }}
 .sf-row FilterSelect.-invalid > Input {{ background: #4a1f1f; color: #ffd6d6; }}
 .sf-row .sf-hint {{ width: 1fr; color: {AMBER}; }}
+.sf-row .sf-usd {{ width: 1fr; color: #9e9e9e; padding: 0 0 0 2; }}
+.sf-delete {{ margin: 2 0 1 0; }}
+.sf-confirm {{ height: auto; margin: 0 0 1 0; }}
+.sf-confirm .sf-ask {{ width: 1fr; color: {RED}; text-style: bold; }}
+.sf-confirm Button {{ margin: 0 0 0 1; }}
+.sf-confirm Button.-danger {{ background: #6b1f1f; color: #ffd6d6; }}
+.sf-confirm Button.-danger:focus {{ background: #a33a3a; color: #ffffff; }}
+.sf-delete .sf-hint {{ color: #6f6f6f; }}
 
 """
 
+
+def usd_note(name: str, value: Any, price: Optional[float], unit: str,
+             order_units: Optional[float] = None) -> Optional[str]:
+    """The rough USD figure shown after a setting's box, by its name: bps of
+    the price (``*_BPS``: per one unit, and per order for a spread), a
+    skew per unit held (``*_BPS_PER_UNIT``), or a size (``*_UNITS``).
+    None for any other setting, or no price; ``—`` for a value that is not
+    a number."""
+    n = name.upper()
+    kind = ("skew" if n.endswith("_BPS_PER_UNIT") else "bps" if n.endswith("_BPS")
+            else "units" if n.endswith("_UNITS") else None)
+    if kind is None or not price or value is None or str(value).strip() in ("", "None"):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "≈ —"
+    unit = unit or "unit"
+    if kind == "units":
+        return f"≈ ${money(v * price)}"
+    usd = v / 1e4 * price
+    if kind == "skew":
+        return f"≈ ${money(usd)} off the fair value per {unit} held"
+    out = f"≈ ${money(usd)} per {unit}"
+    if ("SPREAD" in n or n in ("ENTRY_BPS", "EXIT_BPS")) and order_units:
+        out += f" · ${money(usd * order_units)} per {order_units:g} {unit} order"
+    return out
+
+
+def money(v: float) -> str:
+    """A rough dollar figure: 24,012 · 24.01 · 0.024 (− for a negative)."""
+    a = abs(v)
+    s = f"{a:,.0f}" if a >= 1000 else f"{a:,.2f}" if a >= 1 else f"{a:.3g}"
+    return ("−" if v < 0 else "") + s
+
+
+#: the setting whose value sizes an order (the spread's per-order figure)
+ORDER_SIZE = "ORDER_SIZE_UNITS"
 
 #: a form's boxes: at most this wide (a longer value scrolls in its box)
 FIELD_MAX = 40
@@ -119,6 +165,8 @@ class SettingsForm(Vertical):
         self._sym_rk: Optional[str] = None
         self._sym_value: Optional[str] = None
         self._width = DROPDOWN_MIN
+        #: (price of one unit, where from) for the rough USD figures
+        self.price: Optional[tuple] = None
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="sf-rows")
@@ -133,10 +181,12 @@ class SettingsForm(Vertical):
         self.settings, self.invalid, self.strategy = {}, {}, None
         self.query_one("#sf-rows").remove_children()
 
-    def load(self, s: data.Strategy, sections: list, pending: dict, force: bool = False) -> None:
+    def load(self, s: data.Strategy, sections: list, pending: dict, force: bool = False,
+             price: Optional[tuple] = None) -> None:
         """Show *s*'s settings. The rows are built again only for another
         strategy, another set of settings, or *force*; otherwise a box the
         user is not editing takes the saved value as the files say now."""
+        self.price = tuple(price) if price else None
         sig = (s.key, tuple((cat, x.name) for cat, items in sections for x in items))
         fresh = {f"{cat}:{x.name}": x for cat, items in sections for x in items}
         if force or sig != self._signature:
@@ -152,6 +202,7 @@ class SettingsForm(Vertical):
                 if w is focused or w.has_focus_within:
                     continue
                 self._set_widget(w, st)
+        self._usd_notes()
 
     def _build(self, s, sections, pending, sig) -> None:
         self._signature = sig
@@ -175,12 +226,21 @@ class SettingsForm(Vertical):
                 name = Static(st.name, classes="sf-name", id=self._wid(rk) + "-name")
                 ed = self._editor(rk, st, pending.get(rk))
                 editors.append(ed)
-                rows.append(Horizontal(name, ed, classes="sf-row"))
+                row = [name, ed]
+                if usd_note(st.name, 1, 1.0, "") is not None and st.editable:
+                    row.append(Static("", classes="sf-usd", id=self._wid(rk) + "-usd"))
+                rows.append(Horizontal(*row, classes="sf-row"))
         # every box of the form one width: what its widest value needs
         width = self._width = field_width(editors)
         for ed in editors:
             if isinstance(ed, (Input, Select, FilterSelect)):
                 ed.styles.width = width
+        # last, at the bottom of the page: delete the strategy (to archive/)
+        delete = Button("Delete strategy", id="bot-delete", compact=True, classes="-danger")
+        delete.disabled = getattr(self.app, "_delete_disabled", True)
+        rows.append(Horizontal(Static("moved to archive/, nothing erased; its bot must be "
+                                      "stopped", classes="ctl-spacer sf-hint"),
+                               delete, classes="ctl sf-delete"))
         box = self.query_one("#sf-rows", VerticalScroll)
         self._loading = True
         box.remove_children()
@@ -189,6 +249,7 @@ class SettingsForm(Vertical):
 
     def _loaded(self, pending: dict) -> None:
         self._loading = False
+        self._usd_notes()
         for rk in pending:
             self._mark(rk, "pending")
 
@@ -200,6 +261,15 @@ class SettingsForm(Vertical):
         value = staged[1] if staged else st.value
         if st.kind == "symbol":
             return self._symbol_editor(rk, st, value, self._gw)
+        markets = (st.options or {}).get("markets") if st.kind == "input" else None
+        if markets is not None:                    # another market: the gateway's to pick
+            opts = [(x, x) for x in markets]
+            if value and value not in markets:
+                opts.insert(0, (str(value), value))
+            w = FilterSelect(opts, value, id=wid,
+                             placeholder=f"type to filter {len(markets)} markets")
+            w.width_needed = max((len(x) for x in markets[:2000]), default=0) + 4
+            return w
         opts = choices(st)
         if opts is not None:                       # every choice: a drop-down
             opts = [(lbl, NONE if v is None else v) for lbl, v in opts]
@@ -216,6 +286,34 @@ class SettingsForm(Vertical):
         w.set_class(st.inherited and staged is None, "-default")
         w.width_needed = len(text) + 4            # the text, a cursor, a column either side
         return w
+
+    def _shown(self, rk: str):
+        """What a row's box holds now (typed, unsaved included)."""
+        try:
+            w = self._field(rk)
+        except Exception:                                    # noqa: BLE001
+            return None
+        return w.value if isinstance(w, Input) else self.settings[rk].value
+
+    def _usd_notes(self) -> None:
+        """Every row's rough USD figure, from the boxes as they read now."""
+        if self.strategy is None:
+            return
+        px, src = self.price if self.price else (None, "")
+        unit = self.strategy.unit_label or ""
+        order = None
+        for rk, st in self.settings.items():
+            if st.name.upper() == ORDER_SIZE:
+                try:
+                    order = float(self._shown(rk))
+                except (TypeError, ValueError):
+                    order = None
+        for rk, st in self.settings.items():
+            for w in self.query(f"#{self._wid(rk)}-usd").results(Static):
+                note = usd_note(st.name, self._shown(rk), px, unit, order)
+                w.update(note or "")
+                w.tooltip = f"at {money(px)} ({src}), the quote taken as USD" if px else (
+                    "no price yet: start the bot, or the ATJ Feed gateway")
 
     # ── the symbol: one of the shown gateway's markets ──────────────────────
     def _markets(self, gw: Optional[str]):
@@ -353,6 +451,16 @@ class SettingsForm(Vertical):
                 why = None
         except ValueError as e:
             why, value = str(e), None
+        if st.kind == "live":
+            if not why and value is True and not same(value, st.value):
+                # going LIVE: "are you sure?" next to the input; the change
+                # counts only once confirmed there
+                self.invalid.pop(rk, None)
+                self._mark(rk, None)
+                self.post_message(self.Changed(rk, st, None, cleared=True))
+                self.call_later(self._ask_live, rk)
+                return
+            self.call_later(self._drop_live_ask)
         if why:
             self.invalid[rk] = why
             self._mark(rk, "invalid")
@@ -364,6 +472,44 @@ class SettingsForm(Vertical):
             self.post_message(self.Changed(rk, st, value, cleared=cleared))
         if st.kind == "gateway" and not why:
             self._gateway_moved(value)
+
+    # ── going LIVE: confirmed next to the input ─────────────────────────────
+    async def _ask_live(self, rk: str) -> None:
+        await self._drop_live_ask()
+        try:
+            row = self._field(rk).parent
+        except Exception:                                    # noqa: BLE001 (rebuilt)
+            return
+        market = self.strategy.market if self.strategy is not None else "its market"
+        self._live_rk = rk
+        ask = Horizontal(
+            Static(f"Are you sure? At its next start the bot sends REAL orders to {market} "
+                   f"with the account's money.", classes="sf-ask"),
+            Button("Yes, go LIVE", id="sf-live-yes", compact=True, classes="-danger"),
+            Button("No", id="sf-live-no", compact=True),
+            classes="sf-confirm", id="sf-live-confirm")
+        await row.parent.mount(ask, after=row)
+        ask.scroll_visible()
+
+    async def _drop_live_ask(self) -> None:
+        for w in self.query("#sf-live-confirm"):
+            await w.remove()
+
+    @on(Button.Pressed, "#sf-live-yes, #sf-live-no")
+    async def _live_answer(self, event: Button.Pressed) -> None:
+        event.stop()
+        rk = getattr(self, "_live_rk", None)
+        await self._drop_live_ask()
+        st = self.settings.get(rk or "")
+        if st is None:
+            return
+        if event.button.id == "sf-live-yes":
+            self._mark(rk, "pending")
+            self.post_message(self.Changed(rk, st, True, cleared=False))
+            return
+        self._set_widget(self._field(rk), st)              # No: back to the saved value
+        self._mark(rk, None)
+        self.post_message(self.Changed(rk, st, None, cleared=True))
 
     @on(Picker.Changed)
     def _picked(self, event: Picker.Changed) -> None:
@@ -377,6 +523,7 @@ class SettingsForm(Vertical):
         event.stop()
         if not self._loading:
             self._check(event.control)
+            self._usd_notes()
 
     @on(Input.Submitted)
     def _submitted(self, event: Input.Submitted) -> None:
@@ -407,6 +554,8 @@ class SettingsForm(Vertical):
             return
         if st.kind == "symbol":
             self._sym_value = st.value
+        if st.kind == "live":
+            self.call_later(self._drop_live_ask)
         self._set_widget(self._field(rk), st)
         self._mark(rk, None)
         self.post_message(self.Changed(rk, st, None, cleared=True))

@@ -49,6 +49,8 @@ import queue
 import threading
 import time
 import traceback
+from dataclasses import dataclass
+from dataclasses import replace as _replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -67,7 +69,8 @@ from atjte.clients.base import OrderSide
 from atjte.instance_lock import InstanceLock as _InstanceLock
 
 from . import base_settings as _base
-from .logic import DayBook, Live, Quote, check_quote, clamp, diff, limit_reasons, marketable
+from .logic import (DayBook, Live, Quote, check_quote, clamp, day_totals, diff, limit_reasons,
+                    marketable)
 
 STRATEGY_DIR = Path(_settings.__file__).resolve().parent
 PROJECT_DIR = STRATEGY_DIR.parent.parent
@@ -122,9 +125,23 @@ MAX_SHORT_UNITS = _cfg("MAX_SHORT_UNITS")
 if MAX_SHORT_UNITS is None:
     MAX_SHORT_UNITS = MAX_POSITION_UNITS
 MAX_DAILY_LOSS_USD = _cfg("MAX_DAILY_LOSS_USD")
+REQUIRE_DAILY_LOSS_LIMIT = bool(_cfg("REQUIRE_DAILY_LOSS_LIMIT"))
+REQUIRE_POSITION_CAP = bool(_cfg("REQUIRE_POSITION_CAP"))
 MAX_DAILY_VOLUME_USD = _cfg("MAX_DAILY_VOLUME_USD")
-QUOTE_INTERVAL_S = float(_cfg("QUOTE_INTERVAL_S"))
+DAILY_VOLUME_ACTION = str(_cfg("DAILY_VOLUME_ACTION") or "close_only").lower()
+if DAILY_VOLUME_ACTION not in ("close_only", "stop"):
+    raise RuntimeError(f"DAILY_VOLUME_ACTION {DAILY_VOLUME_ACTION!r}: 'close_only' or 'stop'")
+# the longest wait for a websocket event; a pass the clock starts only polls
+# (stop signal, fills, position, gate, heartbeat) and only CANCELS: orders are
+# placed and amended on events. QUOTE_INTERVAL_S: its old name, still read
+_files = (_settings, _project)
+_old_interval = next((m.QUOTE_INTERVAL_S for m in _files if hasattr(m, "QUOTE_INTERVAL_S")), None)
+if _old_interval is not None and not any(hasattr(m, "POLL_INTERVAL_S") for m in _files):
+    POLL_INTERVAL_S = float(_old_interval)
+else:
+    POLL_INTERVAL_S = float(_cfg("POLL_INTERVAL_S"))
 REQUOTE_MIN_MOVE = float(_cfg("REQUOTE_MIN_MOVE") or 0.0)
+REQUOTE_MIN_MOVE_BPS = float(_cfg("REQUOTE_MIN_MOVE_BPS") or 0.0)
 ORDER_OPS_PER_S = float(_cfg("ORDER_OPS_PER_S") or 2.0)
 VENUE_TICKER_STALE_S = float(_cfg("VENUE_TICKER_STALE_S"))
 POSITION_READ_S = float(_cfg("POSITION_READ_S"))
@@ -139,6 +156,13 @@ ENGINE_OVERRIDES = sorted(n for n in ENGINE_SETTING_NAMES if hasattr(_settings, 
 
 STATE_FILE = STRATEGY_DIR / "bot_state.json"
 BOOK_FILE = STRATEGY_DIR / "position_state.json"
+#: the strategy's figures over time, for its own tabs' line panels
+#: (:mod:`atjte.strategy_tabs`): one row every HISTORY_S, trimmed past HISTORY_MAX_BYTES
+HISTORY_NAME = "state_history.jsonl"
+HISTORY_S = 60.0
+HISTORY_MAX_BYTES = 4_000_000
+#: what a strategy keeps across restarts (:meth:`SingleExchangeEngine.remember`)
+MEMORY_FILE = STRATEGY_DIR / "strategy_memory.json"
 STOP_FILE = Path(os.environ.get("ATJ_STOP_FILE") or (STRATEGY_DIR / "stop.signal"))
 PANEL_HEARTBEAT_FILE = (Path(os.environ["ATJ_PANEL_HEARTBEAT"])
                         if os.environ.get("ATJ_PANEL_HEARTBEAT") else None)
@@ -146,8 +170,130 @@ PANEL_HEARTBEAT_FILE = (Path(os.environ["ATJ_PANEL_HEARTBEAT"])
 FILL_REPLAY_GRACE_S = 5.0
 #: an order the venue no longer lists, placed longer ago than this, is gone
 GONE_AFTER_S = 5.0
+#: an order the venue no longer knows (filled or cancelled) is dropped, and its
+#: key is not placed again for this long: a fill, if it filled, comes on the
+#: stream first (2026-12-13, Kraken: a post-only amend refused, the order gone,
+#: and the bot amended and cancelled it ten times over — "Unknown order" — until
+#: MAX_ORDER_ERRORS_IN_A_ROW stopped it)
+GONE_HOLD_S = 2.0
+
+
+def venue_times(res) -> dict:
+    """The venue's own timing from an order reply, where it gives one
+    (Kraken ws v2: ``time_in`` / ``time_out``, ISO, microseconds — kept in
+    the order's ``info`` by the feed). ``venue_ms``: from its engine taking
+    the order to its answer; ``venue_in``: when it took it (epoch s)."""
+    if not isinstance(res, dict):
+        return {}
+    src = res.get("info") if isinstance(res.get("info"), dict) else {}
+    if not src.get("time_in"):
+        src = res
+    try:
+        t_in = datetime.fromisoformat(str(src["time_in"]).replace("Z", "+00:00"))
+        t_out = datetime.fromisoformat(str(src["time_out"]).replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError):
+        return {}
+    return {"venue_ms": round((t_out - t_in).total_seconds() * 1000, 2),
+            "venue_in": round(t_in.timestamp(), 6)}
+
+
+def order_gone(e: BaseException) -> bool:
+    """The venue says it has no such order (CCXT OrderNotFound, or its text)."""
+    names = {c.__name__ for c in type(e).__mro__}
+    return "OrderNotFound" in names or "unknown order" in str(e).lower()
 #: market-order venues: a refused order's key is not fired again for this long
 MARKET_REFUSED_HOLD_S = 30.0
+#: an IOC order's fill awaited this long at most; then the position is read
+#: back from the venue (what it holds is what filled) and the market is free
+IOC_CONFIRM_S = 10.0
+#: an IOC the venue refused is not sent again for this long (the strategy's
+#: next cycle may send it again after that)
+IOC_REFUSED_HOLD_S = 1.0
+#: immediate orders (IOC, market) the venue REFUSED in a row, any market:
+#: then trading is disabled until a restart (an order the venue takes, filled
+#: or not, starts the count again; one the volume check holds back is not a
+#: refusal)
+MAX_REFUSED_IN_A_ROW = 3
+#: a daily-loss breach halts the day only once the venue's own position read
+#: confirms it and it has held this long (s): right after a fill the booked
+#: position can lag the account by a whole order, and a mark-to-market of that
+#: gap is a phantom loss (2026-12-12: −48.76 recorded for a ~−0.71 day). While
+#: it is being confirmed, entries are held back (close-only), nothing is saved.
+LOSS_CONFIRM_S = float(_cfg("LOSS_CONFIRM_S") or 5.0)
+#: order operations that FAILED in a row, any kind (place, amend, IOC, market;
+#: any market): then the bot stops, pulling its orders (0 = never). An order
+#: the venue takes starts the count again.
+MAX_ORDER_ERRORS_IN_A_ROW = int(float(_cfg("MAX_ORDER_ERRORS_IN_A_ROW") or 0))
+#: an amend is sent on a worker thread and the loop goes on: one per order in
+#: flight, its reply applied on the loop thread (_drain_amends). A price that
+#: moves meanwhile goes out once the reply is in — the latest one, no queue.
+#: (2026-12-13, Kraken from London: each amend waited ~75 ms for its reply,
+#: and a second order waited behind the first.)
+AMEND_NONBLOCKING = bool(_cfg("AMEND_NONBLOCKING"))
+
+
+class IocTracker:
+    """One market's immediate-or-cancel orders (``Quote.ioc``): one at a
+    time. After one is sent the market is IN FLIGHT until its fill moves the
+    position (the fills stream) — or IOC_CONFIRM_S passes, when the position
+    is read back from the venue (a partial fill, nothing filled) — so a
+    strategy re-planning every turn never sends the same order twice."""
+
+    def __init__(self) -> None:
+        self.flight: Optional[dict] = None
+        self.held: dict[str, float] = {}
+
+    def busy(self, pos: float, now: float, reread) -> bool:
+        f = self.flight
+        if f is None:
+            return False
+        moved = (pos - f["pos"]) * (1 if f["side"] == "buy" else -1)
+        if moved >= f["units"] * 0.999 - 1e-12:
+            self.flight = None
+            return False
+        if now - f["t"] >= IOC_CONFIRM_S:
+            reread()                      # what the venue holds is what filled
+            self.flight = None
+            return False
+        return True
+
+    def send(self, eng, venue, q: Quote, pos: float, leg: str = "") -> None:
+        now = time.time()
+        if self.held.get(q.key, 0.0) > now:
+            return
+        where = f"leg {leg}: " if leg else ""
+        if getattr(eng, "trading_disabled", None) or getattr(eng, "volume_stop", None):
+            return                       # disabled this very turn (another market)
+        blocked = eng.volume_blocks(q, q.size * q.price)     # before it is sent
+        if blocked:
+            eng.log_once(f"ioc_volume:{leg}:{q.key}", f"{where}IOC {q.key} {q.side} {q.size:g}@"
+                                                      f"{q.price:g} NOT SENT: {blocked}")
+            eng._event("ioc", leg=leg, key=q.key, side=q.side, price=q.price, amount=q.size,
+                       result="blocked", msg=blocked[:300])
+            return
+        eng._last_msgs.pop(f"ioc_volume:{leg}:{q.key}", None)
+        t0 = time.perf_counter()
+        try:
+            o = venue.place_ioc(q.side, q.size, q.price, reduce_only=(q.purpose == "exit"))
+        except Exception as e:                               # noqa: BLE001
+            eng.counters["rejected"] += 1
+            self.held[q.key] = now + IOC_REFUSED_HOLD_S
+            eng.log_once(f"ioc:{leg}:{q.key}", f"{where}IOC {q.key} {q.side} {q.size:g}@"
+                                               f"{q.price:g} refused: {e}")
+            eng._event("ioc", leg=leg, key=q.key, side=q.side, price=q.price, amount=q.size,
+                       result="failed", msg=str(e)[:300])
+            eng.order_refused(f"{where}IOC {q.key} {q.side}: {e}")
+            return
+        eng._last_msgs.pop(f"ioc:{leg}:{q.key}", None)
+        eng.order_taken()
+        eng.counters["placed"] += 1
+        self.flight = {"side": q.side, "units": q.size, "pos": pos, "t": now, "key": q.key,
+                       "notional": q.size * q.price}
+        _log(f"{where}IOC {q.key}: {q.side} {q.size:g} {venue.symbol} at {q.price:g} or "
+             f"better")
+        eng._event("ioc", leg=leg, key=q.key, side=q.side, price=q.price, amount=q.size,
+                   order_id=str(getattr(o, "order_id", "") or ""), result="ok",
+                   ms=round((time.perf_counter() - t0) * 1000, 1))
 #: ...and after a fill the venue's position is not read back for this long
 #: (the fill is booked from the order's answer; a read before the broker
 #: lists the ticket would undo it and fire the order twice)
@@ -183,8 +329,512 @@ def _atomic_write(path: Path, obj: Any) -> None:
     os.replace(tmp, path)
 
 
+class _TimedEvent(threading.Event):
+    """The loop's wake-up: remembers when it was FIRST set since the last
+    clear — the moment a price or a fill asked for a pass. An order op's
+    ``wake_ms`` in orders.jsonl is measured from it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.set_t = 0.0
+
+    def set(self) -> None:
+        if not self.is_set():
+            self.set_t = time.time()
+        super().set()
+
+
+class AccountReads:
+    """The venue's position and open orders, read on a thread of their own
+    every POSITION_READ_S, so the quoting loop never waits on a REST read
+    (2026-12-13, Kraken: a read could hold an amend up to ~1 s — CCXT
+    throttles REST to one call a second).
+
+    The loop TAKES the latest result (``take_position`` / ``take_orders``):
+    ``(t0, t1, value)``, ``t0`` when the read was sent, so the engine can
+    drop a result older than its own last action. ``lock`` is held around
+    ``venue.read_position`` — the engine's own forced reads take it too."""
+
+    def __init__(self, venue, every_s: float, orders: bool,
+                 lock: Optional[threading.Lock] = None, clock=time.time) -> None:
+        self.venue, self.every_s, self.orders_on = venue, float(every_s), orders
+        self.lock = lock or threading.Lock()
+        self._clock = clock
+        self._mu = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._pos = self._orders = None
+        self._pos_err = self._orders_err = None
+        self.counters = {"position_reads": 0, "orders_reads": 0, "errors": 0}
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="account-reads", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 3.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.read_once()
+            self._stop.wait(self.every_s)
+
+    def read_once(self) -> None:
+        t0 = self._clock()
+        try:
+            with self.lock:
+                self.venue.read_position()
+                units = float(self.venue.position_units or 0.0)
+        except Exception as e:                               # noqa: BLE001
+            self.counters["errors"] += 1
+            with self._mu:
+                self._pos_err = str(e) or type(e).__name__
+        else:
+            self.counters["position_reads"] += 1
+            with self._mu:
+                self._pos, self._pos_err = (t0, self._clock(), units), None
+        if not self.orders_on():
+            return
+        t0 = self._clock()
+        try:
+            opens = list(self.venue.open_orders())
+        except Exception as e:                               # noqa: BLE001
+            self.counters["errors"] += 1
+            with self._mu:
+                self._orders_err = str(e) or type(e).__name__
+        else:
+            self.counters["orders_reads"] += 1
+            with self._mu:
+                self._orders, self._orders_err = (t0, self._clock(), opens), None
+
+    def take_position(self):
+        """``((t0, t1, units) or None, error or None)`` — each once."""
+        with self._mu:
+            out = (self._pos, self._pos_err)
+            self._pos = self._pos_err = None
+        return out
+
+    def take_orders(self):
+        """``((t0, t1, [Order]) or None, error or None)`` — each once."""
+        with self._mu:
+            out = (self._orders, self._orders_err)
+            self._orders = self._orders_err = None
+        return out
+
+
 class _StartupStopped(Exception):
     """A stop arrived while the bot was still starting."""
+
+
+@dataclass(frozen=True)
+class LegSpec:
+    """An EXTRA market a strategy trades through the SAME gateway as its own
+    (:meth:`SingleExchangeEngine.extra_legs`): ``symbol`` the CCXT symbol,
+    ``market_kind`` a guard like MARKET_KIND, the caps in base units (a LIVE
+    start needs both: 0 = never that side), ``base_inventory`` spot coin
+    that is not this leg's position."""
+    symbol: str
+    market_kind: str = "auto"
+    max_long: Optional[float] = None
+    max_short: Optional[float] = None
+    base_inventory: float = 0.0
+    unit_label: str = ""
+
+
+class _Leg:
+    """One extra market: its venue lease on the strategy's gateway, ticker and
+    fills stream, resting orders, position (read back from the venue like the
+    main market's), risk-day book and report folder
+    (``<strategy>/legs/<name>/report``: its fills apart, so each market's
+    realized PnL stays its own). Limit orders only. The engine drives it:
+    one gate for every market, one close-only, one order-op budget."""
+
+    def __init__(self, eng: "SingleExchangeEngine", name: str, spec: LegSpec) -> None:
+        self.eng, self.name, self.spec = eng, name, spec
+        self.symbol = spec.symbol
+        self.unit = spec.unit_label or UNIT_LABEL
+        self.venue = None
+        self.feed = None
+        self.reporter: Optional[_reporting.Reporter] = None
+        self.live: dict[str, Live] = {}
+        self.intended: list[Quote] = []
+        self.clamp_notes: list[str] = []
+        self.pos_units = 0.0
+        self._pos_read_t = 0.0
+        self._orders_read_t = 0.0
+        self.book = DayBook(day=_day())
+        self.ioc = IocTracker()
+
+    @property
+    def dir(self) -> Path:
+        return STRATEGY_DIR / "legs" / self.name
+
+    # ── market data ──────────────────────────────────────────────────────────
+    def ticker(self):
+        return self.feed.get_ticker() if self.feed is not None else None
+
+    def mid(self) -> Optional[float]:
+        t = self.ticker()
+        if t is None or not t.bid or not t.ask:
+            return None
+        return (float(t.bid) + float(t.ask)) / 2.0
+
+    def min_order_size(self) -> float:
+        return max(float(getattr(self.venue, "amount_min", 0.0) or 0.0), 1e-9)
+
+    # ── start ────────────────────────────────────────────────────────────────
+    def connect(self) -> None:
+        from atjte.engines.arb.venue import Venue
+        self.venue = Venue(EXCHANGE_ID, self.symbol, client_path=VENUE_CLIENT,
+                           client_options={**VENUE_CLIENT_OPTIONS,
+                                           **({"account": ACCOUNT} if ACCOUNT and
+                                              "account" not in VENUE_CLIENT_OPTIONS else {}),
+                                           "client_name": f"{PROJECT_DIR.name}_"
+                                                          f"{STRATEGY_DIR.name}_{self.name}",
+                                           "symbol": self.symbol, "log": _log},
+                           base_inventory=float(self.spec.base_inventory or 0.0))
+        try:
+            self.venue.client.stop_wait = self.eng._stop_reason
+        except AttributeError:
+            pass
+        self.venue.connect()
+        kind = str(self.spec.market_kind or "auto").lower()
+        if kind in ("spot", "swap") and self.venue.kind != kind:
+            raise RuntimeError(f"leg {self.name}: market_kind is {kind!r} but {self.symbol} "
+                               f"on {EXCHANGE_ID} is a {self.venue.kind!r} market")
+        if getattr(self.venue.client, "market_orders", False):
+            raise RuntimeError(f"leg {self.name}: {self.symbol} takes market orders only — "
+                               f"an extra leg rests limit orders")
+        _log(f"leg {self.name}: {self.venue.market_line()}")
+        self.reporter = _reporting.Reporter(
+            self.dir, {"strategy": self.eng.STRATEGY_KEY, "strategy_dir": STRATEGY_DIR.name,
+                       "project": PROJECT_DIR.name, "engine": "single", "leg": self.name,
+                       "exchange": EXCHANGE_ID, "symbol_venue": self.symbol,
+                       "symbol_mt5": None, "magic": None},
+            snapshot_interval_s=REPORT_SNAPSHOT_S, log=_log)
+        self.read_position(force=True)
+        self.reporter.seed_once(self.pos_units, getattr(self.venue, "entry_px", None),
+                                None, None)
+
+    def start_feed(self) -> None:
+        self.feed = self.venue.client.make_feed(
+            on_fill=lambda tr: self.eng._on_fill_push((self.name, tr)),
+            on_ticker=self.eng._wake.set)
+        self.feed.start()
+
+    def gate(self) -> Optional[str]:
+        f = self.feed
+        if f is None or f.get_ticker() is None:
+            return "no ticker yet"
+        if not f.public_ok:
+            return f"public stream down — {f.public_reason}"
+        if f.ticker_age_s > VENUE_TICKER_STALE_S:
+            return f"ticker unchanged for >{VENUE_TICKER_STALE_S:g}s (VENUE_TICKER_STALE_S)"
+        if getattr(f, "private_enabled", True) and not f.private_ok:
+            if LIVE_TRADING:
+                return f"fills stream down — {f.private_reason}"
+            # DRY RUN sends nothing and is filled by nothing: it quotes on
+            self.eng.log_once("dry_fills", f"fills stream down — {f.private_reason} (DRY RUN quotes "
+                                f"on: nothing is sent, so nothing can fill)")
+        if LIVE_TRADING and not self.venue.order_transport_ready:
+            return (f"order path ({self.venue.order_ops}) down — "
+                    f"{self.venue.order_transport_reason or 'no reason given'}")
+        return None
+
+    # ── reads ────────────────────────────────────────────────────────────────
+    def read_position(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and now - self._pos_read_t < POSITION_READ_S:
+            return
+        self._pos_read_t = now
+        try:
+            self.venue.read_position()
+        except Exception as e:                               # noqa: BLE001
+            self.eng.log_once(f"pos_read:{self.name}", f"leg {self.name}: position read "
+                                                       f"failed: {e}")
+            return
+        self.eng._last_msgs.pop(f"pos_read:{self.name}", None)
+        pos = float(self.venue.position_units or 0.0)
+        if abs(pos - self.pos_units) > 1e-9 and not force:
+            _log(f"leg {self.name}: position read {pos:g} {self.unit} (booked "
+                 f"{self.pos_units:g}) — the venue's figure kept")
+        self.pos_units = pos
+
+    def read_orders(self, now: float) -> None:
+        if not LIVE_TRADING or now - self._orders_read_t < POSITION_READ_S:
+            return
+        self._orders_read_t = now
+        try:
+            opens = {str(o.order_id) for o in self.venue.open_orders()}
+        except Exception as e:                               # noqa: BLE001
+            self.eng.log_once(f"orders_read:{self.name}", f"leg {self.name}: open-orders "
+                                                          f"read failed: {e}")
+            return
+        for key, lv in list(self.live.items()):
+            if lv.order_id not in opens and now - lv.placed_ts > GONE_AFTER_S:
+                self.live.pop(key, None)
+        self.cancel_strays()
+
+    def cancel_strays(self, at_start: bool = False) -> None:
+        try:
+            opens = self.venue.open_orders()
+        except Exception as e:                               # noqa: BLE001
+            _log(f"WARNING: leg {self.name}: could not list open orders: {e}")
+            return
+        ours = {lv.order_id for lv in self.live.values()}
+        for o in opens:
+            if str(o.order_id) in ours:
+                continue
+            _log(f"cancelling {'stray' if not at_start else 'leftover'} {self.symbol} order "
+                 f"{o.order_id} ({o.side.value} {o.remaining}@{o.price})")
+            try:
+                self.venue.cancel(o.order_id)
+            except Exception as e:                           # noqa: BLE001
+                _log(f"WARNING: cancel {o.order_id} failed: {e}")
+
+    # ── orders ───────────────────────────────────────────────────────────────
+    def plan(self, wanted: list[Quote], close_only: bool,
+             caps: Optional[tuple] = None) -> None:
+        """What should rest (rounded, clamped): :attr:`intended`."""
+        rounded = []
+        for q in wanted:
+            try:
+                price = float(self.venue.price_to_precision(q.price))
+                size = float(self.venue.amount_to_precision(q.size))
+            except Exception:                                # noqa: BLE001
+                price, size = q.price, q.size
+            rounded.append(_replace(q, price=price, size=size))
+        max_long, max_short = caps if caps is not None else (self.spec.max_long,
+                                                              self.spec.max_short)
+        self.caps = (max_long, max_short)
+        self.intended, self.clamp_notes = clamp(
+            rounded, self.pos_units, max_long=max_long,
+            max_short=max_short, close_only=close_only,
+            min_size=self.min_order_size())
+
+    def execute(self, polled: bool = False) -> bool:
+        """Turn what rests into :attr:`intended` (LIVE). False = the op budget
+        ran out this turn. *polled* (a pass the clock started, no event):
+        cancels only — nothing is placed or amended."""
+        iocs = [q for q in self.intended if q.ioc]
+        if iocs and not polled and not self.ioc.busy(self.pos_units, time.time(),
+                                      lambda: self.read_position(force=True)):
+            if not self.eng._op_ok():
+                return False
+            self.ioc.send(self.eng, self.venue, iocs[0], self.pos_units, self.name)
+        place, amend, cancel = diff([q for q in self.intended if not q.ioc], self.live,
+                                    price_tol=REQUOTE_MIN_MOVE,
+                                    price_tol_bps=REQUOTE_MIN_MOVE_BPS)
+        for lv in cancel:
+            if not self.eng._op_ok():
+                return False
+            self.cancel(lv, "not wanted")
+        if polled:
+            return True
+        for lv, q in amend:
+            if not self.eng._op_ok():
+                return False
+            self.amend(lv, q)
+        for q in place:
+            if self.eng.gone_held(f"{self.name}:{q.key}"):
+                continue
+            if not self.eng._op_ok():
+                return False
+            self.place(q)
+        return True
+
+    def place(self, q: Quote) -> None:
+        eng = self.eng
+        t0 = time.perf_counter()
+        try:
+            o = self.venue.place_limit(q.side, q.size, q.price, post_only=q.post_only,
+                                       reduce_only=(q.purpose == "exit"))
+        except Exception as e:                               # noqa: BLE001
+            eng.counters["rejected"] += 1
+            eng.log_once(f"place:{self.name}:{q.key}", f"leg {self.name}: place {q.key} "
+                                                       f"{q.side} {q.size:g}@{q.price:g} "
+                                                       f"refused: {e}")
+            eng._event("place", leg=self.name, key=q.key, side=q.side, price=q.price,
+                       amount=q.size, result="failed", msg=str(e)[:300])
+            eng.order_error(f"leg {self.name}: place {q.key}: {e}")
+            return
+        eng.order_ok()
+        eng.counters["placed"] += 1
+        eng._last_msgs.pop(f"place:{self.name}:{q.key}", None)
+        self.live[q.key] = Live(q.key, q.side, q.price, q.size, str(o.order_id), q.purpose,
+                                placed_ts=time.time())
+        eng._event("place", leg=self.name, key=q.key, side=q.side, price=q.price,
+                   amount=q.size, order_id=str(o.order_id), result="ok",
+                   ms=round((time.perf_counter() - t0) * 1000, 1))
+
+    def cancel(self, lv: Live, why: str) -> bool:
+        eng = self.eng
+        gone = False
+        try:
+            self.venue.cancel(lv.order_id)
+            ok = True
+        except Exception as e:                               # noqa: BLE001
+            ok = gone = order_gone(e)
+            if gone:
+                eng.hold_gone(f"{self.name}:{lv.key}")
+                eng.log_once(f"cancel:{self.name}:{lv.key}", f"leg {self.name}: cancel "
+                                                             f"{lv.key} ({lv.order_id}): "
+                                                             f"already gone — dropped")
+            else:
+                eng.counters["errors"] += 1
+                eng.log_once(f"cancel:{self.name}:{lv.key}", f"leg {self.name}: cancel "
+                                                             f"{lv.key} ({lv.order_id}) "
+                                                             f"failed: {e}")
+        if ok:
+            eng.counters["cancelled"] += 0 if gone else 1
+            self.live.pop(lv.key, None)
+        eng._event("cancel", leg=self.name, key=lv.key, side=lv.side, price=lv.price,
+                   order_id=lv.order_id,
+                   result="gone" if gone else ("ok" if ok else "failed"), reason=why)
+        return ok
+
+    def amend(self, lv: Live, q: Quote) -> None:
+        eng = self.eng
+        if not self.venue.can_amend:
+            if self.cancel(lv, "re-price (no amend on this path)"):
+                self.place(q)
+            return
+        try:
+            res = self.venue.edit_limit(lv.order_id, q.side, q.price, q.size)
+        except Exception as e:                               # noqa: BLE001
+            if order_gone(e):
+                self.live.pop(lv.key, None)
+                eng.hold_gone(f"{self.name}:{lv.key}")
+                eng.log_once(f"amend:{self.name}:{lv.key}", f"leg {self.name}: amend "
+                                                            f"{lv.key}: the order is gone "
+                                                            f"— dropped")
+                eng._event("amend", leg=self.name, key=q.key, side=q.side, price=q.price,
+                           amount=q.size, order_id=lv.order_id, result="gone",
+                           msg=str(e)[:300])
+                return
+            eng.counters["errors"] += 1
+            eng.log_once(f"amend:{self.name}:{lv.key}", f"leg {self.name}: amend {lv.key} "
+                                                        f"failed ({e}) — cancel + place")
+            if self.cancel(lv, "amend failed") and not eng.gone_held(f"{self.name}:{lv.key}"):
+                self.place(q)
+            return
+        new_id = str((res or {}).get("id") or lv.order_id)
+        eng.counters["amended"] += 1
+        self.live[q.key] = Live(q.key, q.side, q.price, q.size, new_id, q.purpose,
+                                placed_ts=time.time())
+        eng._event("amend", leg=self.name, key=q.key, side=q.side, price=q.price,
+                   amount=q.size, order_id=new_id, result="ok")
+
+    def pull_all(self, why: str) -> None:
+        if not LIVE_TRADING:
+            return
+        for lv in list(self.live.values()):
+            self.cancel(lv, why)
+
+    # ── fills ────────────────────────────────────────────────────────────────
+    def book_fill(self, tr) -> None:
+        eng = self.eng
+        if tr.symbol and tr.symbol != self.symbol:
+            return
+        ts = tr.timestamp.timestamp() if tr.timestamp else time.time()
+        if ts < eng.start_ts - FILL_REPLAY_GRACE_S:
+            return
+        tid = f"{self.name}:{tr.trade_id}"
+        if tid in eng._seen_fills:
+            return
+        eng._seen_fills.add(tid)
+        side = "buy" if tr.side == OrderSide.BUY else "sell"
+        units = float(self.venue.to_units(float(tr.amount)))
+        price = float(tr.price)
+        lv = next((x for x in self.live.values() if x.order_id == str(tr.order_id)), None)
+        key, purpose = (lv.key, lv.purpose) if lv else ("", "")
+        fee = eng._fee_quote(tr, price, self.venue)
+        if self.reporter is not None:
+            self.reporter.record_fill(_reporting.fill_record(
+                EXCHANGE_ID, trade_id=str(tr.trade_id), ts=ts, side=side, amount=units,
+                price=price, symbol=self.symbol, fee_usd=fee, order_id=tr.order_id,
+                source="ws", key=key, purpose=purpose,
+                taker_or_maker=getattr(tr, "taker_or_maker", "") or ""))
+        eng.counters["fills"] += 1
+        self.pos_units += units if side == "buy" else -units
+        self.book.fill(side, units, price, fee or 0.0)
+        eng._save_book()
+        if lv is not None:
+            lv.size -= units
+            lv.filled += units
+            if lv.size <= 1e-9:
+                self.live.pop(lv.key, None)
+        _log(f"FILL {self.name} {side} {units:g} {self.unit} @ {price:g} "
+             f"({key or 'order ' + str(tr.order_id)}) — position {self.pos_units:g}")
+        try:
+            eng.on_leg_fill(self.name, side, units, price, key)
+        except Exception as e:                               # noqa: BLE001
+            _log(f"ERROR in on_leg_fill(): {e}")
+
+    # ── monitoring ───────────────────────────────────────────────────────────
+    def state(self) -> dict:
+        t = self.ticker()
+        return {"symbol": self.symbol, "bid": t.bid if t else None, "ask": t.ask if t else None,
+                "pos_units": round(self.pos_units, 8), "unit_label": self.unit,
+                "max_long": getattr(self, "caps", (self.spec.max_long, None))[0],
+                "max_short": getattr(self, "caps", (None, self.spec.max_short))[1],
+                "pnl": self.book.pnl(self.pos_units, self.mid()),
+                "volume": self.book.notional,
+                "feed": self.feed.status() if self.feed is not None else None,
+                "orders": [{"key": lv.key, "side": lv.side, "price": lv.price,
+                            "size": lv.size, "id": lv.order_id, "purpose": lv.purpose}
+                           for lv in self.live.values()],
+                "intended": [{"key": q.key, "side": q.side, "price": q.price, "size": q.size,
+                              "purpose": q.purpose} for q in self.intended],
+                "clamped": self.clamp_notes}
+
+    def venue_block(self) -> dict:
+        t = self.ticker()
+        mid = self.mid()
+        v = self.venue
+        return {"id": EXCHANGE_ID, "symbol": self.symbol, "market_kind": v.kind,
+                "unit_label": self.unit, "base": v.base, "quote": v.quote,
+                "contract_size": getattr(v, "contract_size", None), "ts": time.time(),
+                "top": ({"bid": t.bid, "ask": t.ask, "mid": mid, "ts": time.time()}
+                        if t else None),
+                "position": {"size": self.pos_units, "entry_price": getattr(v, "entry_px", None),
+                             "unrealized_pnl": getattr(v, "upnl", None),
+                             "liquidation_price": getattr(v, "liq_px", None),
+                             "ts": self._pos_read_t},
+                "margin": None, "balances": None, "funding": None,
+                "open_orders": [{"id": lv.order_id, "side": lv.side, "price": lv.price,
+                                 "amount": lv.size, "remaining": lv.size,
+                                 "reduce_only": lv.purpose == "exit", "key": lv.key,
+                                 "purpose": lv.purpose, "level": None}
+                                for lv in self.live.values()]}
+
+    def report(self, now: float) -> None:
+        if self.reporter is None or self.venue is None:
+            return
+        self.reporter.mark(now, self.mid(), None, venue_live=self.eng.gate_reason is None)
+        if self.reporter.due(now):
+            self.reporter.snapshot(self.venue_block(), self.eng._no_hedge_block(),
+                                   live_trading=LIVE_TRADING, now=now)
+
+    def teardown(self) -> None:
+        if LIVE_TRADING and self.venue is not None and self.venue.client is not None:
+            for lv in list(self.live.values()):
+                self.cancel(lv, "shutdown")
+            self.cancel_strays()
+        if self.reporter is not None and self.venue is not None:
+            try:
+                self.reporter.close(self.venue_block(), self.eng._no_hedge_block(),
+                                    live_trading=LIVE_TRADING)
+            except Exception:                                # noqa: BLE001
+                pass
+        for fn in (lambda: self.feed.stop() if self.feed else None,
+                   lambda: self.venue.disconnect() if self.venue is not None else None):
+            try:
+                fn()
+            except Exception:                                # noqa: BLE001
+                pass
 
 
 class SingleExchangeEngine:
@@ -208,6 +858,55 @@ class SingleExchangeEngine:
     def on_fill(self, side: str, units: float, price: float, key: str) -> None:
         """Called after each of this bot's fills is booked (optional)."""
 
+    def extra_legs(self) -> dict[str, LegSpec]:
+        """The EXTRA markets this strategy trades through the same gateway,
+        by name (``{"perp": LegSpec("BTC/USD:USD-310404", max_long=0,
+        max_short=0.5)}``); its quotes name one with ``leg=``. Called once at
+        start. Default: none — the strategy's own market only."""
+        return {}
+
+    def on_leg_fill(self, leg: str, side: str, units: float, price: float, key: str) -> None:
+        """Called after each fill of an extra leg is booked (optional)."""
+
+    def orders_in_flight(self) -> bool:
+        """An IOC order of any market still awaiting its fill (LIVE): a
+        strategy sending them in steps waits for this to clear."""
+        if not LIVE_TRADING:
+            return False
+        now = time.time()
+        if self.ioc.busy(self.pos_units, now, lambda: self._read_position(force=True)):
+            return True
+        return any(lg.ioc.busy(lg.pos_units, now, lambda lg=lg: lg.read_position(force=True))
+                   for lg in (getattr(self, "legs", None) or {}).values())
+
+    def position_caps(self, leg: Optional[str] = None) -> tuple[Optional[float], Optional[float]]:
+        """``(max_long, max_short)`` in base units for the strategy's market
+        (*leg* None) or an extra leg, asked every turn. Default: the settings
+        (MAX_POSITION_UNITS / MAX_SHORT_UNITS) and the leg's LegSpec. A
+        strategy may compute them (a cap in quote currency over the price,
+        say); with ``REQUIRE_POSITION_CAP = False`` a LIVE start then trusts
+        it, and a side it leaves None pulls that market's orders."""
+        if leg:
+            sp = self.legs[leg].spec
+            return sp.max_long, sp.max_short
+        return MAX_POSITION_UNITS, MAX_SHORT_UNITS
+
+    def _caps(self, leg: Optional[str] = None) -> Optional[tuple[Optional[float], Optional[float]]]:
+        """:meth:`position_caps`, checked: None when a LIVE market lacks one
+        the settings do not require (its orders are pulled this turn)."""
+        try:
+            caps = self.position_caps(leg)
+        except Exception as e:                               # noqa: BLE001
+            self.log_once(f"caps:{leg}", f"ERROR in position_caps({leg or ''}): {e} — "
+                                         f"{leg or 'the market'}'s orders pulled")
+            return None
+        if LIVE_TRADING and not REQUIRE_POSITION_CAP and None in caps:
+            self.log_once(f"caps:{leg}", f"position_caps({leg or ''}) gave {caps}: no cap — "
+                                         f"{leg or 'the market'}'s orders pulled")
+            return None
+        self._last_msgs.pop(f"caps:{leg}", None)
+        return caps
+
     # ── construction ─────────────────────────────────────────────────────────
     def __init__(self) -> None:
         from atjte.engines.arb.venue import Venue
@@ -222,7 +921,25 @@ class SingleExchangeEngine:
         self.reporter: Optional[_reporting.Reporter] = None
         self.fill_q: "queue.Queue" = queue.Queue()
         self._seen_fills: set[str] = set()
-        self._wake = threading.Event()
+        self._wake = _TimedEvent()
+        #: when this pass's wake was set (None: a timed poll, or no run loop)
+        self._wake_t: Optional[float] = None
+        #: the position and open orders, read off the loop (started in run())
+        self.reads: Optional[AccountReads] = None
+        self._venue_read_lock = threading.Lock()
+        #: when a fill was last booked: a position read sent before it is stale
+        self._last_fill_t = 0.0
+        #: order id -> when this bot last placed / amended / cancelled it: an
+        #: open-orders read sent before that is no news about it
+        self._touched: dict[str, float] = {}
+        #: key -> until when it is not placed again (an order found gone)
+        self._gone_until: dict[str, float] = {}
+        #: AMEND_NONBLOCKING: key -> the amend on its way (one per order)
+        self._amending: dict[str, dict] = {}
+        self._amend_pool = None
+        self._amend_replies: "queue.SimpleQueue" = queue.SimpleQueue()
+        #: this pass was started by POLL_INTERVAL_S, not an event: it only cancels
+        self.polled = False
         self.live: dict[str, Live] = {}
         self.intended: list[Quote] = []
         self.pos_units = 0.0
@@ -244,16 +961,51 @@ class SingleExchangeEngine:
         self._instance_lock = None
         #: the venue takes market orders only (set at connect)
         self.market_mode = False
+        self.ioc = IocTracker()
         self._held: dict[str, float] = {}
         self._settle_until = 0.0
         self.counters = {"placed": 0, "amended": 0, "cancelled": 0, "fills": 0,
                          "rejected": 0, "errors": 0}
+        #: the extra markets (extra_legs), built at start
+        self.legs: dict[str, _Leg] = {}
+        #: DAILY_VOLUME_ACTION 'stop' fired: why (no trading until a restart)
+        self.volume_stop: Optional[str] = None
+        #: the strategy disabled trading (disable_trading): why, until a restart
+        self.trading_disabled: Optional[str] = None
+        #: the risk day's volume before this run when the last run was stopped
+        #: by it (a restart re-arms the limit for the rest of the day)
+        self.volume_base = 0.0
+
+    def _legs(self) -> list["_Leg"]:
+        return list((getattr(self, "legs", None) or {}).values())
 
     # ── helpers a strategy uses ──────────────────────────────────────────────
     def log_once(self, key: str, msg: str) -> None:
         if self._last_msgs.get(key) != msg:
             self._last_msgs[key] = msg
             _log(msg)
+
+    def recall(self, key: str, default: Any = None) -> Any:
+        """A value :meth:`remember` kept (across restarts), else *default*."""
+        try:
+            doc = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return default
+        return doc.get(key, default) if isinstance(doc, dict) else default
+
+    def remember(self, key: str, value: Any) -> None:
+        """Keep a JSON value for this strategy across restarts
+        (``strategy_memory.json`` in its folder)."""
+        try:
+            doc = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+            doc = doc if isinstance(doc, dict) else {}
+        except (OSError, ValueError):
+            doc = {}
+        doc[key] = value
+        try:
+            _atomic_write(MEMORY_FILE, doc)
+        except OSError as e:
+            self.log_once("memory_io", f"cannot write {MEMORY_FILE.name}: {e}")
 
     def now(self) -> float:
         """The time (epoch seconds). Use it in place of ``time.time()``: the
@@ -263,13 +1015,17 @@ class SingleExchangeEngine:
     def ticker(self):
         return self.feed.get_ticker() if self.feed is not None else None
 
-    def mid(self) -> Optional[float]:
+    def mid(self, leg: Optional[str] = None) -> Optional[float]:
+        if leg:
+            return self.legs[leg].mid()
         t = self.ticker()
         if t is None or not t.bid or not t.ask:
             return None
         return (float(t.bid) + float(t.ask)) / 2.0
 
-    def min_order_size(self) -> float:
+    def min_order_size(self, leg: Optional[str] = None) -> float:
+        if leg:
+            return self.legs[leg].min_order_size()
         return max(float(self.venue.amount_min or 0.0), 1e-9)
 
     @property
@@ -282,16 +1038,37 @@ class SingleExchangeEngine:
             return None
 
     # ── the run ──────────────────────────────────────────────────────────────
+    def _on_sigterm(self, *_a) -> None:
+        """SIGTERM (a machine shutting down, systemd stopping the unit): the
+        clean stop — the loop ends and teardown cancels the orders. Without
+        it Python dies at once and the orders stay resting on the venue."""
+        if not self._shutdown:
+            _log("stopping: SIGTERM")
+        self._shutdown = True
+        self._wake.set()
+
+    def _catch_sigterm(self) -> None:
+        import signal
+        if threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            signal.signal(signal.SIGTERM, self._on_sigterm)
+        except (ValueError, OSError, AttributeError):
+            pass
+
     def run(self) -> int:
+        self._catch_sigterm()
         try:
             self.startup()
         except _StartupStopped:
             return 0
         rc = 0
         try:
+            self._start_reads()
             while not self._shutdown:
                 self._loop_once()
-                self._wake.wait(QUOTE_INTERVAL_S)
+                self.polled = not self._wake.wait(POLL_INTERVAL_S)
+                self._wake_t = None if self.polled else (getattr(self._wake, "set_t", 0.0) or None)
                 self._wake.clear()
         except KeyboardInterrupt:
             _log("interrupted")
@@ -302,6 +1079,56 @@ class SingleExchangeEngine:
         finally:
             self.teardown()
         return rc
+
+    def _start_reads(self) -> None:
+        """The position / open-orders reads, off the loop (see AccountReads)."""
+        self.reads = AccountReads(self.venue, POSITION_READ_S, orders=lambda: LIVE_TRADING,
+                                  lock=self._venue_read_lock)
+        self.reads.start()
+
+    @staticmethod
+    def _with_venue(timing: dict, res, t_send: float) -> dict:
+        """*timing* plus the venue's own times: ``venue_ms`` inside it, and
+        ``to_venue_ms`` from the send to its engine taking the order (one
+        way; two clocks, NTP-synced — an estimate)."""
+        vt = venue_times(res)
+        if vt:
+            timing["venue_ms"] = vt["venue_ms"]
+            timing["to_venue_ms"] = round((vt["venue_in"] - t_send) * 1000, 1)
+        return timing
+
+    def _timing(self, t_send: float, t0: float) -> dict:
+        """An order op's timing for orders.jsonl: ``ms`` its round trip,
+        ``wake_ms`` from the event that woke this pass (a price, a fill) to
+        the send, ``src_age_ms`` the strategy's price age at the send (its
+        ``price_age_s()``, when it has one)."""
+        out = {"ms": round((time.perf_counter() - t0) * 1000, 1)}
+        if self._wake_t:
+            out["wake_ms"] = round((t_send - self._wake_t) * 1000, 1)
+        fn = getattr(self, "price_age_s", None)
+        if callable(fn):
+            try:
+                age = fn()
+            except Exception:                                # noqa: BLE001
+                age = None
+            if age is not None:
+                out["src_age_ms"] = round(float(age) * 1000, 1)
+        return out
+
+    def hold_gone(self, key: str) -> None:
+        self._gone_until[key] = time.time() + GONE_HOLD_S
+
+    def gone_held(self, key: str) -> bool:
+        return self._gone_until.get(key, 0.0) > time.time()
+
+    def _touch(self, *ids) -> None:
+        now = time.time()
+        for i in ids:
+            if i:
+                self._touched[str(i)] = now
+        if len(self._touched) > 500:
+            cut = now - 300.0
+            self._touched = {k: v for k, v in self._touched.items() if v >= cut}
 
     def _banner(self) -> None:
         _log(f"{self.STRATEGY_LABEL} — {SYMBOL_VENUE} on {EXCHANGE_ID}, "
@@ -314,19 +1141,33 @@ class SingleExchangeEngine:
         if PROJECT_OVERRIDES or ENGINE_OVERRIDES:
             _log(f"overrides: project {PROJECT_OVERRIDES or '-'}, strategy "
                  f"{ENGINE_OVERRIDES or '-'}")
+        for name, lg in (getattr(self, "legs", None) or {}).items():
+            sp = lg.spec
+            _log(f"leg {name}: {sp.symbol} on {EXCHANGE_ID} (same gateway), long "
+                 f"{cap(sp.max_long)}, short {cap(sp.max_short)}")
         for line in self.banner_lines() or ():
             _log(str(line))
 
     def _assert_limits(self) -> None:
         if not LIVE_TRADING:
             return
-        missing = [n for n, v in (("MAX_POSITION_UNITS", MAX_POSITION_UNITS),
-                                  ("MAX_DAILY_LOSS_USD", MAX_DAILY_LOSS_USD)) if v is None]
+        needs = [("MAX_POSITION_UNITS", MAX_POSITION_UNITS)] if REQUIRE_POSITION_CAP else []
+        if REQUIRE_DAILY_LOSS_LIMIT:
+            needs.append(("MAX_DAILY_LOSS_USD", MAX_DAILY_LOSS_USD))
+        missing = [n for n, v in needs if v is None]
+        for name, lg in (getattr(self, "legs", None) or {}).items():
+            if not REQUIRE_POSITION_CAP:
+                break                             # position_caps() sets them (checked per turn)
+            for side, v in (("max_long", lg.spec.max_long), ("max_short", lg.spec.max_short)):
+                if v is None:
+                    missing.append(f"leg {name}'s {side}")
         if missing:
             raise RuntimeError(f"a LIVE single-exchange bot needs {' and '.join(missing)} "
                                f"set — refusing to start without them")
 
     def _stop_reason(self) -> Optional[str]:
+        if getattr(self, "error_stop", None):
+            return self.error_stop
         if STOP_FILE.exists():
             return f"stop signal ({STOP_FILE.name})"
         age = self._panel_lease_age(time.time())
@@ -347,7 +1188,19 @@ class SingleExchangeEngine:
         age = now - self._panel_seen_t
         return age if age > PANEL_LEASE_S else None
 
+    def _build_legs(self) -> None:
+        specs = dict(self.extra_legs() or {})
+        for name, spec in specs.items():
+            if not isinstance(spec, LegSpec):
+                raise RuntimeError(f"extra_legs(): {name!r} is not a LegSpec")
+            if not name or not str(name).isidentifier():
+                raise RuntimeError(f"extra_legs(): leg name {name!r}: letters, digits, _")
+            if spec.symbol == SYMBOL_VENUE or any(l.symbol == spec.symbol for l in self._legs()):
+                raise RuntimeError(f"extra_legs(): {spec.symbol} is traded twice")
+            self.legs[name] = _Leg(self, name, spec)
+
     def startup(self) -> None:
+        self._build_legs()
         self._banner()
         self._assert_limits()
         self._instance_lock = _InstanceLock(STRATEGY_DIR).acquire()
@@ -386,11 +1239,24 @@ class SingleExchangeEngine:
                                 None, None)
         if LIVE_TRADING:
             self._cancel_strays(at_start=True)
+        for lg in self._legs():
+            try:
+                lg.connect()
+            except GatewayWaitStopped as e:
+                _log(f"{e} while waiting for the gateway (leg {lg.name}) — shutting down")
+                raise _StartupStopped() from None
+            if LIVE_TRADING:
+                lg.cancel_strays(at_start=True)
+        self._load_leg_books()
+        self._rearm_volume()
         self.feed = self.venue.client.make_feed(on_fill=self._on_fill_push,
                                                 on_ticker=self._wake.set)
         self.feed.start()
+        for lg in self._legs():
+            lg.start_feed()
         t0 = time.time()
-        while self.feed.get_ticker() is None and time.time() - t0 < 10.0:
+        while (self.feed.get_ticker() is None or any(lg.ticker() is None for lg in self._legs())) \
+                and time.time() - t0 < 10.0:
             if self._stop_reason():
                 raise _StartupStopped()
             time.sleep(0.25)
@@ -407,9 +1273,13 @@ class SingleExchangeEngine:
             self._shutdown = True
             return
         self._drain_fills()
+        self._drain_amends()
         self._roll_day(now)
         self._read_position()
         self._read_orders(now)
+        for lg in self._legs():
+            lg.read_position()
+            lg.read_orders(now)
         self.gate_reason = self._gate()
         if self.gate_reason:
             self.log_once("gate", f"not quoting: {self.gate_reason}")
@@ -423,6 +1293,10 @@ class SingleExchangeEngine:
 
     def _gate(self) -> Optional[str]:
         """Websocket or sleep (see the module docstring)."""
+        if getattr(self, "volume_stop", None):
+            return f"TRADING DISABLED until restart — {self.volume_stop}"
+        if getattr(self, "trading_disabled", None):
+            return f"TRADING DISABLED until restart — {self.trading_disabled}"
         f = self.feed
         if f.get_ticker() is None:
             return "no ticker yet" + (f" ({f.ticker_error})" if getattr(f, "ticker_error", "") else "")
@@ -431,11 +1305,24 @@ class SingleExchangeEngine:
         if f.ticker_age_s > VENUE_TICKER_STALE_S:
             return f"ticker unchanged for >{VENUE_TICKER_STALE_S:g}s (VENUE_TICKER_STALE_S)"
         if getattr(f, "private_enabled", True) and not f.private_ok:
-            return f"fills stream down — {f.private_reason}"
+            if LIVE_TRADING:
+                return f"fills stream down — {f.private_reason}"
+            # DRY RUN sends nothing and is filled by nothing: it quotes on
+            self.log_once("dry_fills", f"fills stream down — {f.private_reason} (DRY RUN quotes "
+                                f"on: nothing is sent, so nothing can fill)")
         if LIVE_TRADING and not self.venue.order_transport_ready:
             return (f"order path ({self.venue.order_ops}) down — "
                     f"{self.venue.order_transport_reason or 'no reason given'}")
+        for lg in self._legs():                 # one market down = every market pulled
+            why = lg.gate()
+            if why:
+                return f"leg {lg.name}: {why}"
         return None
+
+    def _day_totals(self) -> tuple[Optional[float], float]:
+        """The risk day's PnL and traded notional over every market."""
+        return day_totals([(self.book, self.pos_units, self.mid())]
+                          + [(lg.book, lg.pos_units, lg.mid()) for lg in self._legs()])
 
     def _quote(self, now: float) -> None:
         try:
@@ -448,6 +1335,9 @@ class SingleExchangeEngine:
             self.intended = []
             return
         bad = [w for w in (check_quote(q) for q in wanted) if w]
+        legs = getattr(self, "legs", None) or {}
+        bad += [f"{q.key}: no leg {q.leg!r} (extra_legs: {sorted(legs) or 'none'})"
+                for q in wanted if isinstance(q, Quote) and q.leg and q.leg not in legs]
         if bad:
             self.last_error = "; ".join(bad)
             self.log_once("quotes_bad", f"ERROR: quotes() returned bad orders — pulled: "
@@ -455,15 +1345,39 @@ class SingleExchangeEngine:
             self._pull_all("bad orders")
             self.intended = []
             return
-        mid = self.mid()
+        pnl, volume = self._day_totals()
+        volume -= getattr(self, "volume_base", 0.0)
+        if DAILY_VOLUME_ACTION == "stop":
+            hit = limit_reasons(self.book, None, max_loss=None,
+                                max_volume=MAX_DAILY_VOLUME_USD, volume=volume)
+            if hit:
+                self._stop_on_volume(hit[0])
+                return
         self.limit_reasons = limit_reasons(
-            self.book, self.book.pnl(self.pos_units, mid),
-            max_loss=MAX_DAILY_LOSS_USD, max_volume=MAX_DAILY_VOLUME_USD)
+            self.book, pnl, max_loss=MAX_DAILY_LOSS_USD,
+            max_volume=None if DAILY_VOLUME_ACTION == "stop" else MAX_DAILY_VOLUME_USD,
+            volume=volume)
+        confirming = False
+        if self.limit_reasons and not self.book.halted:
+            self.limit_reasons, confirming = self._confirm_loss(time.time())
+        elif not self.limit_reasons:
+            self._loss_seen_t = None
         if self.limit_reasons and not self.book.halted:
             self.book.halted = "; ".join(self.limit_reasons)
             _log(f"daily limit: {self.book.halted} — close-only until the next risk day")
             self._save_book()
-        close_only = CLOSE_ONLY or bool(self.book.halted)
+        close_only = CLOSE_ONLY or bool(self.book.halted) or confirming
+        for name, lg in legs.items():
+            caps = self._caps(name)
+            if caps is None:
+                lg.intended = []
+                lg.pull_all("no position cap")
+                continue
+            lg.plan([q for q in wanted if q.leg == name], close_only, caps)
+        wanted = [q for q in wanted if not q.leg]
+        caps = self._caps()
+        if caps is None:
+            wanted = []                           # every order of the market pulled
         rounded = []
         for q in wanted:
             try:
@@ -471,29 +1385,47 @@ class SingleExchangeEngine:
                 size = self.venue.amount_to_precision(q.size)
             except Exception:                                # noqa: BLE001
                 price, size = q.price, q.size
-            rounded.append(Quote(q.key, q.side, float(price), float(size), q.purpose,
-                                 q.post_only))
-        final, notes = clamp(rounded, self.pos_units, max_long=MAX_POSITION_UNITS,
-                             max_short=MAX_SHORT_UNITS, close_only=close_only,
+            rounded.append(_replace(q, price=float(price), size=float(size)))
+        final, notes = clamp(rounded, self.pos_units, max_long=caps and caps[0],
+                             max_short=caps and caps[1], close_only=close_only,
                              min_size=self.min_order_size())
         self.clamp_notes = notes
         self.intended = final
         if not LIVE_TRADING:
             return
+        polled = self.polled
+        for lg in legs.values():
+            if not lg.execute(polled):
+                return
         if self.market_mode:
-            self._fire(final, now)
+            if not polled:
+                self._fire(final, now)
             return
-        place, amend, cancel = diff(final, self.live, price_tol=REQUOTE_MIN_MOVE)
+        iocs = [q for q in final if q.ioc]
+        if iocs and not polled and not self.ioc.busy(self.pos_units, now,
+                                      lambda: self._read_position(force=True)):
+            if not self._op_ok():
+                return
+            self.ioc.send(self, self.venue, iocs[0], self.pos_units)
+        place, amend, cancel = diff([q for q in final if not q.ioc], self.live,
+                                    price_tol=REQUOTE_MIN_MOVE,
+                                    price_tol_bps=REQUOTE_MIN_MOVE_BPS)
         # cancels first (they free room under the caps), then the rest
         for lv in cancel:
             if not self._op_ok():
                 return
             self._cancel(lv, "not wanted")
+        if polled:                                # no event: nothing placed or amended
+            return
         for lv, q in amend:
+            if q.key in self._amending:           # its reply first: then the latest price
+                continue
             if not self._op_ok():
                 return
             self._amend(lv, q)
         for q in place:
+            if self.gone_held(q.key):
+                continue
             if not self._op_ok():
                 return
             self._place(q)
@@ -513,7 +1445,7 @@ class SingleExchangeEngine:
             self.reporter.record_order({"ts": time.time(), "action": action, **kw})
 
     def _place(self, q: Quote) -> None:
-        t0 = time.perf_counter()
+        t0, t_send = time.perf_counter(), time.time()
         try:
             o = self.venue.place_limit(q.side, q.size, q.price, post_only=q.post_only,
                                        reduce_only=(q.purpose == "exit"))
@@ -523,14 +1455,17 @@ class SingleExchangeEngine:
                                             f"refused: {e}")
             self._event("place", key=q.key, side=q.side, price=q.price, amount=q.size,
                         result="failed", msg=str(e)[:300])
+            self.order_error(f"place {q.key}: {e}")
             return
+        self.order_ok()
         self.counters["placed"] += 1
         self._last_msgs.pop(f"place:{q.key}", None)
+        timing = self._with_venue(self._timing(t_send, t0), getattr(o, "raw", None), t_send)
         self.live[q.key] = Live(q.key, q.side, q.price, q.size, str(o.order_id), q.purpose,
                                 placed_ts=time.time())
+        self._touch(o.order_id)
         self._event("place", key=q.key, side=q.side, price=q.price, amount=q.size,
-                    order_id=str(o.order_id), result="ok",
-                    ms=round((time.perf_counter() - t0) * 1000, 1))
+                    order_id=str(o.order_id), result="ok", **timing)
 
     def _fire(self, wanted: list[Quote], now: float) -> None:
         """Market-order venue: the first wanted order the touch has reached,
@@ -547,6 +1482,17 @@ class SingleExchangeEngine:
             return
 
     def _send_market(self, q: Quote, bid: Optional[float], ask: Optional[float]) -> None:
+        if self.trading_disabled or self.volume_stop:
+            return
+        touch = (ask if q.side == "buy" else bid) or q.price
+        blocked = self.volume_blocks(q, q.size * touch)         # before it is sent
+        if blocked:
+            self.log_once(f"market_volume:{q.key}", f"market {q.key} {q.side} {q.size:g} NOT "
+                                                    f"SENT: {blocked}")
+            self._event("market", key=q.key, side=q.side, price=touch, amount=q.size,
+                        result="blocked", msg=blocked[:300])
+            return
+        self._last_msgs.pop(f"market_volume:{q.key}", None)
         t0 = time.perf_counter()
         try:
             o = self.venue.place_market(q.side, q.size)
@@ -566,8 +1512,10 @@ class SingleExchangeEngine:
                                              f"{MARKET_REFUSED_HOLD_S:.0f} s")
             self._event("market", key=q.key, side=q.side, price=q.price, amount=q.size,
                         result="failed", msg=err[:300], ms=ms)
+            self.order_refused(f"market {q.key} {q.side}: {err}")
             return
         self._last_msgs.pop(f"market:{q.key}", None)
+        self.order_taken()
         self.counters["placed"] += 1
         price = float(o.price or 0.0) or ((ask if q.side == "buy" else bid) or q.price)
         oid = str(o.order_id or "")
@@ -580,18 +1528,26 @@ class SingleExchangeEngine:
                    source="order")
 
     def _cancel(self, lv: Live, why: str) -> bool:
+        self._touch(lv.order_id)
+        gone = False
         try:
             self.venue.cancel(lv.order_id)
             ok = True
         except Exception as e:                               # noqa: BLE001
-            ok = False
-            self.counters["errors"] += 1
-            self.log_once(f"cancel:{lv.key}", f"cancel {lv.key} ({lv.order_id}) failed: {e}")
+            ok = gone = order_gone(e)
+            if gone:                     # filled or cancelled already: nothing to cancel
+                self.hold_gone(lv.key)
+                self.log_once(f"cancel:{lv.key}", f"cancel {lv.key} ({lv.order_id}): the "
+                                                  f"order is already gone on the venue "
+                                                  f"(filled or cancelled) — dropped")
+            else:
+                self.counters["errors"] += 1
+                self.log_once(f"cancel:{lv.key}", f"cancel {lv.key} ({lv.order_id}) failed: {e}")
         if ok:
-            self.counters["cancelled"] += 1
+            self.counters["cancelled"] += 0 if gone else 1
             self.live.pop(lv.key, None)
-        self._event("cancel", key=lv.key, side=lv.side, price=lv.price,
-                    order_id=lv.order_id, result="ok" if ok else "failed", reason=why)
+        self._event("cancel", key=lv.key, side=lv.side, price=lv.price, order_id=lv.order_id,
+                    result="gone" if gone else ("ok" if ok else "failed"), reason=why)
         return ok
 
     def _amend(self, lv: Live, q: Quote) -> None:
@@ -599,38 +1555,153 @@ class SingleExchangeEngine:
             if self._cancel(lv, "re-price (no amend on this path)"):
                 self._place(q)
             return
+        if AMEND_NONBLOCKING:
+            self._amend_async(lv, q)
+            return
+        t0, t_send = time.perf_counter(), time.time()
         try:
             res = self.venue.edit_limit(lv.order_id, q.side, q.price, q.size)
         except Exception as e:                               # noqa: BLE001
+            self._touch(lv.order_id)
+            if order_gone(e):            # filled or cancelled: drop it, no error
+                self.live.pop(lv.key, None)
+                self.hold_gone(lv.key)
+                self.log_once(f"amend:{lv.key}", f"amend {lv.key}: the order is gone on the "
+                                                 f"venue (filled or cancelled) — dropped; a "
+                                                 f"new one after {GONE_HOLD_S:g} s")
+                self._event("amend", key=q.key, side=q.side, price=q.price, amount=q.size,
+                            order_id=lv.order_id, result="gone", msg=str(e)[:300])
+                return
             self.counters["errors"] += 1
             self.log_once(f"amend:{lv.key}", f"amend {lv.key} failed ({e}) — cancel + place")
-            if self._cancel(lv, "amend failed"):
+            self.order_error(f"amend {lv.key}: {e}")
+            if self._cancel(lv, "amend failed") and not self.gone_held(q.key):
                 self._place(q)
             return
+        timing = self._with_venue(self._timing(t_send, t0), res, t_send)
         new_id = str((res or {}).get("id") or lv.order_id)
+        self._touch(lv.order_id, new_id)
+        self.order_ok()
         self.counters["amended"] += 1
         self.live[q.key] = Live(q.key, q.side, q.price, q.size, new_id, q.purpose,
                                 placed_ts=time.time())
         self._event("amend", key=q.key, side=q.side, price=q.price, amount=q.size,
-                    order_id=new_id, result="ok")
+                    order_id=new_id, result="ok", **timing)
+
+    # ── AMEND_NONBLOCKING ────────────────────────────────────────────────────
+    def _amend_async(self, lv: Live, q: Quote) -> None:
+        """Send the amend on a worker thread and return at once; the reply
+        is applied by :meth:`_drain_amends` on the loop thread. Until then
+        the order keeps its confirmed price, and no second amend of it goes."""
+        if self._amend_pool is None:
+            import concurrent.futures
+            self._amend_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=4, thread_name_prefix="amend")
+            _log("amends: NON-BLOCKING (AMEND_NONBLOCKING) — one per order in flight, "
+                 "each applied when the venue answers")
+        t0, t_send = time.perf_counter(), time.time()
+        pre = self._timing(t_send, t0)
+        pre.pop("ms", None)
+        p = {"key": q.key, "order_id": lv.order_id, "q": q, "t0": t0, "t_send": t_send,
+             "pre": pre}
+        self._amending[q.key] = p
+        self._touch(lv.order_id)
+        replies, venue, wake = self._amend_replies, self.venue, self._wake
+
+        def work() -> None:
+            try:
+                res, err = venue.edit_limit(p["order_id"], q.side, q.price, q.size), None
+            except Exception as e:                           # noqa: BLE001
+                res, err = None, e
+            p["ms"] = round((time.perf_counter() - p["t0"]) * 1000, 1)
+            replies.put((p, res, err))
+            wake.set()
+        self._amend_pool.submit(work)
+
+    def _drain_amends(self) -> None:
+        """Apply every amend reply that has come back (loop thread only)."""
+        while True:
+            try:
+                p, res, err = self._amend_replies.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._amend_done(p, res, err)
+            except Exception as e:                           # noqa: BLE001
+                self.counters["errors"] += 1
+                _log(f"amend {p.get('key')}: reply not applied ({type(e).__name__}: {e})")
+
+    def _amend_done(self, p: dict, res, err: Optional[BaseException]) -> None:
+        q = p["q"]
+        if self._amending.get(q.key) is p:
+            self._amending.pop(q.key, None)
+        lv = self.live.get(q.key)
+        same = lv is not None and lv.order_id == p["order_id"]
+        timing = self._with_venue({**p["pre"], "ms": p.get("ms")}, res, p["t_send"])
+        if err is not None:
+            if order_gone(err):          # filled or cancelled meanwhile: drop it, no error
+                if same:
+                    self.live.pop(q.key, None)
+                    self.hold_gone(q.key)
+                self.log_once(f"amend:{q.key}", f"amend {q.key}: the order is gone on the "
+                                                f"venue (filled or cancelled) — dropped; a "
+                                                f"new one after {GONE_HOLD_S:g} s")
+                self._event("amend", key=q.key, side=q.side, price=q.price, amount=q.size,
+                            order_id=p["order_id"], result="gone", msg=str(err)[:300], **timing)
+                return
+            self.counters["errors"] += 1
+            self.log_once(f"amend:{q.key}", f"amend {q.key} failed ({err}) — cancel; the "
+                                            f"next pass places it anew")
+            self._event("amend", key=q.key, side=q.side, price=q.price, amount=q.size,
+                        order_id=p["order_id"], result="failed", msg=str(err)[:300], **timing)
+            self.order_error(f"amend {q.key}: {err}")
+            if same:
+                self._cancel(lv, "amend failed")
+            return
+        new_id = str((res or {}).get("id") or p["order_id"])
+        self._touch(p["order_id"], new_id)
+        self.order_ok()
+        self.counters["amended"] += 1
+        if same:
+            self.live[q.key] = Live(q.key, q.side, q.price, q.size, new_id, q.purpose,
+                                    placed_ts=time.time())
+        self._event("amend", key=q.key, side=q.side, price=q.price, amount=q.size,
+                    order_id=new_id, result="ok" if same else "late", **timing)
+
+    def _finish_amends(self, timeout: float = 5.0) -> None:
+        """Wait for the amends on their way and apply their replies (before
+        the exit's cancels: they cancel the orders as they now stand)."""
+        if self._amend_pool is None:
+            return
+        self._amend_pool.shutdown(wait=True, cancel_futures=False)
+        self._drain_amends()
 
     def _pull_all(self, why: str) -> None:
+        for lg in self._legs():
+            lg.intended = []
+            lg.pull_all(why)
         if not LIVE_TRADING:
             return
         for lv in list(self.live.values()):
             self._cancel(lv, why)
 
-    def _cancel_strays(self, at_start: bool = False) -> None:
+    def _cancel_strays(self, at_start: bool = False, opens: Optional[list] = None,
+                       read_t0: Optional[float] = None) -> None:
         """Cancel every open order on the symbol this bot does not track
-        (at start: all of them — the bot starts from a clean book)."""
-        try:
-            opens = self.venue.open_orders()
-        except Exception as e:                               # noqa: BLE001
-            _log(f"WARNING: could not list open orders: {e}")
-            return
+        (at start: all of them — the bot starts from a clean book). *opens*:
+        an open-orders read already made, sent at *read_t0* — an order this
+        bot placed, amended or cancelled since is no stray."""
+        if opens is None:
+            try:
+                opens = self.venue.open_orders()
+            except Exception as e:                           # noqa: BLE001
+                _log(f"WARNING: could not list open orders: {e}")
+                return
         ours = {lv.order_id for lv in self.live.values()}
         for o in opens:
             if str(o.order_id) in ours:
+                continue
+            if read_t0 is not None and self._touched.get(str(o.order_id), 0.0) >= read_t0:
                 continue
             _log(f"cancelling {'stray' if not at_start else 'leftover'} {SYMBOL_VENUE} order "
                  f"{o.order_id} ({o.side.value} {o.remaining}@{o.price})")
@@ -641,18 +1712,41 @@ class SingleExchangeEngine:
 
     # ── reads ────────────────────────────────────────────────────────────────
     def _read_position(self, force: bool = False) -> None:
+        if not force and self.reads is not None:
+            self._take_position()
+            return
         now = time.time()
         if not force and (now - self._pos_read_t < POSITION_READ_S
                           or now < self._settle_until):
             return
         self._pos_read_t = now
         try:
-            self.venue.read_position()
+            with self._venue_read_lock:
+                self.venue.read_position()
+                pos = float(self.venue.position_units or 0.0)
         except Exception as e:                               # noqa: BLE001
             self.log_once("pos_read", f"position read failed: {e}")
             return
         self._last_msgs.pop("pos_read", None)
-        pos = float(self.venue.position_units or 0.0)
+        self._keep_position(pos, force)
+
+    def _take_position(self) -> None:
+        """The reads thread's latest position — dropped when it was sent
+        before a fill booked since, a forced read, or a market order's
+        settle window: the venue's figure may not include them yet."""
+        snap, err = self.reads.take_position()
+        if err:
+            self.log_once("pos_read", f"position read failed: {err}")
+        if snap is None:
+            return
+        t0, _t1, pos = snap
+        if t0 <= self._last_fill_t or t0 <= self._pos_read_t or t0 < self._settle_until:
+            return
+        self._pos_read_t = t0
+        self._last_msgs.pop("pos_read", None)
+        self._keep_position(pos, False)
+
+    def _keep_position(self, pos: float, force: bool) -> None:
         if abs(pos - self.pos_units) > 1e-9 and not force:
             _log(f"position read {pos:g} {UNIT_LABEL} (booked {self.pos_units:g}) — the "
                  f"venue's figure kept")
@@ -661,18 +1755,34 @@ class SingleExchangeEngine:
     def _read_orders(self, now: float) -> None:
         """Drop tracked orders the venue no longer lists (filled or
         cancelled — their fills come on the stream) and cancel strays."""
-        if not LIVE_TRADING or now - self._orders_read_t < POSITION_READ_S:
+        if not LIVE_TRADING:
             return
-        self._orders_read_t = now
-        try:
-            opens = {str(o.order_id) for o in self.venue.open_orders()}
-        except Exception as e:                               # noqa: BLE001
-            self.log_once("orders_read", f"open-orders read failed: {e}")
-            return
+        if self.reads is not None:
+            snap, err = self.reads.take_orders()
+            if err:
+                self.log_once("orders_read", f"open-orders read failed: {err}")
+            if snap is None:
+                return
+            t0, _t1, orders = snap
+        else:
+            if now - self._orders_read_t < POSITION_READ_S:
+                return
+            t0 = now
+            try:
+                orders = list(self.venue.open_orders())
+            except Exception as e:                           # noqa: BLE001
+                self.log_once("orders_read", f"open-orders read failed: {e}")
+                self._orders_read_t = now
+                return
+        self._orders_read_t = t0
+        self._last_msgs.pop("orders_read", None)
+        opens = {str(o.order_id) for o in orders}
         for key, lv in list(self.live.items()):
-            if lv.order_id not in opens and now - lv.placed_ts > GONE_AFTER_S:
+            # an order placed or amended after the read was sent is no news
+            if (lv.order_id not in opens and lv.placed_ts < t0
+                    and now - lv.placed_ts > GONE_AFTER_S):
                 self.live.pop(key, None)
-        self._cancel_strays()
+        self._cancel_strays(opens=orders, read_t0=t0)
 
     # ── fills ────────────────────────────────────────────────────────────────
     def _on_fill_push(self, tr) -> None:
@@ -687,7 +1797,10 @@ class SingleExchangeEngine:
             except queue.Empty:
                 return
             try:
-                self._book_fill(tr)
+                if isinstance(tr, tuple):               # an extra leg's: (name, fill)
+                    self.legs[tr[0]].book_fill(tr[1])
+                else:
+                    self._book_fill(tr)
             except Exception as e:                           # noqa: BLE001
                 self.counters["errors"] += 1
                 _log(f"ERROR booking fill {getattr(tr, 'trade_id', '?')}: {e}")
@@ -719,6 +1832,7 @@ class SingleExchangeEngine:
         if tid in self._seen_fills:
             return                       # a re-delivery of a fill already booked
         self._seen_fills.add(tid)
+        self._last_fill_t = time.time()
         if self.reporter is not None:
             # best-effort: False is also "already on file" (a fill from before
             # this run is cut by the replay grace above) — a failed write must
@@ -740,14 +1854,15 @@ class SingleExchangeEngine:
         except Exception as e:                               # noqa: BLE001
             _log(f"ERROR in on_fill(): {e}")
 
-    def _fee_quote(self, tr, price: float) -> Optional[float]:
+    def _fee_quote(self, tr, price: float, venue=None) -> Optional[float]:
         """The fill's fee in the quote currency where it can be told."""
+        venue = venue or self.venue
         if tr.fee is None:
             return None
         ccy = str(tr.fee_currency or "").upper()
-        if not ccy or ccy == str(self.venue.quote).upper() or ccy in _reporting.STABLE_USD:
+        if not ccy or ccy == str(venue.quote).upper() or ccy in _reporting.STABLE_USD:
             return float(tr.fee)
-        if ccy == str(self.venue.base).upper():
+        if ccy == str(venue.base).upper():
             return float(tr.fee) * price
         return None
 
@@ -764,24 +1879,186 @@ class SingleExchangeEngine:
         else:
             self.book = DayBook(day=_day(), pos0=self.pos_units, mid0=None)
 
+    def disable_trading(self, why: str) -> None:
+        """The strategy stops itself: every order of every market pulled and
+        nothing sent until the bot is restarted (the panel shows why)."""
+        if self.trading_disabled:
+            return
+        self.trading_disabled = why
+        _log(f"TRADING DISABLED by the strategy: {why} — every order pulled, none sent "
+             f"until the bot is restarted")
+        self._pull_all("disabled by the strategy")
+        self.intended = []
+        for lg in self._legs():
+            lg.intended = []
+
+    def _confirm_loss(self, now: float) -> tuple[list[str], bool]:
+        """``(reasons to halt on now, confirming)``: a daily-LOSS reason is
+        held back until the venue's position read agrees and the breach has
+        lasted LOSS_CONFIRM_S (other reasons pass at once)."""
+        loss = [r for r in self.limit_reasons if r.startswith("daily loss")]
+        if not loss:
+            self._loss_seen_t = None
+            return self.limit_reasons, False
+        if getattr(self, "_loss_seen_t", None) is None:
+            self._loss_seen_t = now
+            self._read_position(force=True)          # the venue's figure, not the booked one
+            pnl, volume = self._day_totals()
+            volume -= getattr(self, "volume_base", 0.0)
+            self.limit_reasons = limit_reasons(
+                self.book, pnl, max_loss=MAX_DAILY_LOSS_USD,
+                max_volume=None if DAILY_VOLUME_ACTION == "stop" else MAX_DAILY_VOLUME_USD,
+                volume=volume)
+            if not any(r.startswith("daily loss") for r in self.limit_reasons):
+                _log(f"daily loss check: {loss[0]} on the booked position, not on the "
+                     f"venue's — not a loss (no halt)")
+                self._loss_seen_t = None
+                return self.limit_reasons, False
+        others = [r for r in self.limit_reasons if not r.startswith("daily loss")]
+        if now - self._loss_seen_t < LOSS_CONFIRM_S:
+            self.log_once("loss_confirm", f"daily loss check: {loss[0]} — confirming for "
+                                          f"{LOSS_CONFIRM_S:g}s (close-only meanwhile)")
+            return others, True
+        self._last_msgs.pop("loss_confirm", None)
+        return self.limit_reasons, False
+
+    def order_refused(self, what: str) -> None:
+        """An immediate order the venue refused: MAX_REFUSED_IN_A_ROW of them
+        in a row (any market) disable trading until a restart."""
+        self.refused_in_a_row = getattr(self, "refused_in_a_row", 0) + 1
+        self.order_error(what)
+        _log(f"order refused ({self.refused_in_a_row} of {MAX_REFUSED_IN_A_ROW} in a row): "
+             f"{str(what)[:400]}")
+        if self.refused_in_a_row >= MAX_REFUSED_IN_A_ROW:
+            self.disable_trading(f"{self.refused_in_a_row} orders refused in a row by the "
+                                 f"venue — last: {str(what)[:300]}")
+
+    def order_taken(self) -> None:
+        self.refused_in_a_row = 0
+        self.order_ok()
+
+    def order_error(self, what: str) -> None:
+        """An order operation that failed: MAX_ORDER_ERRORS_IN_A_ROW of them in
+        a row (any kind, any market) stop the bot."""
+        if not MAX_ORDER_ERRORS_IN_A_ROW:
+            return
+        self.errors_in_a_row = getattr(self, "errors_in_a_row", 0) + 1
+        if self.errors_in_a_row >= MAX_ORDER_ERRORS_IN_A_ROW and not getattr(self, "error_stop", None):
+            self.error_stop = (f"{self.errors_in_a_row} order errors in a row "
+                               f"(MAX_ORDER_ERRORS_IN_A_ROW) — last: {str(what)[:300]}")
+            _log(f"STOPPING: {self.error_stop}")
+
+    def order_ok(self) -> None:
+        self.errors_in_a_row = 0
+
+    def pending_volume(self) -> float:
+        """The notional of every immediate order sent and not yet confirmed
+        (an IOC awaiting its fill, any market): counted as volume already."""
+        trackers = [getattr(self, "ioc", None)] + [lg.ioc for lg in self._legs()]
+        return sum(float(tr.flight.get("notional") or 0.0) for tr in trackers
+                   if tr is not None and tr.flight)
+
+    def volume_room(self) -> Optional[float]:
+        """What the daily volume limit still allows today (quote currency:
+        every market's fills plus the immediate orders still awaiting theirs;
+        None: no limit)."""
+        if MAX_DAILY_VOLUME_USD is None:
+            return None
+        _, volume = self._day_totals()
+        volume -= getattr(self, "volume_base", 0.0)
+        return max(0.0, float(MAX_DAILY_VOLUME_USD) - volume - self.pending_volume())
+
+    def volume_blocks(self, q: Quote, notional: float) -> Optional[str]:
+        """Why an IMMEDIATE order (IOC, market) may not be sent: it would take
+        the day's volume — fills, plus the orders still awaiting theirs, plus
+        this one at its price — past MAX_DAILY_VOLUME_USD. Counted BEFORE
+        it is sent, so the limit is never crossed. Under
+        DAILY_VOLUME_ACTION 'close_only' an exit still goes; None: allowed."""
+        room = self.volume_room()
+        if room is None or (DAILY_VOLUME_ACTION == "close_only" and q.purpose == "exit"):
+            return None
+        if notional > room + 1e-9:
+            return (f"{notional:,.2f} would cross the daily volume limit "
+                    f"({MAX_DAILY_VOLUME_USD:,.2f}: {room:,.2f} left after the fills and "
+                    f"the orders awaiting theirs)")
+        return None
+
+    def _stop_on_volume(self, why: str) -> None:
+        """DAILY_VOLUME_ACTION 'stop': every order pulled, nothing traded until
+        the bot is restarted (on file, so a restart can re-arm the limit)."""
+        self.volume_stop = why
+        _log(f"daily volume limit: {why} — TRADING DISABLED: every order pulled, none sent "
+             f"until the bot is restarted")
+        self._pull_all("daily volume limit (stop)")
+        self.intended = []
+        self.book.halted = f"{why} (stopped until restart)"
+        self._save_book()
+
+    def _rearm_volume(self) -> None:
+        """A run stopped by the volume limit today: this run's limit counts the
+        volume from here (the restart is the re-arm)."""
+        try:
+            d = json.loads(BOOK_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if ((d.get("day_book") or {}).get("day") != _day()) or self.book.day != _day():
+            return                               # another risk day: nothing carried over
+        if d.get("volume_stop"):
+            _pnl, volume = self._day_totals()
+            self.volume_base = volume
+            self.book.halted = None
+            _log(f"the last run stopped on the daily volume limit: re-armed, the limit counts "
+                 f"from today's {volume:,.0f}")
+            self._save_book()
+        elif d.get("volume_base"):
+            self.volume_base = float(d["volume_base"])      # re-armed earlier today
+
+    def _load_leg_books(self) -> None:
+        try:
+            d = json.loads(BOOK_FILE.read_text(encoding="utf-8")).get("legs") or {}
+        except (OSError, ValueError):
+            d = {}
+        for lg in self._legs():
+            b = (d.get(lg.name) or {}).get("day_book") or {}
+            lg.book = (DayBook.from_dict(b) if b.get("day") == _day()
+                       else DayBook(day=_day(), pos0=lg.pos_units, mid0=None))
+
     def _save_book(self) -> None:
         try:
             _atomic_write(BOOK_FILE, {"engine": "single", "ts_utc": _utcnow(),
                                       "position_units": self.pos_units,
-                                      "day_book": self.book.to_dict()})
+                                      "day_book": self.book.to_dict(),
+                                      "volume_stop": getattr(self, "volume_stop", None),
+                                      "volume_base": getattr(self, "volume_base", 0.0),
+                                      "legs": {lg.name: {"symbol": lg.symbol,
+                                                         "position_units": lg.pos_units,
+                                                         "day_book": lg.book.to_dict()}
+                                               for lg in self._legs()}})
         except OSError as e:
             self.log_once("book_io", f"cannot write {BOOK_FILE.name}: {e}")
 
     def _roll_day(self, now: float) -> None:
         mid = self.mid()
         if self.book.day != _day(now):
-            pnl = self.book.pnl(self.pos_units, mid)
+            pnl, volume = self._day_totals()
             _log(f"risk day {self.book.day} closed: PnL {pnl if pnl is None else round(pnl, 2)}, "
-                 f"volume {self.book.notional:,.0f}" + (" — limits reset" if self.book.halted else ""))
+                 f"volume {volume:,.0f}" + (" — limits reset" if self.book.halted else ""))
             self.book = DayBook(day=_day(now), pos0=self.pos_units, mid0=mid)
+            self.volume_base = 0.0
+            for lg in self._legs():
+                lg.book = DayBook(day=_day(now), pos0=lg.pos_units, mid0=lg.mid())
             self._save_book()
-        elif self.book.mid0 is None and mid is not None:
+            return
+        changed = False
+        if self.book.mid0 is None and mid is not None:
             self.book.mid0, self.book.pos0 = mid, self.pos_units
+            changed = True
+        for lg in self._legs():
+            m = lg.mid()
+            if lg.book.mid0 is None and m is not None:
+                lg.book.mid0, lg.book.pos0 = m, lg.pos_units
+                changed = True
+        if changed:
             self._save_book()
 
     # ── monitoring ───────────────────────────────────────────────────────────
@@ -797,6 +2074,7 @@ class SingleExchangeEngine:
             extra = {"error": f"state(): {e}"}
         close_reasons = (["CLOSE_ONLY"] if CLOSE_ONLY else []) + \
             ([self.book.halted] if self.book.halted else [])
+        tot_pnl, tot_volume = self._day_totals()
         state = {
             "ts_utc": _utcnow(), "engine": "single", "strategy": self.STRATEGY_KEY,
             "strategy_dir": STRATEGY_DIR.name, "project": PROJECT_DIR.name,
@@ -812,11 +2090,16 @@ class SingleExchangeEngine:
             "pos_units": round(self.pos_units, 8), "unit_label": UNIT_LABEL,
             "quoting": self.gate_reason is None, "message": self.gate_reason or "",
             "close_only_reasons": close_reasons,
-            "risk": {"day": self.book.day, "pnl": self.book.pnl(self.pos_units, mid),
-                     "volume": self.book.notional, "fees": self.book.fees,
-                     "fills": self.book.fills, "halted": self.book.halted,
+            "risk": {"day": self.book.day, "pnl": tot_pnl,
+                     "volume": tot_volume,
+                     "fees": self.book.fees + sum(lg.book.fees for lg in self._legs()),
+                     "fills": self.book.fills + sum(lg.book.fills for lg in self._legs()),
+                     "halted": self.book.halted,
                      "max_daily_loss": MAX_DAILY_LOSS_USD,
                      "max_daily_volume": MAX_DAILY_VOLUME_USD,
+                     "daily_volume_action": DAILY_VOLUME_ACTION,
+                     "volume_stop": self.volume_stop,
+                     "trading_disabled": self.trading_disabled,
                      "max_long": MAX_POSITION_UNITS, "max_short": MAX_SHORT_UNITS},
             "orders": [{"key": lv.key, "side": lv.side, "price": lv.price, "size": lv.size,
                         "id": lv.order_id, "purpose": lv.purpose} for lv in self.live.values()],
@@ -824,11 +2107,47 @@ class SingleExchangeEngine:
                           "purpose": q.purpose} for q in self.intended],
             "clamped": self.clamp_notes, "counters": dict(self.counters),
             "last_error": self.last_error, "custom": extra,
+            "legs": {lg.name: lg.state() for lg in self._legs()},
         }
         try:
             _atomic_write(STATE_FILE, state)
         except OSError as e:
             self.log_once("state_io", f"cannot write {STATE_FILE.name}: {e}")
+        self._history(now, state)
+
+    def _history(self, now: float, state: dict) -> None:
+        """One row of figures (numbers only) every HISTORY_S: the strategy's
+        own (state()) by name, then the bot's by dotted path."""
+        if now - getattr(self, "_history_t", 0.0) < HISTORY_S:
+            return
+        self._history_t = now
+        row: dict = {}
+        for k, v in (state.get("custom") or {}).items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v:
+                row[k] = v
+        risk = state.get("risk") or {}
+        for k, v in (("pos_units", state.get("pos_units")), ("risk.pnl", risk.get("pnl")),
+                     ("risk.volume", risk.get("volume"))):
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                row.setdefault(k, v)
+        for name, lg in (state.get("legs") or {}).items():
+            v = lg.get("pos_units")
+            if isinstance(v, (int, float)):
+                row.setdefault(f"legs.{name}.pos_units", v)
+        if not row:
+            return
+        f = _reporting.report_dir(STRATEGY_DIR) / HISTORY_NAME
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            with f.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": round(now, 1), "v": row}) + "\n")
+            if f.stat().st_size > HISTORY_MAX_BYTES:            # keep the newer half
+                lines = f.read_text(encoding="utf-8").splitlines(keepends=True)
+                tmp = f.with_suffix(".tmp")
+                tmp.write_text("".join(lines[len(lines) // 2:]), encoding="utf-8")
+                os.replace(tmp, f)
+        except OSError as e:
+            self.log_once("history_io", f"cannot write {HISTORY_NAME}: {e}")
 
     def _venue_block(self) -> dict:
         t = self.ticker()
@@ -863,14 +2182,27 @@ class SingleExchangeEngine:
         if self.reporter.due(now):
             self.reporter.snapshot(self._venue_block(), self._no_hedge_block(),
                                    live_trading=LIVE_TRADING, now=now)
+        for lg in self._legs():
+            lg.report(now)
 
     # ── teardown ─────────────────────────────────────────────────────────────
     def teardown(self) -> None:
         self._shutdown = True
+        if self.reads is not None:
+            self.reads.stop()
+        try:
+            self._finish_amends()
+        except Exception as e:                               # noqa: BLE001
+            _log(f"WARNING: amends in flight at exit: {e}")
         if LIVE_TRADING and self.venue.client is not None:
             for lv in list(self.live.values()):
                 self._cancel(lv, "shutdown")
             self._cancel_strays()
+        for lg in self._legs():
+            try:
+                lg.teardown()
+            except Exception as e:                           # noqa: BLE001
+                _log(f"WARNING: leg {lg.name} teardown: {e}")
         try:
             self._write_state(time.time(), force=True)
         except Exception:                                    # noqa: BLE001
@@ -891,5 +2223,5 @@ class SingleExchangeEngine:
 
 
 #: the module's base class under the SDK's name (``atjte.sdk.single_exchange``)
-__all__ = ["SingleExchangeEngine", "Quote", "LIVE_TRADING", "SYMBOL_VENUE", "EXCHANGE_ID",
+__all__ = ["IocTracker", "SingleExchangeEngine", "Quote", "LegSpec", "LIVE_TRADING", "SYMBOL_VENUE", "EXCHANGE_ID",
            "UNIT_LABEL"]

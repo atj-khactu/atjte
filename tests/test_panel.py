@@ -22,8 +22,10 @@ from pathlib import Path
 
 from atjte import custom_types as ct
 from atjte import workspace
+from atjte import reporting
 from atjte.literals import read_literals
 from atjte.panel import bars, data, edit, import_screen, importer, prefs
+from atjte.panel import app as app_mod
 
 SAMPLES = Path(ct.__file__).resolve().parent / "samples" / "strategy_types"
 SYMBOL = "BTC/USDC:USDC"                     # the mid_maker sample's venue leg
@@ -237,7 +239,10 @@ class DataTests(PanelBase):
         self.assertEqual((st["pid"], st["live"], st["position"], st["day_pnl"]),
                          (7, True, 0.5, 12.5))
         sections = dict(data.settings_sections(s))
-        self.assertEqual(list(sections)[:2], ["Market", "Strategy"])
+        self.assertEqual(list(sections)[0], "Strategy")          # first, the market in it
+        self.assertNotIn("Market", sections)
+        names = [x.name for x in sections["Strategy"]]
+        self.assertLess(names.index("LIVE_TRADING"), names.index("EXCHANGE_ID"))
         self.assertIn("Exposure Settings", sections)
         size = next(x for x in sections["Exposure Settings"] if x.name == "ORDER_SIZE_UNITS")
         self.assertTrue(size.missing)                      # required, unset
@@ -338,6 +343,40 @@ class EditTests(PanelBase):
         self.put("MAX_SHORT_UNITS", "")                    # empty = None (optional)
         self.assertIsNone(read_literals(self.live)["MAX_SHORT_UNITS"])
         self.assertEqual(self.live.read_text(encoding="utf-8").count("MAX_SHORT_UNITS ="), 1)
+
+    def test_type_hides_engine_settings(self):
+        """manifest hide_engine_settings: off the form, the engine's default
+        kept; one the file sets still shows (as the file's own)."""
+        names = lambda: [st.name for _, items in data.settings_sections(self.s) for st in items]
+        self.assertIn("VENUE_TICKER_STALE_S", names())
+        self.s.manifest.raw["hide_engine_settings"] = ["VENUE_TICKER_STALE_S", "MAX_SHORT_UNITS",
+                                                       "NOT_AN_ENGINE_SETTING"]
+        self.assertEqual(data.hidden_engine_settings(self.s.manifest),
+                         {"VENUE_TICKER_STALE_S", "MAX_SHORT_UNITS"})
+        shown = names()
+        self.assertNotIn("VENUE_TICKER_STALE_S", shown)
+        self.assertNotIn("MAX_SHORT_UNITS", shown)
+        self.assertIn("CLOSE_ONLY", shown)
+        self.live.write_text(self.live.read_text(encoding="utf-8") + "MAX_SHORT_UNITS = 0.3\n",
+                             encoding="utf-8")
+        other = dict(data.settings_sections(self.s)).get("Other settings in the file") or []
+        self.assertEqual([(st.name, st.value) for st in other], [("MAX_SHORT_UNITS", 0.3)])
+        self.s.manifest.raw["hide_engine_settings"] = "VENUE_TICKER_STALE_S"   # not a list
+        self.assertEqual(data.hidden_engine_settings(self.s.manifest), frozenset())
+
+    def test_unexposed_input_off_the_form_and_loss_limit_optional(self):
+        from atjte import custom_types as ct
+        m = self.s.manifest
+        m.inputs[:] = [i for i in m.inputs if i.name != "MAX_DAILY_LOSS_USD"]   # engine's own
+        m.inputs.append(ct.Input("REQUIRE_DAILY_LOSS_LIMIT", "boolean", default=False,
+                                 has_default=True, exposed=False))
+        names = [st.name for _, items in data.settings_sections(self.s) for st in items]
+        self.assertNotIn("REQUIRE_DAILY_LOSS_LIMIT", names)
+        st = self.setting("LIVE_TRADING")
+        self.assertIn("MAX_DAILY_LOSS_USD", edit.problem(self.s, st, True))
+        self.live.write_text(self.live.read_text(encoding="utf-8")
+                             + "REQUIRE_DAILY_LOSS_LIMIT = False\n", encoding="utf-8")
+        self.assertNotIn("MAX_DAILY_LOSS_USD", edit.problem(self.s, st, True) or "")
 
     def test_live_needs_the_limits(self):
         st = self.setting("LIVE_TRADING")
@@ -869,6 +908,16 @@ class ControlTests(PanelBase):
         self.assertFalse(procs.starting(d))
         self.assertTrue(procs.wait_until(lambda: any(
             "hi" in f.read_text(encoding="utf-8") for f in (d / "logs").glob("t_*.log")), 10))
+        # started through the launcher: not this process's child, yet its
+        # exit is seen (and its code, on Windows)
+        e = self.ws.root / "proc2"
+        e.mkdir()
+        pid = procs.spawn([sys.executable, "-c", "raise SystemExit(3)"], e, "t", self.ws.root)
+        proc = procs._starting[e][0]
+        self.assertEqual(proc.pid, pid)
+        self.assertTrue(procs.wait_until(lambda: proc.poll() is not None, 20))
+        self.assertEqual(proc.poll(), 3 if sys.platform == "win32" else proc.poll())
+        self.assertFalse(procs.starting(e))
 
     def test_gateway_setup_and_delete(self):
         from atjte.panel import data, gateway_ctl as ctl
@@ -1168,6 +1217,129 @@ class ChartTests(PanelBase):
         self.write_cache(30 * 24, time.time() - bars.STALE_S["1h"] - 1)
         self.assertTrue(bars.needs_fetch(self.ws, self.s, "1h", 30))          # stale
 
+    def test_strategy_lines_reach_the_chart(self):
+        """state()["chart_lines"] in the heartbeat: checked, then drawn; an
+        old heartbeat's lines are the last run's (not live)."""
+        self.assertEqual(bars.payload(self.ws, self.s, "1h", 30)["lines"], [])   # no bot yet
+        hb = self.s.dir / data.STATE_NAME
+        hb.write_text(json.dumps({"custom": {"chart_lines": [
+            {"price": 126196.2, "label": "ATH", "kind": "high"},
+            {"price": 96414.0, "label": "0.236", "kind": "level"},
+            {"price": "x"}, {"price": -1}, {"price": float("nan")}, "junk",
+            {"price": 50000, "label": "?", "kind": "weird"}]}}), encoding="utf-8")
+        doc = bars.payload(self.ws, self.s, "1h", 30)
+        self.assertEqual([(x["price"], x["label"], x["kind"]) for x in doc["lines"]],
+                         [(126196.2, "ATH", "high"), (96414.0, "0.236", "level"),
+                          (50000.0, "?", "level")])
+        self.assertTrue(doc["lines_live"])
+        old = time.time() - bars.LINES_FRESH_S - 10
+        os.utime(hb, (old, old))
+        doc = bars.payload(self.ws, self.s, "1h", 30)
+        self.assertEqual(len(doc["lines"]), 3)
+        self.assertFalse(doc["lines_live"])                     # a stopped bot's last lines
+
+    def test_positions_every_market_and_totals(self):
+        hb = self.s.dir / data.STATE_NAME
+        hb.write_text(json.dumps({
+            "pos_units": 0.2, "venue": {"symbol": self.s.symbol, "bid": 99.0, "ask": 101.0},
+            "legs": {"perp": {"symbol": "BTC/USD:USD-310404", "pos_units": -0.15,
+                              "bid": 98.0, "ask": 100.0}}}), encoding="utf-8")
+        p = bars.payload(self.ws, self.s, "1h", 30)["positions"]
+        self.assertTrue(p["live"])
+        self.assertEqual([(r["leg"], r["side"], r["size"], r["mark"]) for r in p["rows"]],
+                         [("main", "long", 0.2, 100.0), ("perp", "short", -0.15, 99.0)])
+        self.assertAlmostEqual(p["rows"][0]["value"], 20.0)
+        self.assertAlmostEqual(p["totals"]["net_size"], 0.05)            # same coin
+        self.assertAlmostEqual(p["totals"]["value"], 20.0 - 14.85)
+        self.assertAlmostEqual(p["totals"]["gross"], 20.0 + 14.85)
+        old = time.time() - bars.LINES_FRESH_S - 10
+        os.utime(hb, (old, old))                                         # the bot stopped
+        p = bars.payload(self.ws, self.s, "1h", 30)["positions"]
+        self.assertFalse(p["live"])
+        self.assertEqual([r["mark"] for r in p["rows"]], [None, None])
+        self.assertIsNone(p["totals"]["value"])
+
+    def test_avg_entry_when_the_fee_came_off_the_coin(self):
+        """A spot buy whose fee the venue took in the coin: the position is a
+        little under the fills, and the average entry still shows."""
+        rep = reporting.Reporter(self.s.dir, {})
+        rep.record_fill(reporting.fill_record("okx", trade_id="t1", ts=time.time() - 30,
+                                              side="buy", amount=0.0211707, price=46708.4))
+        (self.s.dir / data.STATE_NAME).write_text(json.dumps({
+            "pos_units": 0.0211633, "venue": {"symbol": self.s.symbol, "bid": 46700.0,
+                                              "ask": 46702.0}}), encoding="utf-8")
+        row = bars.payload(self.ws, self.s, "1h", 30)["positions"]["rows"][0]
+        self.assertAlmostEqual(row["avg"], 46708.4)
+        self.assertAlmostEqual(row["upnl"], (46701.0 - 46708.4) * 0.0211633)
+        (self.s.dir / data.STATE_NAME).write_text(json.dumps({                # far off: none
+            "pos_units": 0.03, "venue": {"symbol": self.s.symbol, "bid": 46700.0,
+                                         "ask": 46702.0}}), encoding="utf-8")
+        self.assertIsNone(bars.payload(self.ws, self.s, "1h", 30)["positions"]["rows"][0]["avg"])
+
+    def test_month_and_year_to_date_every_market(self):
+        now = time.time()
+        for folder, gain in ((self.s.dir, 10.0), (self.s.dir / "legs" / "perp", -3.0)):
+            rep = reporting.Reporter(folder, {})
+            for i, (side, px) in enumerate((("buy", 100.0), ("sell", 100.0 + gain))):
+                rep.record_fill(reporting.fill_record("okx", trade_id=f"{folder.name}{i}",
+                                                      ts=now - 60 + i, side=side, amount=1.0,
+                                                      price=px))
+        p = data.period_pnl(self.s, now)
+        self.assertAlmostEqual(p["mtd"], 7.0)
+        self.assertAlmostEqual(p["ytd"], 7.0)
+        self.assertEqual(data.period_pnl(self.s, now + 400 * 86400), {"mtd": 0.0, "ytd": 0.0})
+
+    def test_symbol_name_and_market_inputs(self):
+        m = self.s.manifest
+        self.addCleanup(m.raw.pop, "symbol_name", None)
+        self.addCleanup(m.raw.pop, "market_inputs", None)
+        m.raw["symbol_name"] = "SPOT_SYMBOL"
+        m.raw["market_inputs"] = ["HALF_SPREAD_BPS", "NOT_AN_INPUT"]
+        secs = dict(data.settings_sections(self.s, self.ws))
+        names = [st.name for st in secs["Strategy"]]
+        self.assertEqual(names[names.index("SPOT_SYMBOL") + 1], "HALF_SPREAD_BPS")
+        self.assertNotIn("HALF_SPREAD_BPS", [st.name for k, v in secs.items() if k != "Strategy"
+                                             for st in v])
+        s = data.strategies(self.ws)[self.s.key]
+        self.assertIn(" + ", s.market)              # both markets in the list
+
+    def test_docs_tab_text(self):
+        """The Docs tab: the type's DOCS.md (else its description), then every
+        input with this strategy's value."""
+        md = data.strategy_docs(self.s, self.ws)
+        self.assertIn("## Settings: this strategy's values", md)
+        self.assertIn("**HALF_SPREAD_BPS**", md)
+        self.assertNotIn("# Own docs", md)
+        f = ct.type_dir(self.s.manifest.name, self.ws) / data.DOCS_FILE
+        self.addCleanup(f.unlink, missing_ok=True)
+        f.write_text("# Own docs\n\nHow it works.", encoding="utf-8")
+        md = data.strategy_docs(self.s, self.ws)
+        self.assertTrue(md.startswith("# Own docs"))
+        self.assertIn("**HALF_SPREAD_BPS**", md)
+
+    def test_orders_and_todays_fills_every_market(self):
+        (self.s.dir / data.STATE_NAME).write_text(json.dumps({
+            "pos_units": 0.0, "venue": {"symbol": self.s.symbol},
+            "orders": [{"side": "buy", "price": 99.0, "size": 0.5, "purpose": "entry", "id": "a"}],
+            "legs": {"perp": {"symbol": "BTC/USD:USD-1", "orders": [
+                {"side": "sell", "price": 101.0, "size": 0.2, "purpose": "entry", "id": "b"}]}}}),
+            encoding="utf-8")
+        o = bars.open_orders(self.s)
+        self.assertEqual([(r["leg"], r["side"], round(r["value"], 6)) for r in o["rows"]],
+                         [("main", "buy", 49.5), ("perp", "sell", 20.2)])
+        now = time.time()
+        day = int(now // 86400) * 86400
+        for folder, rows in ((self.s.dir, [(day - 60, "buy"), (day + 10, "sell")]),
+                             (self.s.dir / "legs" / "perp", [(day + 20, "buy")])):
+            rep = reporting.Reporter(folder, {})
+            for i, (ts, side) in enumerate(rows):
+                rep.record_fill(reporting.fill_record("okx", trade_id=f"{folder.name}{i}",
+                                                      ts=ts, side=side, amount=0.1, price=100.0))
+        f = bars.fills_today(self.s, now)
+        self.assertEqual([(r["leg"], r["side"]) for r in f["rows"]],
+                         [("perp", "buy"), ("main", "sell")])            # newest first, today only
+        self.assertEqual(f["total"], 2)
+
     def test_markers_one_arrow_per_bar_and_side(self):
         t0 = self.now - 7200
         fills = [{"ts": t0 + 10, "side": "buy", "price": 100.0, "amount": 1},
@@ -1448,7 +1620,7 @@ class AppTests(PanelBase):
                 self.assertEqual(app.query_one("#main", ContentSwitcher).current, "overview")
                 key = app.highlighted_strategy()
                 self.assertTrue(key and key.endswith("/mid_maker"), key)
-                self.assertEqual(app.right_tab, 1)                       # its Settings
+                self.assertEqual(app.right_tab, app_mod.TAB_SETTINGS)                       # its Settings
                 rows = {st.name: st for _c, items in app.data["detail"]["sections"]
                         for st in items}
                 self.assertIsNone(rows["GATEWAY"].value)
@@ -1465,14 +1637,14 @@ class AppTests(PanelBase):
                 from atjte.panel.pickers import FilterSelect
                 from atjte.panel.settings_form import SettingsForm
                 form = app.query_one("#bot-form", SettingsForm)
-                gsel = form.query_one("#" + form._wid("Market:GATEWAY"))
+                gsel = form.query_one("#" + form._wid("Strategy:GATEWAY"))
                 gsel.value = "hl_main"
                 await pilot.pause(0.8)
-                sym = form.query_one("#" + form._wid("Market:SYMBOL"))
+                sym = form.query_one("#" + form._wid("Strategy:SYMBOL"))
                 self.assertIsInstance(sym, FilterSelect)
                 sym.choose(SYMBOL)
                 await pilot.pause(0.5)
-                self.assertEqual(set(app.pending[key]), {"Market:GATEWAY", "Market:SYMBOL"})
+                self.assertEqual(set(app.pending[key]), {"Strategy:GATEWAY", "Strategy:SYMBOL"})
                 await pilot.click("#bot-save")
                 await pilot.pause(1.5)
                 s = data.strategies(self.ws)[key]
@@ -1529,7 +1701,7 @@ class AppTests(PanelBase):
     def test_symbol_taken_and_running(self):
         """One project per market + account: a symbol another project trades
         on that account is not offered, and refused; a running bot's
-        gateway / symbol are not changed."""
+        gateway / symbol may be changed (it keeps the old ones until restarted)."""
         dest = self.imported()                       # hl_main / main trades SYMBOL
         other = importer.add(self.ws, self.pkg)
         proj = other.parent.parent
@@ -1541,12 +1713,13 @@ class AppTests(PanelBase):
         with self.assertRaises(ValueError):
             importer.set_symbol(self.ws, proj, SYMBOL)
         (dest / data.STATE_NAME).write_text("{}", encoding="utf-8")      # its bot runs
-        with self.assertRaises(ValueError):
-            importer.switch_gateway(self.ws, dest.parent.parent, None)
         s = data.strategies(self.ws)[f"{dest.parent.parent.name}/{dest.name}"]
         st = next(x for _c, items in data.settings_sections(s, self.ws) for x in items
                   if x.name == "SYMBOL")
-        self.assertIn("running", edit.problem(s, st, None))
+        self.assertIsNone(edit.problem(s, st, None))
+        importer.switch_gateway(self.ws, dest.parent.parent, None)      # not refused
+        with self.assertRaises(ValueError):                              # renaming still is
+            importer.rename_project(self.ws, dest.parent.parent, "renamed")
 
     def test_spot_type_not_offered_cfds(self):
         """A spot strategy is never offered a gateway listing no spot market
@@ -1671,13 +1844,53 @@ class AppTests(PanelBase):
                          [("hedge", {("port", importer.MT5_DEFAULT_PORT, "XAUUSD")})])
         self.assertEqual(importer.project_legs({**lit, "ENGINE": "single"}), [])
 
-    def test_right_click_rename_remove(self):
-        """Main: a right click on a strategy opens its menu; Rename moves the
-        project folder, Remove moves it to the archive — after "are you sure"
-        asked IN the menu (no window over the page)."""
+    def test_going_live_is_confirmed_next_to_the_input(self):
+        """LIVE_TRADING = True asks "are you sure?" in a row under the input
+        (no window over the page); only Yes makes it a change to save."""
+        from textual.widgets import Select
+        from atjte.panel.app import StrategyPanelApp
+        from atjte.panel.edit_screen import ConfirmScreen
+        from atjte.panel.settings_form import SettingsForm
+        proj = importer.add(self.ws, self.pkg).parent.parent
+        key = f"{proj.name}/" + next((proj / "strategies").iterdir()).name
+
+        async def go():
+            app = StrategyPanelApp(self.ws)
+            async with app.run_test(size=(160, 40)) as pilot:
+                await pilot.pause(1.5)
+                app.open_strategy(key)
+                await pilot.pause(1.5)
+                form = app.query_one("#bot-form", SettingsForm)
+                rk = next(r for r, st in form.settings.items() if st.kind == "live")
+                sel = form.query_one("#" + form._wid(rk), Select)
+                sel.value = True
+                await pilot.pause(0.5)
+                self.assertTrue(form.query("#sf-live-confirm"))        # asked in place
+                self.assertFalse(app.screen.query(ConfirmScreen))
+                self.assertFalse(isinstance(app.screen, ConfirmScreen))
+                self.assertNotIn(rk, app.pending.get(key) or {})        # not a change yet
+                await pilot.click("#sf-live-no")
+                await pilot.pause(0.5)
+                self.assertFalse(form.query("#sf-live-confirm"))
+                self.assertIs(sel.value, False)                         # back to the saved
+                self.assertNotIn(rk, app.pending.get(key) or {})
+                sel.value = True
+                await pilot.pause(0.5)
+                await pilot.click("#sf-live-yes")
+                await pilot.pause(0.5)
+                self.assertFalse(form.query("#sf-live-confirm"))
+                self.assertIs((app.pending.get(key) or {})[rk][1], True)
+                self.assertFalse(isinstance(app.screen, ConfirmScreen))
+        asyncio.run(go())
+
+    def test_settings_rename_and_delete(self):
+        """Main has no right-click menu: a strategy is renamed (its NAME, the
+        name Main shows) and deleted on its Settings tab — Delete asks "are
+        you sure" in a menu at the button (no window over the page)."""
         from textual.widgets import Input
         from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import PopupMenu, TextScreen
+        from atjte.panel.edit_screen import PopupMenu
+        from atjte.panel.settings_form import SettingsForm
         proj = importer.add(self.ws, self.pkg).parent.parent
         key = f"{proj.name}/" + next((proj / "strategies").iterdir()).name
 
@@ -1688,55 +1901,45 @@ class AppTests(PanelBase):
                 row = app._strategy_keys.index(key)
                 await pilot.click("#t-strat", offset=(6, row + 1), button=3)
                 await pilot.pause(0.4)
-                self.assertTrue(app.main_shown and app.screen.query(PopupMenu))
-                await pilot.press("enter")                              # Rename…
-                await pilot.pause(0.4)
-                self.assertIsInstance(app.screen, TextScreen)
-                box = app.screen.query_one("#tx-input", Input)
-                self.assertEqual(box.value, proj.name)
-                box.value = "Bad Name"
-                await pilot.press("enter")
-                await pilot.pause(0.3)
-                self.assertIsInstance(app.screen, TextScreen)           # refused, stays
-                box.value = "renamed_one"
-                await pilot.press("enter")
+                self.assertFalse(app.screen.query(PopupMenu))            # no menu
+                app.open_strategy(key)
                 await pilot.pause(1.5)
-                self.assertFalse(proj.exists())
-                new = self.ws.strategies_dir / "renamed_one"
-                self.assertTrue(new.is_dir())
-                key2 = "renamed_one/" + key.split("/")[1]
-                self.assertIn(key2, app._strategy_keys)
-                # Remove from the right-click menu: asked in a popup; Enter =
-                # Cancel (highlighted first), nothing removed
-                row = app._strategy_keys.index(key2)
-                await pilot.click("#t-strat", offset=(6, row + 1), button=3)
-                await pilot.pause(0.4)
-                await pilot.press("up", "enter")                        # Remove…
+                self.assertEqual(app.right_tab, app_mod.TAB_SETTINGS)
+                form = app.query_one("#bot-form", SettingsForm)
+                box = form.query_one("#" + form._wid("Strategy:NAME"), Input)
+                self.assertEqual(box.value, "Mid maker")                # the template's
+                box.value = "  My   maker "
+                await pilot.pause(0.3)
+                await pilot.click("#bot-save")
+                await pilot.pause(1.5)
+                self.assertEqual(app.data["strategies"][key].label, "My maker")
+                self.assertTrue(proj.is_dir())                          # the folder stays
+                self.assertIn("My maker", str(app.query_one("#t-strat").get_row_at(row)[0]))
+                # Delete (the form's last row): asked in a popup; Enter = Cancel
+                app.query_one("#bot-delete").scroll_visible(animate=False)
+                await pilot.pause(0.3)
+                await pilot.click("#bot-delete")
                 await pilot.pause(0.4)
                 self.assertTrue(app.main_shown)                         # no dialog
                 menu = app.screen.query_one(PopupMenu)
-                self.assertIn("Remove renamed_one?", str(menu.get_option_at_index(0).prompt))
+                self.assertIn(f"Remove {proj.name}?", str(menu.get_option_at_index(0).prompt))
                 self.assertEqual(menu.highlighted_option.id, "cancel")
                 await pilot.press("enter")
                 await pilot.pause(0.6)
-                self.assertTrue(new.is_dir())
-                self.assertFalse(app.screen.query(PopupMenu))
-                # from the keyboard (Delete): the same question at the row
-                app.query_one("#t-strat").focus()
-                app.query_one("#t-strat").move_cursor(row=app._strategy_keys.index(key2))
-                await pilot.press("delete")
+                self.assertTrue(proj.is_dir())
+                app.query_one("#bot-delete").scroll_visible(animate=False)
+                await pilot.pause(0.3)
+                await pilot.click("#bot-delete")
                 await pilot.pause(0.4)
-                self.assertTrue(app.main_shown)
-                menu = app.screen.query_one(PopupMenu)
                 await pilot.press("up", "enter")                        # Yes, remove
                 await pilot.pause(1.5)
-                self.assertFalse(new.exists())
-                self.assertTrue((self.ws.archive_dir / "renamed_one").is_dir())
-                self.assertNotIn(key2, app._strategy_keys)
+                self.assertFalse(proj.exists())
+                self.assertTrue((self.ws.archive_dir / proj.name).is_dir())
+                self.assertNotIn(key, app._strategy_keys)
         asyncio.run(go())
 
     def test_save_as_preset_and_add_from_it(self):
-        """Right click -> Save strategy…: the saved strategy is offered
+        """Settings -> Save strategy: the saved strategy is offered
         under its template in New Strategy, and picking it adds one."""
         from textual.widgets import Input
         from atjte import presets
@@ -1750,11 +1953,9 @@ class AppTests(PanelBase):
             app = StrategyPanelApp(self.ws)
             async with app.run_test(size=(160, 40)) as pilot:
                 await pilot.pause(1.5)
-                row = app._strategy_keys.index(key)
-                await pilot.click("#t-strat", offset=(6, row + 1), button=3)
-                await pilot.pause(0.4)
-                self.assertTrue(app.main_shown and app.screen.query(PopupMenu))
-                await pilot.press("down", "enter")                      # Save strategy…
+                app.open_strategy(key)
+                await pilot.pause(1.5)
+                app.strategy_command(key, "preset")                     # Save strategy…
                 await pilot.pause(0.4)
                 self.assertIsInstance(app.screen, TextScreen)
                 app.screen.query_one("#tx-input", Input).value = "quiet"
@@ -1842,7 +2043,7 @@ class AppTests(PanelBase):
                 await pilot.press("enter")              # Enter: Main's Settings tab
                 await pilot.pause(1.5)
                 self.assertEqual(app.query_one("#main", ContentSwitcher).current, "overview")
-                self.assertEqual(app.right_tab, 1)
+                self.assertEqual(app.right_tab, app_mod.TAB_SETTINGS)
                 self.assertFalse(app.chart_state()["show"])       # no chart over it
                 # "+ Add new strategy ▾", top right: a menu of the workspace's packages
                 await pilot.click("#ov-add")
@@ -2028,10 +2229,16 @@ class AppTests(PanelBase):
                 await pilot.pause(0.5)
                 self.assertEqual(app.query_one("#main").current, "overview")
                 self.assertEqual(app.right_tab, 0)
-                # the tab row: a click on "Settings"
-                await pilot.click("#ov-tabs", offset=(10, 0))
+                # the tab row: " Overview " " PnL " " Settings " -- a click on "PnL"
+                await pilot.click("#ov-tabs", offset=(13, 0))
+                await pilot.pause(0.5)
+                self.assertEqual(app.right_tab, app_mod.TAB_PNL)
+                self.assertEqual(app.query_one("#ov-right").current, "ov-chart-body")
+                self.assertIsNone(app.model.selected)
+                # ... then "Settings"
+                await pilot.click("#ov-tabs", offset=(20, 0))
                 await pilot.pause(1.5)
-                self.assertEqual(app.right_tab, 1)
+                self.assertEqual(app.right_tab, app_mod.TAB_SETTINGS)
                 self.assertEqual(app.model.selected, key)
                 self.assertFalse(app.query_one("#bot-start").disabled)    # stopped
                 self.assertTrue(app.query_one("#bot-stop").disabled)

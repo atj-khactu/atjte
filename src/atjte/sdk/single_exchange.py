@@ -18,7 +18,7 @@ A strategy supplies ONE method, :meth:`SingleExchangeBot.quotes`::
             return [self.quote("buy", mid - off, SIZE),
                     self.quote("sell", mid + off, SIZE)]
 
-``quotes()`` is called every loop turn (``QUOTE_INTERVAL_S``, sooner on a
+``quotes()`` is called every loop turn (``POLL_INTERVAL_S``, sooner on a
 ticker push) and returns the orders that SHOULD rest now: an ABSOLUTE limit
 price and a size in BASE UNITS each, keyed (``key``, default
 ``<side>-<n>``). The engine rounds them to the market, applies its limits
@@ -29,6 +29,22 @@ streams are live (websocket or sleep), and pulls everything when they are
 not. ``purpose='exit'`` orders go out reduce-only where the venue has the
 flag. ``LIVE_TRADING = False`` sends nothing (DRY RUN: the heartbeat shows
 the intended orders).
+
+EXTRA MARKETS on the same gateway (a spot leg and a perpetual hedging it,
+say): return them from :meth:`SingleExchangeBot.extra_legs` and name one
+with ``leg=`` wherever a market is meant::
+
+    def extra_legs(self):
+        return {"perp": LegSpec(PERP_SYMBOL, market_kind="swap", max_long=0,
+                                max_short=CAP)}
+
+    def quotes(self):
+        return [self.quote("buy", self.best_bid(), 0.1),                  # own market
+                self.quote("sell", self.best_ask("perp"), 0.1, leg="perp")]
+
+Each leg has its own caps, position (``self.position("perp")``), orders
+and report folder; the daily loss and volume limits count every market
+together, and one market's stream down pulls the orders of all of them.
 """
 from __future__ import annotations
 
@@ -36,12 +52,12 @@ from typing import Any, Optional
 
 from atjte import custom_types as _ct
 from atjte.engines.single.logic import Quote
-from atjte.engines.single.single_engine import (UNIT_LABEL, SingleExchangeEngine,
+from atjte.engines.single.single_engine import (UNIT_LABEL, LegSpec, SingleExchangeEngine,
                                                 _log)
 
 import strategy_settings as _S
 
-__all__ = ["SingleExchangeBot", "Quote", "setting", "log", "UNIT_LABEL"]
+__all__ = ["SingleExchangeBot", "Quote", "LegSpec", "setting", "log", "UNIT_LABEL"]
 
 log = _log
 
@@ -71,25 +87,36 @@ class SingleExchangeBot(SingleExchangeEngine):
             cls.STRATEGY_LABEL = m.label
 
     def quote(self, side: str, price: float, size: float, *, key: Optional[str] = None,
-              purpose: str = "entry", post_only: bool = True) -> Quote:
+              purpose: str = "entry", post_only: bool = True,
+              leg: Optional[str] = None, ioc: bool = False) -> Quote:
         """One wanted order (absolute price, base units). Give each order
         tracked separately its own *key*; the default numbers them per side
-        in the order :meth:`quotes` returns them."""
+        in the order :meth:`quotes` returns them. *leg*: one of
+        :meth:`extra_legs` (default the strategy's own market). *ioc*: sent
+        once as an immediate-or-cancel limit at *price* (a taker order, a
+        market order with a price limit) — while its fill is awaited
+        (:meth:`orders_in_flight`) no other IOC goes to that market."""
         if key is None:
             key = f"{side}-{purpose}"
         return Quote(key=key, side=side, price=float(price), size=float(size),
-                     purpose=purpose, post_only=bool(post_only))
+                     purpose=purpose, post_only=bool(post_only) and not ioc,
+                     leg=str(leg or ""), ioc=bool(ioc))
 
-    def position(self) -> float:
+    def position(self, leg: Optional[str] = None) -> float:
         """The signed position in base units (long > 0)."""
+        if leg:
+            return float(self.legs[leg].pos_units)
         return float(self.pos_units)
 
-    def best_bid(self) -> Optional[float]:
-        t = self.ticker()
+    def _ticker_of(self, leg: Optional[str]):
+        return self.legs[leg].ticker() if leg else self.ticker()
+
+    def best_bid(self, leg: Optional[str] = None) -> Optional[float]:
+        t = self._ticker_of(leg)
         return float(t.bid) if t is not None and t.bid else None
 
-    def best_ask(self) -> Optional[float]:
-        t = self.ticker()
+    def best_ask(self, leg: Optional[str] = None) -> Optional[float]:
+        t = self._ticker_of(leg)
         return float(t.ask) if t is not None and t.ask else None
 
     def _banner(self) -> None:

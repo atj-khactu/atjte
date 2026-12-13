@@ -43,6 +43,8 @@ ctrader = ["protobuf>=4.21"]
 ibkr = ["ib_async>=2.0"]
 # Databento market data (the Databento gateway: historical + live bars).
 databento = ["databento>=0.87"]
+# The ATJ Feed gateway (atjte.gateways.atjfeed): the venues' public websockets.
+atjfeed = ["websockets>=14"]
 # The Strategy Panel (atjte panel): Textual; textual-serve for `atjte panel --web`.
 panel = ["textual>=8.2,<9", "textual-serve>=1.1,<2"]
 # The Backtester (atjte backtester): the panel's UI + Lambda, its AI assistant (Claude).
