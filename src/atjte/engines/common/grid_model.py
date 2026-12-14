@@ -12,6 +12,9 @@ The *zero rule* — buy only while the band level is below 0, sell only while
 it is above 0 (PAXG structurally trades at a discount to the CFD, and spot
 can only sell what it holds) — is a parameter here (``zero_rule``, default
 True); the bots pass their ``BB_ZERO_RULE`` setting.
+``zero_band`` (``BB_ZERO_BAND``, spread points, default 0) widens it: a buy
+entry is allowed while its level is below +band, a sell entry while above
+-band, so within ±band of 0 both sides enter (2026-12-10, USDC/EUR 0.0003).
 
 Signs on spot: the position these functions work on is
 ``holdings − BASE_INVENTORY_OZ``, so a NEGATIVE position means base
@@ -67,7 +70,8 @@ def bollinger_orders(inv: float, mean: float, std: float, std_mult: float,
                      clip: float, min_size: float = 0.0,
                      max_pos: Optional[float] = None,
                      exit_mult: float = 0.0,
-                     zero_rule: bool = True) -> list[DesiredOrder]:
+                     zero_rule: bool = True,
+    zero_band: float = 0.0) -> list[DesiredOrder]:
     """Long-side Bollinger quoting: sizes are HARD-CLAMPED to the exposure
     limits so no fill can ever breach them.
 
@@ -91,7 +95,7 @@ def bollinger_orders(inv: float, mean: float, std: float, std_mult: float,
                                 round(exit_size, 8)))
     lower = mean - std_mult * std
     entry = clip if max_pos is None else min(clip, max_pos - inv)
-    if (lower < 0.0 or not zero_rule) and entry >= floor:
+    if (lower < zero_band or not zero_rule) and entry >= floor:
         out.append(DesiredOrder("boll-entry", "buy", "entry", 1,
                                 _lvl(lower), round(entry, 8)))
     return out
@@ -102,7 +106,8 @@ def bollinger_short_orders(short: float, mean: float, std: float,
                            min_size: float = 0.0,
                            max_short: Optional[float] = None,
                            exit_mult: float = 0.0,
-                           zero_rule: bool = True) -> list[DesiredOrder]:
+                           zero_rule: bool = True,
+    zero_band: float = 0.0) -> list[DesiredOrder]:
     """The mirror of :func:`bollinger_orders` for the SHORT side: ``short``
     >= 0 is how many oz the position is short. Sizes are HARD-CLAMPED like
     the long side:
@@ -126,7 +131,7 @@ def bollinger_short_orders(short: float, mean: float, std: float,
                                 round(exit_size, 8)))
     upper = mean + std_mult * std
     entry = clip if max_short is None else min(clip, max_short - s)
-    if (upper > 0.0 or not zero_rule) and entry >= floor:
+    if (upper > -zero_band or not zero_rule) and entry >= floor:
         out.append(DesiredOrder("boll-entry-S", "sell", "entry", 1,
                                 _lvl(upper), round(entry, 8)))
     return out
@@ -137,7 +142,8 @@ def bollinger_two_sided(pos: float, mean: float, std: float, std_mult: float,
                         max_pos: Optional[float] = None,
                         exit_mult: float = 0.0, short: bool = True,
                         max_short: Optional[float] = None,
-                        zero_rule: bool = True) -> list[DesiredOrder]:
+                        zero_rule: bool = True,
+    zero_band: float = 0.0) -> list[DesiredOrder]:
     """The complete desired order set for the SIGNED position ``pos`` (+ long,
     − short): the long-side band quoting (:func:`bollinger_orders`) for the
     part above zero and, with ``short`` on, its mirror
@@ -149,12 +155,14 @@ def bollinger_two_sided(pos: float, mean: float, std: float, std_mult: float,
     a time and the bot's own quotes can never cross."""
     out = bollinger_orders(max(pos, 0.0), mean, std, std_mult, clip,
                            min_size=min_size, max_pos=max_pos,
-                           exit_mult=exit_mult, zero_rule=zero_rule)
+                           exit_mult=exit_mult, zero_rule=zero_rule,
+                           zero_band=zero_band)
     if short:
         out += bollinger_short_orders(max(-pos, 0.0), mean, std, std_mult,
                                       clip, min_size=min_size,
                                       max_short=max_short,
-                                      exit_mult=exit_mult, zero_rule=zero_rule)
+                                      exit_mult=exit_mult, zero_rule=zero_rule,
+                                      zero_band=zero_band)
     return out
 
 
@@ -162,7 +170,8 @@ def bollinger_ladder_orders(inv: float, mean: float, std: float, cap: float,
                             clip: float, entry_ladder: list,
                             exit_ladder: list,
                             min_size: float = 0.0,
-                            zero_rule: bool = True) -> list[DesiredOrder]:
+                            zero_rule: bool = True,
+    zero_band: float = 0.0) -> list[DesiredOrder]:
     """Laddered long-side Bollinger quoting (bollinger_bot's BB_*_LADDER):
     the long range [0, ``cap``] is cut into slices, each with its own σ
     level. Both ladders are ``[(cum_fraction_of_cap, sigma_mult), ...]`` with
@@ -205,7 +214,7 @@ def bollinger_ladder_orders(inv: float, mean: float, std: float, cap: float,
         headroom = min(max(hi - max(inv, lo), 0.0), hi - lo)
         size = min(headroom, clip)
         level = mean - mult * std
-        if (level < 0.0 or not zero_rule) and size >= floor:
+        if (level < zero_band or not zero_rule) and size >= floor:
             out.append(DesiredOrder(f"boll-entry-L{i + 1}", "buy", "entry",
                                     i + 1, _lvl(level),
                                     round(size, 8)))
@@ -216,7 +225,8 @@ def bollinger_short_ladder_orders(short: float, mean: float, std: float,
                                   cap: float, clip: float, entry_ladder: list,
                                   exit_ladder: list,
                                   min_size: float = 0.0,
-                                  zero_rule: bool = True) -> list[DesiredOrder]:
+                                  zero_rule: bool = True,
+    zero_band: float = 0.0) -> list[DesiredOrder]:
     """Mirror of :func:`bollinger_ladder_orders` for the short side: the
     short range [0, ``cap``] is cut into the same cumulative-fraction slices.
     Entry slice i SELLS at mean + its sigma_mult·σ (with ``zero_rule`` only
@@ -247,7 +257,7 @@ def bollinger_short_ladder_orders(short: float, mean: float, std: float,
         headroom = min(max(hi - max(s, lo), 0.0), hi - lo)
         size = min(headroom, clip)
         level = mean + mult * std
-        if (level > 0.0 or not zero_rule) and size >= floor:
+        if (level > -zero_band or not zero_rule) and size >= floor:
             out.append(DesiredOrder(f"boll-entry-S{i + 1}", "sell", "entry",
                                     i + 1, _lvl(level),
                                     round(size, 8)))
@@ -828,3 +838,26 @@ def allocate_inventory(orders: list[DesiredOrder], ref_mid: float,
         if size >= floor:
             kept.append(o if size == o.size else replace(o, size=round(size, 8)))
     return kept
+
+
+def clamp_exit_levels(orders: list[DesiredOrder],
+                      limit: Optional[float]) -> list[DesiredOrder]:
+    """Exits kept within ``limit`` of zero (``BB_EXIT_ZERO_LIMIT``, spread
+    points; None = off): a SELL exit (out of a long) never below ``-limit``,
+    a BUY exit (covering a short) never above ``+limit``. An exit band that
+    sits further out is quoted AT the limit instead, so the exit still rests
+    and fills once the spread comes back; entries are untouched (the zero
+    rule gates them). The order's limit price is reference + level, so a fill
+    is never worse than that."""
+    if limit is None:
+        return orders
+    lim = abs(float(limit))
+    out: list[DesiredOrder] = []
+    for o in orders:
+        if o.purpose == "exit":
+            if o.side == "sell" and o.level < -lim:
+                o = replace(o, level=-lim)
+            elif o.side == "buy" and o.level > lim:
+                o = replace(o, level=lim)
+        out.append(o)
+    return out

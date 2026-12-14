@@ -284,7 +284,7 @@ class GridFuturesBot(GridBot):
     STRATEGY_KEY = "grid_futures"
     STRATEGY_LABEL = "grid futures bot"
     #: spot and futures are separate types (2026-12-01): this one trades a
-    #: perpetual or a dated future only (ArbBot._check_market_kind)
+    #: perpetual or a dated future only (CrossExchangeEngine._check_market_kind)
     MARKET_ONLY = "futures"
     MARKET_ALT_TYPE = "grid_futures_spot"
 

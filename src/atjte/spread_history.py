@@ -201,6 +201,11 @@ def venue_client(exchange_id: str, symbol: str, *, gateway_port: int, account: s
         opts["account"] = account or "main"
     if network:
         opts["network"] = network
+    if _venues.normalise(exchange_id) == "mt5":
+        # an MT5 symbol's connector wants a magic: a read-only lease sends
+        # nothing and is never checked against the bots' magics
+        opts["magic"] = READONLY_MAGIC
+        opts.pop("account", None)
     venue = Venue(exchange_id, symbol,
                   client_path=_venues.gateway_connector(exchange_id, fix=fix),
                   client_options=opts)

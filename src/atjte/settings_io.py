@@ -24,10 +24,20 @@ def _read(path):
         return fh.read()
 
 
+#: Called with the path after every write here: a reader that caches a
+#: file's parse (the panel's registry) drops it at once.
+WRITE_HOOKS = []
+
+
 def _write(path, text):
     # newline='' keeps our explicit '\n' joins from being doubled on Windows.
     with open(path, 'w', encoding='utf-8', newline='') as fh:
         fh.write(text)
+    for hook in list(WRITE_HOOKS):
+        try:
+            hook(path)
+        except Exception:                                   # noqa: BLE001
+            pass
 
 
 def _node_source(lines, node):

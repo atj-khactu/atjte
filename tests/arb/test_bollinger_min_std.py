@@ -98,8 +98,8 @@ class FastPassSignatureTest(unittest.TestCase):
         """2026-11-16: the engine's loop calls fast_pass(now, xau); the
         Bollinger override took only ``now``, so every pass raised."""
         import inspect
-        from atjte.engines.arb.arb_bot import ArbBot
-        base = list(inspect.signature(ArbBot.fast_pass).parameters)
+        from atjte.engines.arb.arb_bot import CrossExchangeEngine
+        base = list(inspect.signature(CrossExchangeEngine.fast_pass).parameters)
         mine = list(inspect.signature(bb.BollingerBot.fast_pass).parameters)
         self.assertEqual(mine, base)
 
@@ -126,6 +126,27 @@ class MarketKindTest(unittest.TestCase):
         self._bot(bls.BollingerLadderSpotBot, False)._check_market_kind()
         with self.assertRaisesRegex(RuntimeError, "spot pairs only.*use the bollinger "):
             self._bot(bls.BollingerLadderSpotBot, True)._check_market_kind()
+
+
+@unittest.skipIf(bb is None, "another strategy's settings are bound in this interpreter")
+class ExitLadderTest(unittest.TestCase):
+    """2026-12-02 USDC/EUR: the 2 sigma slice exits at the 1 sigma band - an
+    exit before the mean (sigma_mult < 0) - but never at or below its entry."""
+
+    def test_an_exit_before_the_mean_is_allowed(self):
+        bb._check_ladder("BB_EXIT_LADDER", [(0.5, 0.0), (1.0, -1.0)], negative=True)
+        bb._check_exits_beyond_entries([(0.5, 1.0), (1.0, 2.0)], [(0.5, 0.0), (1.0, -1.0)])
+
+    def test_the_entry_ladder_stays_non_negative(self):
+        with self.assertRaises(RuntimeError):
+            bb._check_ladder("BB_ENTRY_LADDER", [(1.0, -1.0)])
+
+    def test_an_exit_at_or_past_its_entry_is_refused(self):
+        with self.assertRaises(RuntimeError):     # the 1 sigma slice out at -1 sigma
+            bb._check_exits_beyond_entries([(0.5, 1.0), (1.0, 2.0)],
+                                           [(0.5, -1.0), (1.0, -1.0)])
+        with self.assertRaises(RuntimeError):     # past the 2 sigma entry
+            bb._check_exits_beyond_entries([(0.5, 1.0), (1.0, 2.0)], [(0.5, 0.0), (1.0, -2.5)])
 
 
 if __name__ == "__main__":

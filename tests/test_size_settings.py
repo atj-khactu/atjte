@@ -1,5 +1,5 @@
 """SIZE_UNIT = 'contracts' converts each strategy type's SIZE_SETTINGS by
-name (ArbBot._sizes_to_units). A name the type does not hold at module level
+name (CrossExchangeEngine._sizes_to_units). A name the type does not hold at module level
 would be skipped without a word, leaving a size in contracts that the bot
 reads as base units — so every name must be one of the module's globals.
 Read from the source: importing a type binds a strategy project.

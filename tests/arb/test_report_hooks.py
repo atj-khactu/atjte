@@ -341,7 +341,7 @@ class ReportHooksTest(unittest.TestCase):
         calls, fills = self._catch_up([self._t("down-1", seed + 3600),
                                        self._t("down-2", seed + 7200, "sell"),
                                        self._t("down-3", seed + 9000)], seed)
-        self.assertEqual(calls[0], int((seed + 7200 - pb.ArbBot.FILL_CATCHUP_OVERLAP_S) * 1000))
+        self.assertEqual(calls[0], int((seed + 7200 - pb.CrossExchangeEngine.FILL_CATCHUP_OVERLAP_S) * 1000))
         self.assertEqual([f["id"] for f in fills], ["down-1", "down-2", "down-3"])
 
     def test_a_caught_up_contract_is_booked_in_base_units(self):

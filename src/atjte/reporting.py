@@ -470,15 +470,29 @@ def fx_candidates(ccy: str) -> list[tuple[str, bool]]:
             + [(v.format(ccy=ccy), True) for v in FX_INVERSE_VARIANTS])
 
 
+def client_inverts(client, symbol: str) -> bool:
+    """The client hands ``symbol`` out already inverted (an inverse-hedge
+    MT5 client: EURUSD quoted as 1 / EURUSD for a USDC/EUR hedge)."""
+    f = getattr(client, "_is_inv", None)
+    try:
+        return bool(f(symbol)) if callable(f) else False
+    except Exception:
+        return False
+
+
 def resolve_fx_symbol(client, ccy: str) -> Optional[tuple[str, bool]]:
-    """The first of :func:`fx_candidates` the terminal quotes, or None."""
+    """The first of :func:`fx_candidates` the terminal quotes, or None. The
+    flag says whether the price AS THIS CLIENT RETURNS IT is USD per unit
+    (False) or its inverse (True): a client that already inverts the symbol
+    flips it (2026-12-01: an inverse EURUSD hedge client made a EUR account
+    read 0.92 USD per EUR instead of 1.09)."""
     for sym, inverse in fx_candidates(ccy):
         try:
             t = client.get_ticker(sym)
         except Exception:
             continue
         if t and t.bid and t.ask:
-            return sym, inverse
+            return sym, inverse != client_inverts(client, sym)
     return None
 
 
@@ -511,7 +525,9 @@ def write_fx_daily(rdir: Path, ccy: str, symbol: str, inverse: bool,
     write it atomically. Returns how many days the file holds."""
     old = read_fx_daily(rdir) or {}
     merged: dict[int, float] = {}
-    if old.get("ccy") == ccy:
+    # a file written with the other flag holds rates read the other way
+    # round (2026-12-01: the inverse-client bug) - it is not merged
+    if old.get("ccy") == ccy and bool(old.get("inverse")) == bool(inverse):
         merged.update({int(t): float(r) for t, r in old.get("points") or ()})
     merged.update({int(t): float(r) for t, r in points})
     doc = {"ccy": ccy, "symbol": symbol, "inverse": bool(inverse),
@@ -912,6 +928,12 @@ class Reporter:
                 return True
             return False
 
+    def record_transfer(self, record: dict) -> bool:
+        """Append one deposit / withdrawal on a spot account
+        (:func:`atjte.engines.arb.transfers.transfer_record`), 2026-12-02."""
+        with self._lock:
+            return bool(self._append([record]))
+
     def record_funding(self, record: dict) -> bool:
         """Append one funding settlement (:func:`funding_record`); True when
         it was new. One read from the venue's payment history carries an
@@ -1220,6 +1242,8 @@ class Reporter:
                 mid = (float(t.bid) + float(t.ask)) / 2.0
                 if mid <= 0:
                     continue
+                if not self._fx_symbol:     # as the client returns it (resolve_fx_symbol)
+                    inverse = inverse != client_inverts(client, sym)
                 self._fx_symbol, self._fx_inverse = sym, inverse
                 return 1.0 / mid if inverse else mid
         self._warn("mt5_fx", f"no {ccy}USD or USD{ccy} quote on the terminal — MT5 "
@@ -1428,6 +1452,10 @@ class Report:
     def funding(self, since_ts: Optional[float] = None) -> list[dict]:
         return [r for r in self.trades(since_ts) if r.get("kind") == "funding"]
 
+    def transfers(self, since_ts: Optional[float] = None) -> list[dict]:
+        """Deposits / withdrawals on a spot account (``transfer`` records)."""
+        return [r for r in self.trades(since_ts) if r.get("kind") == "transfer"]
+
     def bars(self, since_ts: Optional[float] = None) -> list[dict]:
         f = self.dir / BARS_FILE
         try:
@@ -1495,6 +1523,23 @@ class Report:
         v_ccy = (vm.get("ccy") or "USD").upper()
         v_fx = fx if (v_ccy == ccy and v_ccy not in STABLE_USD) else None
         v_rate = _f(vm.get("usd_rate")) or 1.0
+        # a SPOT pair quoted outside USD (USDC/EUR, 2026-12-02): its replay
+        # is in the quote currency - converted at the day's close of that
+        # currency where the hedge account keeps one, else today's price of
+        # it from the valued balances; its deposits / withdrawals move the
+        # replay's position without PnL
+        q_ccy = str(v.get("quote") or "").upper()
+        q_rate = q_fx = None
+        sym = str(v.get("symbol") or "")
+        if v.get("market_kind") == "spot" and q_ccy and q_ccy not in STABLE_USD:
+            assets = ((v.get("balances") or {}).get("value") or {}).get("assets") or []
+            q_rate = next((_f(a.get("price")) for a in assets
+                           if str(a.get("code")).upper() == q_ccy), None)
+            q_fx = fx if q_ccy == ccy else None
+            if q_rate:
+                v_rate = q_rate
+        from .engines.arb.transfers import transfers_as_fills
+        xfers = transfers_as_fills(self.transfers(), sym) if sym else []
         out = accounting.daily_pnl(self.fills(), self.deals(), magic,
                                    funding=self.funding(), since_ts=since,
                                    until_ts=until_ts, contract=contract,
@@ -1504,7 +1549,9 @@ class Report:
                                    venue_deals=self.venue_deals(),
                                    venue_magic=v.get("magic"),
                                    venue_rate=v_rate, venue_fx=v_fx,
-                                   mt5_price_rate=v_rate / (_f(mt5.get("fx_rate")) or 1.0))
+                                   mt5_price_rate=v_rate / (_f(mt5.get("fx_rate")) or 1.0),
+                                   transfers=xfers, quote_fx=q_fx,
+                                   quote_rate=q_rate if (q_rate or q_fx) else None)
         sm = out["summary"]
         sm["mt5_ccy"] = ccy
         sm["mt5_fx_missing"] = (ccy not in STABLE_USD and not spot

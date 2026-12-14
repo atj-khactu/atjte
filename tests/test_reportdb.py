@@ -327,7 +327,9 @@ class ReaderTest(Case):
         self.snapshot()
         self.write_trades([fill(1), fill(2), deal(501), deal(502),
                            {"kind": "funding", "venue": "hyperliquid", "symbol": "X",
-                            "ts": NOW - 100, "usd": -0.1, "id": "f1"}])
+                            "ts": NOW - 100, "usd": -0.1, "id": "f1"},
+                           {"kind": "transfer", "venue": "okx", "symbol": "X", "ts": NOW - 50,
+                            "asset": "USDC", "amount": 500.0, "price": 0.92}])
         self.write_bars([{"ts": int(NOW // 60 * 60) - 60, "venue": 1.14, "mt5": 1.1405}])
         # a twin on the same contract: shares fill t1 and deal 501, has its own t9
         with (self.rep2 / "trades.jsonl").open("w", encoding="utf-8") as f:
@@ -345,7 +347,7 @@ class ReaderTest(Case):
     def test_each_strategy_reads_back_its_own_file(self):
         for type_ in ("grid_bot", "boll_bot"):
             f, b = self.reports(type_)
-            for what in ("fills", "deals", "funding"):
+            for what in ("fills", "deals", "funding", "transfers"):
                 self.assertEqual(sorted(json.dumps(r, sort_keys=True)
                                         for r in getattr(f, what)()),
                                  sorted(json.dumps(r, sort_keys=True)

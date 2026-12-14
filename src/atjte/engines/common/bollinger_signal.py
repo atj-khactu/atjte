@@ -41,18 +41,20 @@ def bands(values: Sequence[float], min_std: Optional[float] = None
 def ladder_orders(pos: float, mean: float, std: float, *, long_cap: float,
                   short_cap: float, clip: float, entry_ladder: list,
                   exit_ladder: list, min_size: float = 0.0,
-                  zero_rule: bool = False, short: bool = True) -> list[DesiredOrder]:
+                  zero_rule: bool = False, short: bool = True,
+                  zero_band: float = 0.0) -> list[DesiredOrder]:
     """The Bollinger ladder for the signed position ``pos`` (+ long):
     the long side's entries and exits, and the short side's when ``short``
     and ``short_cap`` > 0."""
     out = bollinger_ladder_orders(max(pos, 0.0), mean, std, cap=long_cap, clip=clip,
                                   entry_ladder=entry_ladder, exit_ladder=exit_ladder,
-                                  min_size=min_size, zero_rule=zero_rule)
+                                  min_size=min_size, zero_rule=zero_rule,
+                                  zero_band=zero_band)
     if short and (short_cap or 0) > 0:
         out += bollinger_short_ladder_orders(max(-pos, 0.0), mean, std, cap=short_cap,
                                              clip=clip, entry_ladder=entry_ladder,
                                              exit_ladder=exit_ladder, min_size=min_size,
-                                             zero_rule=zero_rule)
+                                             zero_rule=zero_rule, zero_band=zero_band)
     return out
 
 

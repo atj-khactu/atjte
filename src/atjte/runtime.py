@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from . import templates, workspace as _ws
+from . import custom_types, templates, workspace as _ws
 from .literals import read_literals
 
 IDENTITY_SETTING_NAMES = ("SYMBOL_KRAKEN", "SYMBOL_MT5", "MT5_MAGIC")
@@ -212,6 +212,8 @@ def run_strategy(strategy_dir: Path, type_name: Optional[str] = None,
     except ProjectError as e:
         return _refuse(str(e))
     type_name = type_name or strategy_type_of(d)
+    if custom_types.is_custom(type_name):
+        return _run_custom(d, engine, type_name, check)
     try:
         templates.type_dir(engine, type_name)
     except LookupError as e:
@@ -224,6 +226,89 @@ def run_strategy(strategy_dir: Path, type_name: Optional[str] = None,
     main = getattr(mod, "main", None)
     if main is None:
         return _refuse(f"strategy type {type_name!r} has no main()")
+    tee_terminal_log(d)
+    rc = main()
+    return int(rc or 0)
+
+
+def custom_values(strategy_dir: Path) -> dict:
+    """The literal settings an imported type's inputs resolve to: the
+    project's file overlaid by the strategy's (the strategy file wins)."""
+    d = Path(strategy_dir)
+    vals = dict(read_literals(project_settings_file(d)))
+    vals.update(read_literals(d / "strategy_settings.py"))
+    return vals
+
+
+def _gateway_on_port(port) -> tuple[str, str]:
+    """``(name, kind)`` of the workspace's gateway listening on *port*."""
+    if not isinstance(port, int):
+        return "", ""
+    try:
+        from . import workspace
+        root = Path(workspace.current().gateways_dir)
+        for cfg in sorted(root.glob("*/*/gateway.json")):
+            try:
+                doc = json.loads(cfg.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(doc, dict) and doc.get("listen_port") == port:
+                return cfg.parent.name, cfg.parent.parent.name
+    except Exception:                                        # noqa: BLE001
+        pass
+    return "", ""
+
+
+def _custom_market_errors(m, d: Path) -> list[str]:
+    """A type that says where it runs (``legs.venue.supported``) runs
+    nowhere else: the project's symbol and gateway checked against it."""
+    leg = m.legs.get("venue") or {}
+    sup = custom_types.supported_of(leg)
+    if not (sup["gateways"] or sup["symbols"]):
+        return []
+    lit = read_literals(project_settings_file(d))
+    opts = lit.get("VENUE_CLIENT_OPTIONS")
+    port = opts.get("gateway_port") if isinstance(opts, dict) else None
+    gw = _gateway_on_port(port) if sup["gateways"] else ("", "")
+    return custom_types.market_errors(
+        m, str(lit.get("EXCHANGE_ID") or ""),
+        str(lit.get("SYMBOL_VENUE") or lit.get("SYMBOL_KRAKEN") or ""), gw)
+
+
+def _run_custom(d: Path, engine: str, type_value: str, check: bool) -> int:
+    """Run (or check) a strategy folder set to an IMPORTED type
+    (:mod:`atjte.custom_types`): its manifest picks the engine, which must
+    be the project's; every input is checked before any code is imported."""
+    name = custom_types.name_of(type_value)
+    try:
+        folder = custom_types.type_dir(name)
+        m = custom_types.load_manifest(folder)
+    except (LookupError, custom_types.ManifestError) as e:
+        return _refuse(str(e))
+    if m.engine != templates.canonical_engine(engine):
+        return _refuse(f"the imported type {name!r} is a {custom_types.BASE_LABELS[m.base]} "
+                       f"strategy (engine {m.engine!r}); this project runs {engine!r}")
+    bind_strategy(d)
+    errors = custom_types.check_values(m, custom_values(d))
+    if errors:
+        return _refuse(f"{d.name}: the strategy's inputs are not ready — "
+                       + "; ".join(errors) + " (edit them on the panel's settings form)")
+    errors = _custom_market_errors(m, d)
+    if errors:
+        return _refuse(f"{d.name}: " + "; ".join(errors)
+                       + " (pick its GATEWAY and SYMBOL on the panel's settings form)")
+    try:
+        m, mod = custom_types.load_entry(name)
+        main = custom_types.main_of(m, mod)
+    except custom_types.ManifestError as e:
+        return _refuse(str(e))
+    if check:
+        rep = (check_report(engine, type_value) if m.engine in templates.ENGINE_MODULES
+               else {"engine": m.engine, "type": type_value})
+        rep["custom"] = {"name": m.name, "base": m.base, "label": m.label,
+                         "code_hash": custom_types.code_hash(folder), "path": str(folder)}
+        print(json.dumps(rep, indent=2, default=str))
+        return 0
     tee_terminal_log(d)
     rc = main()
     return int(rc or 0)

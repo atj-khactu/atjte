@@ -1,0 +1,30 @@
+{
+  "format": "atjte-strategy-type",
+  "version": 1,
+  "name": "mid_maker",
+  "label": "Mid maker",
+  "description": "A sample Single-Exchange strategy: one post-only bid and one post-only ask around the venue's mid, skewed against the position so it leans back toward flat. No hedge leg. The reference for imported Single-Exchange types (atjte.sdk.single_exchange).",
+  "base": "single_exchange",
+  "entry": "mid_maker.py",
+  "class": "MidMakerBot",
+  "legs": {
+    "venue": {"exchange": "hyperliquid", "symbol": "BTC/USDC:USDC",
+              "market_kind": "swap", "unit_label": "BTC"}
+  },
+  "inputs": [
+    {"name": "HALF_SPREAD_BPS", "label": "Half spread (bps of the mid)", "type": "number",
+     "default": 10.0, "min": 0.5, "max": 500, "category": "Signal Settings",
+     "help": "Each quote rests this far from the mid."},
+    {"name": "SKEW_BPS_PER_UNIT", "label": "Skew (bps per base unit held)", "type": "number",
+     "default": 5.0, "min": 0, "category": "Signal Settings",
+     "help": "Both quotes move this far against the position for each unit held, so fills lean back to flat."},
+    {"name": "ORDER_SIZE_UNITS", "label": "Order size (base units)", "type": "number",
+     "required": true, "min": 0, "size": true, "category": "Exposure Settings"},
+    {"name": "MAX_POSITION_UNITS", "label": "Max long (base units)", "type": "number",
+     "required": true, "min": 0, "size": true, "category": "Exposure Settings"},
+    {"name": "MAX_DAILY_LOSS_USD", "label": "Daily loss limit (quote currency)",
+     "type": "number", "required": true, "min": 0, "category": "Maximum Loss Settings"},
+    {"name": "REQUOTE_MIN_MOVE", "label": "Re-quote threshold (price points)",
+     "type": "number", "default": 0.0, "min": 0, "category": "Order specifications"}
+  ]
+}

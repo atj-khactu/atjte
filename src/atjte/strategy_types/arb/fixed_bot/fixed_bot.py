@@ -1,7 +1,7 @@
 """FIXED strategy — one buy at a fixed spread level, one sell at another.
 
 The simplest of the strategies this template ships, and the one to
-start from: a ``atjte.engines.arb.arb_bot.ArbBot`` subclass that supplies ONLY the
+start from: a ``atjte.engines.arb.arb_bot.CrossExchangeEngine`` subclass that supplies ONLY the
 quoting logic. Everything else (websocket fills, immediate MT5 hedging,
 amend-chasing, margin / funding gates, reconcile, session gate, risk limits,
 blackouts, state persistence, teardown) is the shared engine, and it works
@@ -57,7 +57,7 @@ from pathlib import Path
 # ``strategy_settings`` is that strategy's file; the engine loads the
 # project's project_settings.py by path from there).
 from atjte.engines.common.grid_model import DesiredOrder, fixed_levels    # noqa: E402
-from atjte.engines.arb.arb_bot import POS_EPS, UNIT_LABEL, ArbBot, _log  # noqa: E402
+from atjte.engines.arb.arb_bot import POS_EPS, UNIT_LABEL, CrossExchangeEngine, _log  # noqa: E402
 import strategy_settings as _S                                # noqa: E402
 from strategy_settings import (                               # noqa: E402
     BUY_SPREAD, MAX_POSITION_UNITS, ORDER_SIZE_UNITS, SELL_SPREAD,
@@ -108,7 +108,7 @@ def _check_settings() -> None:
 _check_settings()
 
 
-class FixedBot(ArbBot):
+class FixedBot(CrossExchangeEngine):
     STRATEGY_KEY = "fixed"
     STRATEGY_LABEL = "fixed-level bot"
     # what SIZE_UNIT = 'contracts' multiplies by the contract size

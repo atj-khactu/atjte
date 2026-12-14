@@ -75,6 +75,12 @@ class HyperliquidGatewayClient(GatewayConnector):
     #: position: the engine books only what the account's trades confirm
     #: (``Venue.order_trade_units``; 2026-11-09, phantom fills on XYZ-JP225)
     rest_filled_trade_backed = False
+    #: ... and so a reduce-only order bigger than the position is taken and
+    #: filled only up to it, never past zero: an exit lifted to the $10
+    #: minimum keeps reduce-only (``Venue.reduce_only_clamps``; 2026-12-09,
+    #: USDJPY: lifted without it, a 0.01 dust exit flipped the position
+    #: between +0.01 and -0.06 on every fill)
+    reduce_only_clamps = True
     venue_label = "Hyperliquid"
     #: IOC limits (EXECUTION_MODE 'ioc'): the gateway sends tif Ioc
     PLACE_EXTRA = ("time_in_force",)

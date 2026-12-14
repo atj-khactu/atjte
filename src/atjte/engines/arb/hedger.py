@@ -1,7 +1,7 @@
 """The EVENT hedger: one MT5 market order per venue fill, from the fill
 itself, on its own thread.
 
-The engine's original hedge (``ArbBot._hedge``) is a PARITY hedge: it
+The engine's original hedge (``CrossExchangeEngine._hedge``) is a PARITY hedge: it
 re-reads the venue position over REST and the MT5 book over IPC, and drives
 MT5 to −(venue position). That is the right definition of "hedged", but as
 the fast path it costs a REST round trip to the venue BEFORE the MT5 order
@@ -32,7 +32,9 @@ does. This module is the fast path that takes its place when
   residue keeps what did NOT fill (the whole delta on a refusal, the rest
   when a split stops half-way: ``hedge_orders.send_split`` sends a hedge
   above ``volume_max`` as several orders), so the reconciler's relative
-  ``parity_sent`` lands it on zero.
+  ``parity_sent`` lands it on zero. A CONFIRMED reject
+  (``hedge_orders.confirmed_reject``) also goes to ``on_reject`` with the
+  lots it left unhedged, so the reconciler's repair of it is known as one.
 
 Dedupe is by the venue's trade id, plus the pre-start rule the booking path
 uses (a snapshot replay on reconnect carries old fills): a fill is hedged
@@ -83,7 +85,7 @@ from datetime import datetime
 from typing import Callable, Optional
 
 from ...clients.base import OrderSide, Trade
-from ..common.hedge_orders import HedgeTooLarge, hedge_lots, send_split
+from ..common.hedge_orders import HedgeTooLarge, confirmed_reject, hedge_lots, send_split
 
 #: how long the hedger must have seen no fill before a parity read may
 #: REBASE its residue (a fill's push and the REST position read can cross
@@ -200,6 +202,7 @@ class EventHedger:
                  started_utc: Optional[datetime] = None,
                  on_result: Optional[Callable] = None,
                  on_failure: Optional[Callable[[Exception], None]] = None,
+                 on_reject: Optional[Callable[[OrderSide, float, Exception], None]] = None,
                  after_place: Optional[Callable[[], None]] = None,
                  log: Optional[Callable[[str], None]] = None,
                  clock: Callable[[], float] = time.time,
@@ -222,6 +225,7 @@ class EventHedger:
         self.started_utc = started_utc
         self._on_result = on_result
         self._on_failure = on_failure
+        self._on_reject = on_reject
         self._after_place = after_place
         self._log = log or (lambda _m: None)
         self._clock = clock
@@ -531,6 +535,8 @@ class EventHedger:
                         f"fixes it (residue {self.residue_units:+.4f} units)")
             if self._on_failure is not None:
                 self._on_failure(err)
+            if self._on_reject is not None and confirmed_reject(err):
+                self._on_reject(side, round(lots - filled, 8), err)
 
     def status(self) -> dict:
         q = self.quiet_s()

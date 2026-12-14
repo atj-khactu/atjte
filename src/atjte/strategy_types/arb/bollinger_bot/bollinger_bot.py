@@ -1,7 +1,7 @@
 """BOLLINGER strategy — quotes off the rolling mean ± kσ of the spread.
 
 One of the three strategies this template ships: a
-``atjte.engines.arb.arb_bot.ArbBot`` subclass that supplies ONLY the quoting logic.
+``atjte.engines.arb.arb_bot.CrossExchangeEngine`` subclass that supplies ONLY the quoting logic.
 Everything else (websocket fills, immediate MT5 hedging, amend-chasing,
 margin / funding gates, reconcile, session gate, risk limits, blackouts,
 state persistence, teardown) is the shared engine, and it works the same
@@ -90,12 +90,12 @@ from typing import Optional
 # project's project_settings.py by path from there).
 from atjte.engines.common.grid_model import (                                   # noqa: E402
     DesiredOrder, bollinger_ladder_orders, bollinger_short_ladder_orders,
-    bollinger_two_sided,
+    bollinger_two_sided, clamp_exit_levels,
 )
 from atjte.engines.arb import arb_bot as _engine                              # noqa: E402
 from atjte.engines.common.spread_filter import bridged_cutoff, drop_spikes      # noqa: E402
 from atjte.engines.arb.arb_bot import (                                      # noqa: E402
-    POS_EPS, SYMBOL_MT5, SYMBOL_VENUE, UNIT_LABEL, ArbBot, _log,
+    POS_EPS, SYMBOL_MT5, SYMBOL_VENUE, UNIT_LABEL, CrossExchangeEngine, _log,
 )
 import strategy_settings as _S                                      # noqa: E402
 from strategy_settings import (                                     # noqa: E402
@@ -121,6 +121,21 @@ BB_SHORT = bool(getattr(_S, "BB_SHORT", True))
 MAX_SHORT_UNITS = getattr(_S, "MAX_SHORT_UNITS", None)
 MAX_SHORT_EFFECTIVE = MAX_POSITION_UNITS if MAX_SHORT_UNITS is None else MAX_SHORT_UNITS
 BB_ZERO_RULE = bool(getattr(_S, "BB_ZERO_RULE", False))
+# Under the zero rule, a band of this width around 0 (spread points; 0 =
+# off) where BOTH sides may enter: a buy while its level is below +band, a
+# sell while above -band (2026-12-10, USDC/EUR: 0.0003 = 3 pips).
+BB_ZERO_BAND = getattr(_S, "BB_ZERO_BAND", 0.0) or 0.0
+if not isinstance(BB_ZERO_BAND, (int, float)) or BB_ZERO_BAND < 0:
+    raise RuntimeError(f"BB_ZERO_BAND must be a spread distance >= 0 -- got {BB_ZERO_BAND!r}")
+BB_ZERO_BAND = float(BB_ZERO_BAND)
+# Exits within this distance of 0 (spread points; None = off): a sell exit
+# never below -limit, a buy exit never above +limit -- a band further out is
+# quoted at the limit (grid_model.clamp_exit_levels). USDC/EUR: 0.0003 = 3 pips.
+BB_EXIT_ZERO_LIMIT = getattr(_S, "BB_EXIT_ZERO_LIMIT", None)
+if BB_EXIT_ZERO_LIMIT is not None:
+    if not isinstance(BB_EXIT_ZERO_LIMIT, (int, float)) or BB_EXIT_ZERO_LIMIT < 0:
+        raise RuntimeError(f"BB_EXIT_ZERO_LIMIT must be None or a spread distance >= 0 "
+                           f"-- got {BB_EXIT_ZERO_LIMIT!r}")
 # A floor under sigma (spread points; None / 0 = off). A quiet window gives a
 # tiny sigma and bands that hug the mean: a thin venue's round trip then
 # cannot clear its costs (2026-11-16, QO: an exit 1 sigma away was cents).
@@ -129,11 +144,15 @@ BB_ZERO_RULE = bool(getattr(_S, "BB_ZERO_RULE", False))
 BB_MIN_STD = getattr(_S, "BB_MIN_STD", None)
 
 
-def _check_ladder(name: str, ladder) -> None:
+def _check_ladder(name: str, ladder, negative: bool = False) -> None:
+    """``negative`` (the EXIT ladder, 2026-12-02): a slice may exit BEFORE
+    the mean - a long's deep slice sold back at mean - 1 sigma - so its
+    sigma_mult may be below 0 (:func:`_check_exits_beyond_entries` keeps it
+    on the profit side of its entry)."""
     ok = (isinstance(ladder, (list, tuple)) and len(ladder) >= 1
           and all(isinstance(s, (list, tuple)) and len(s) == 2
                   and isinstance(s[0], (int, float)) and 0.0 < s[0] <= 1.0
-                  and isinstance(s[1], (int, float)) and s[1] >= 0.0
+                  and isinstance(s[1], (int, float)) and (negative or s[1] >= 0.0)
                   for s in ladder))
     if ok:
         fracs = [s[0] for s in ladder]
@@ -142,7 +161,22 @@ def _check_ladder(name: str, ladder) -> None:
     if not ok:
         raise RuntimeError(
             f"{name} must be [(fraction, sigma_mult), ...] with fractions "
-            f"strictly rising to 1.0 and sigma_mult >= 0 — got {ladder!r}")
+            f"strictly rising to 1.0 and sigma_mult >= 0"
+            + (" (an exit's may be negative)" if negative else "") + f" — got {ladder!r}")
+
+
+def _check_exits_beyond_entries(entry, exits) -> None:
+    """Every exit slice must take profit on the entry slice it unwinds: a
+    long bought at mean - e sigma is sold at mean + x sigma only with
+    x > -e (shorts mirror it). The entry slice is the one whose range holds
+    the exit slice's top fraction."""
+    for frac, x in exits:
+        e = next((m for f, m in entry if frac <= f + 1e-9), entry[-1][1])
+        if not x > -e:
+            raise RuntimeError(
+                f"BB_EXIT_LADDER slice ({frac:g}, {x:g}) exits at mean {x:+g} sigma but its "
+                f"entry is at mean -{e:g} sigma: the exit must be above the entry "
+                f"(sigma_mult > {-e:g})")
 
 
 if BB_ENTRY_LADDER is not None or BB_EXIT_LADDER is not None:
@@ -153,7 +187,10 @@ if BB_ENTRY_LADDER is not None or BB_EXIT_LADDER is not None:
     for _nm, _lad in (("BB_ENTRY_LADDER", BB_ENTRY_LADDER),
                       ("BB_EXIT_LADDER", BB_EXIT_LADDER)):
         if _lad is not None:
-            _check_ladder(_nm, _lad)
+            _check_ladder(_nm, _lad, negative=_nm == "BB_EXIT_LADDER")
+    if BB_EXIT_LADDER is not None:
+        _check_exits_beyond_entries(BB_ENTRY_LADDER or [(1.0, BB_STD_MULT)],
+                                    BB_EXIT_LADDER)
 
 def _laddered() -> bool:
     """A ladder replaces the single bands (read at call time: tests patch)."""
@@ -184,7 +221,7 @@ BB_DATABENTO_PORT = int(getattr(_S, "BB_DATABENTO_PORT", 5670) or 5670)
 BB_DATABENTO_SYMBOL = getattr(_S, "BB_DATABENTO_SYMBOL", None)
 
 
-class BollingerBot(ArbBot):
+class BollingerBot(CrossExchangeEngine):
     STRATEGY_KEY = "bollinger"
     STRATEGY_LABEL = "Bollinger MM bot"
     #: spot and futures are separate types (2026-12-01): a spot pair runs
@@ -258,8 +295,11 @@ class BollingerBot(ArbBot):
         scap = ("" if not BB_SHORT else
                 (", short uncapped" if MAX_SHORT_EFFECTIVE is None
                  else f", short cap {MAX_SHORT_EFFECTIVE:g} {UNIT_LABEL}"))
-        rule = "spot zero rule ON (buy below 0 / sell above 0 only)" if BB_ZERO_RULE \
-            else "quoting around the mean wherever it sits (no zero rule)"
+        rule = (("spot zero rule ON (buy below 0 / sell above 0 only)" if not BB_ZERO_BAND
+                 else f"spot zero rule ON (buy below +{BB_ZERO_BAND:g} / sell above "
+                      f"-{BB_ZERO_BAND:g}: both sides within {BB_ZERO_BAND:g} of 0)")
+                if BB_ZERO_RULE
+                else "quoting around the mean wherever it sits (no zero rule)")
         if BB_ENTRY_LADDER is not None or BB_EXIT_LADDER is not None:
             ent = " + ".join(f"{f:.0%} at mean∓{m:g}s"
                              for f, m in (BB_ENTRY_LADDER or [(1.0, BB_STD_MULT)]))
@@ -277,6 +317,10 @@ class BollingerBot(ArbBot):
                  + (f"; short: sell at mean + {BB_STD_MULT:g}*sigma, cover at mean - "
                     f"{BB_EXIT_STD_MULT:g}*sigma" if BB_SHORT else "; short side off")
                  + f" ({cap}{scap}); {rule}")
+        if BB_EXIT_ZERO_LIMIT is not None:
+            _log(f"exits: a sell exit never below -{float(BB_EXIT_ZERO_LIMIT):g}, a buy exit "
+                 f"never above +{float(BB_EXIT_ZERO_LIMIT):g} (BB_EXIT_ZERO_LIMIT) -- a band "
+                 f"further out is quoted at the limit")
         if BB_MIN_STD:
             _log(f"bands: sigma floored at {float(BB_MIN_STD):g} (BB_MIN_STD) — a quieter "
                  f"window's bands sit no closer to the mean than that per sigma")
@@ -412,6 +456,9 @@ class BollingerBot(ArbBot):
 
     # ── quoting logic (the only strategy-specific part) ──────────────────────
     def _target_orders(self) -> list[DesiredOrder]:
+        return clamp_exit_levels(self._band_orders(), BB_EXIT_ZERO_LIMIT)
+
+    def _band_orders(self) -> list[DesiredOrder]:
         bands = self._bands()
         if bands is None:
             c1s, c1m = self._cutoff(self._samples), self._cutoff(self._bars)
@@ -440,14 +487,14 @@ class BollingerBot(ArbBot):
                 clip=ORDER_SIZE_UNITS,
                 entry_ladder=BB_ENTRY_LADDER or [(1.0, BB_STD_MULT)],
                 exit_ladder=BB_EXIT_LADDER or [(1.0, BB_EXIT_STD_MULT)],
-                min_size=floor, zero_rule=BB_ZERO_RULE)
+                min_size=floor, zero_rule=BB_ZERO_RULE, zero_band=BB_ZERO_BAND)
             if BB_SHORT and (cap_short or 0) > 0:
                 out += bollinger_short_ladder_orders(
                     max(-pos, 0.0), mean, std, cap=cap_short,
                     clip=ORDER_SIZE_UNITS,
                     entry_ladder=BB_ENTRY_LADDER or [(1.0, BB_STD_MULT)],
                     exit_ladder=BB_EXIT_LADDER or [(1.0, BB_EXIT_STD_MULT)],
-                    min_size=floor, zero_rule=BB_ZERO_RULE)
+                    min_size=floor, zero_rule=BB_ZERO_RULE, zero_band=BB_ZERO_BAND)
             return out
         return bollinger_two_sided(pos, mean, std, BB_STD_MULT,
                                    ORDER_SIZE_UNITS, min_size=floor,
@@ -455,9 +502,22 @@ class BollingerBot(ArbBot):
                                    exit_mult=BB_EXIT_STD_MULT,
                                    short=BB_SHORT,
                                    max_short=cap_short,
-                                   zero_rule=BB_ZERO_RULE)
+                                   zero_rule=BB_ZERO_RULE, zero_band=BB_ZERO_BAND)
 
     # ── monitoring ───────────────────────────────────────────────────────────
+    def _caps_in_force_state(self) -> dict:
+        """``cap_long_units`` / ``cap_short_units``: what :meth:`_band_orders`
+        sizes the ladder against - the inventory split when it is in force,
+        else the fixed caps."""
+        cap_long, cap_short = MAX_POSITION_UNITS, MAX_SHORT_EFFECTIVE if BB_SHORT else 0.0
+        try:
+            inv = self._inventory_caps()
+        except Exception:                                   # noqa: BLE001
+            inv = None
+        if inv is not None:
+            cap_long, cap_short = inv
+        return {"cap_long_units": cap_long, "cap_short_units": cap_short}
+
     def _extra_state(self) -> dict:
         m, s = self.bb_mean, self.bb_std
         lad = _laddered()
@@ -468,7 +528,13 @@ class BollingerBot(ArbBot):
             "short": BB_SHORT,
             "max_position_units": MAX_POSITION_UNITS,
             "max_short_units": MAX_SHORT_EFFECTIVE if BB_SHORT else 0.0,
+            # the caps IN FORCE (2026-12-02): spot + dynamic allocation sizes
+            # the ladder off the inventory split, not the fixed caps above -
+            # the panel drew the next level off 2,700 while the bot used 41k
+            **self._caps_in_force_state(),
             "zero_rule": BB_ZERO_RULE,
+            "zero_band": BB_ZERO_BAND,
+            "exit_zero_limit": BB_EXIT_ZERO_LIMIT,
             "pos_units_signed": round(self._position_units(), 6),
             "entry_ladder": BB_ENTRY_LADDER, "exit_ladder": BB_EXIT_LADDER,
             "source": self.bb_source,

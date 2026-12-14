@@ -138,6 +138,26 @@ class DbReport(reporting.Report):
             return list(self._trades)
         return [r for r in self._trades if float(r.get("ts") or 0.0) >= since_ts]
 
+    def transfers(self, since_ts: Optional[float] = None) -> list[dict]:
+        """Deposits / withdrawals on a spot account (``transfer`` records,
+        2026-12-02): the database does not ingest them, so they are read
+        from the strategy's own ``trades.jsonl`` (rare rows; re-read only
+        when the file grows). Without them the panel's replay of USDC/EUR
+        sat 77,071.8 USDC off the venue and fell back to the anchored day."""
+        f = self.dir / reporting.TRADES_FILE
+        try:
+            size = f.stat().st_size
+        except OSError:
+            return []
+        if size != getattr(self, "_xfer_size", None):
+            self._xfers = sorted((r for r in reporting.read_jsonl(f)
+                                  if r.get("kind") == "transfer"),
+                                 key=lambda r: float(r.get("ts") or 0.0))
+            self._xfer_size = size
+        if since_ts is None:
+            return list(self._xfers)
+        return [r for r in self._xfers if float(r.get("ts") or 0.0) >= since_ts]
+
     def bars(self, since_ts: Optional[float] = None) -> list[dict]:
         floor = since_ts if since_ts is not None else time.time() - reporting.BARS_KEEP_S
         try:

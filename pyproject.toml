@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atjte"
-version = "0.2.26"
+version = "0.2.27"
 description = "ATJ trading engines: cross-venue arbitrage market making between crypto exchanges (CCXT) and CFD platforms (MetaTrader 5)"
 readme = "README.md"
 license = "MIT"
@@ -43,6 +43,10 @@ ctrader = ["protobuf>=4.21"]
 ibkr = ["ib_async>=2.0"]
 # Databento market data (the Databento gateway: historical + live bars).
 databento = ["databento>=0.87"]
+# The Strategy Panel (atjte panel): Textual; textual-serve for `atjte panel --web`.
+panel = ["textual>=8.2,<9", "textual-serve>=1.1,<2"]
+# The Backtester (atjte backtester): the panel's UI + Lambda, its AI assistant (Claude).
+backtester = ["textual>=8.2,<9", "textual-serve>=1.1,<2", "anthropic>=2.3"]
 
 [project.scripts]
 atjte = "atjte.cli:main"
@@ -70,4 +74,15 @@ atjte = [
     # samples the control panel imports: event calendars, strategy settings
     "samples/*/*.csv",
     "samples/*/*.json",
+    # the sample IMPORTED strategy types (atjte.custom_types): manifest + code
+    "samples/strategy_types/*/*.json",
+    "samples/strategy_types/*/*.py",
+    # the Strategy Panel's page for its browser version (atjte panel --web)
+    "panel/web_templates/*.html",
+    # its chart: the script and TradingView Lightweight Charts (Apache-2.0, LICENSE kept)
+    "panel/web_static/*.js",
+    "panel/web_static/lightweight-charts/*",
+    # the Backtester's built-in templates (Single-Exchange packages: manifest + code)
+    "backtester/templates/*/*.json",
+    "backtester/templates/*/*.py",
 ]

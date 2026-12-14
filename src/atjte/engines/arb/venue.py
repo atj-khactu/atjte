@@ -159,6 +159,16 @@ class Venue:
         return self.is_perp
 
     @property
+    def reduce_only_clamps(self) -> bool:
+        """Whether a reduce-only order BIGGER than the position is taken and
+        filled only up to the position (Hyperliquid caps it there), rather
+        than refused. Only then may an exit be sent bigger than what it
+        closes: the venue, not the bot, keeps it from opening the other
+        side. A connector says so with ``reduce_only_clamps = True``."""
+        return bool(self.supports_reduce_only
+                    and getattr(self.client, "reduce_only_clamps", False))
+
+    @property
     def supports_funding(self) -> bool:
         return self.is_perp
 
@@ -325,8 +335,17 @@ class Venue:
         return 0.0 if lots is None else self.to_units(float(lots))
 
     def amount_to_precision(self, units: float) -> float:
-        """Round base units to what the venue will accept, in base units."""
-        raw = self.exchange.amount_to_precision(self.symbol, self.to_contracts(units))
+        """Round base units to what the venue will accept, in base units.
+        Below one size step it is 0.0: CCXT RAISES there ("must be greater
+        than minimum amount precision") instead of rounding to zero - a spot
+        sell sized to a dust free balance (USDC/EUR 2026-12-02: 9e-7 USDC)
+        threw out of the quote pass and backed the bot off for 30 s."""
+        try:
+            raw = self.exchange.amount_to_precision(self.symbol, self.to_contracts(units))
+        except Exception as e:                              # noqa: BLE001
+            if "minimum amount precision" in str(e):
+                return 0.0
+            raise
         return self.to_units(float(raw))
 
     def price_to_precision(self, price: float) -> float:
@@ -593,21 +612,28 @@ class Venue:
         return max(self.free_base, 0.0)
 
     def note_entry_placed(self, units: float, price: float,
-                          margin: Optional[float] = None) -> None:
+                          margin: Optional[float] = None,
+                          side: Optional[str] = None) -> None:
         """Keep the cached head-room honest between refreshes: subtract what
         a just-placed entry consumes, so a burst of placements in one pass
         cannot each spend the same margin/balance. ``margin`` = what the
         engine's check counted for it (notional / leverage); else the
-        market's initial-margin rate."""
+        market's initial-margin rate. Spot: a buy locks quote, a SELL locks
+        BASE (2026-12-04: a sell debited the quote, so the base figure that
+        sizes the next sell never moved)."""
         if self.is_perp:
             if self.available_margin is not None:
                 used = margin if margin is not None else units * price * self.im_rate
                 self.available_margin = max(0.0, self.available_margin - used)
+        elif side == "sell":
+            if self.free_base is not None:
+                self.free_base = max(0.0, self.free_base - units)
         elif self.free_quote is not None:
             self.free_quote = max(0.0, self.free_quote - units * price)
 
     def note_entry_released(self, units: float, price: float,
-                            margin: Optional[float] = None) -> None:
+                            margin: Optional[float] = None,
+                            side: Optional[str] = None) -> None:
         """The inverse of :meth:`note_entry_placed` for an entry cancelled
         before it filled: credit back what its placement debited, so a
         cancel/replace cycle leaves the cached head-room where it was."""
@@ -615,8 +641,29 @@ class Venue:
             if self.available_margin is not None:
                 used = margin if margin is not None else units * price * self.im_rate
                 self.available_margin += used
+        elif side == "sell":
+            if self.free_base is not None:
+                self.free_base += units
         elif self.free_quote is not None:
             self.free_quote += units * price
+
+    def note_spot_fill(self, side: str, units: float, price: float) -> None:
+        """Spot: credit what a fill RECEIVED to the cached free balance at
+        once — a buy brings base, a sell brings quote (less the larger fee
+        rate) — so the next entry is sized against it before the balance
+        read that follows every fill replaces the figure. 2026-12-04, OKX
+        USDC/EUR: an exit bought back 10,000 USDC and the short re-entry a
+        second later was skipped on the pre-fill "free USDC 6.4e-07" until
+        the next read. What a fill spent was already debited when its
+        order was placed (or is locked in it on the venue)."""
+        if self.is_perp or units <= 0:
+            return
+        keep = 1.0 - max(float(self.maker_fee or 0.0), float(self.taker_fee or 0.0), 0.0)
+        if side == "buy":
+            if self.free_base is not None:
+                self.free_base += units * keep
+        elif self.free_quote is not None:
+            self.free_quote += units * price * keep
 
     # ── orders ───────────────────────────────────────────────────────────────
     def place_limit(self, side: str, units: float, price: float,

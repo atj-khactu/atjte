@@ -59,6 +59,11 @@ def avg_cost(fills: Iterable[dict], pos0: float = 0.0,
     replay landed at -16.247 against the venue's -8.000, and skipping the
     21 inferred records put it at -8.000 exactly.
 
+    A TRANSFER (``transfer: True``, :func:`atjte.engines.arb.transfers.transfers_as_fills`:
+    a deposit or withdrawal on a spot account, 2026-12-02) moves the position
+    at its price and realizes nothing: a deposit adds to the basis like a
+    buy, a withdrawal takes units out at the average cost.
+
     Returns ``pos`` (signed units), ``avg_price`` (None when flat),
     ``realized_events`` — ``[(ts, usd)]``, one per position-reducing fill —
     ``realized`` (their sum) and ``fees`` (sum of ``fee_usd``)."""
@@ -73,6 +78,11 @@ def avg_cost(fills: Iterable[dict], pos0: float = 0.0,
         price = float(f["price"])
         q = amount if f["side"] == "buy" else -amount
         fees += float(f.get("fee_usd") or 0.0)
+        if f.get("transfer") and abs(pos) > EPS and (pos > 0) != (q > 0):
+            pos += q                                    # out at the average cost
+            if abs(pos) > EPS and (pos > 0) == (q > 0):
+                avg = price                             # crossed: rest at its price
+            continue
         if abs(pos) < EPS or (pos > 0) == (q > 0):      # opening / extending
             new_pos = pos + q
             avg = (price if abs(new_pos) < EPS
@@ -217,7 +227,10 @@ def daily_pnl(fills: Iterable[dict], deals: Iterable[dict], magic: Optional[int]
               seed_pos: float = 0.0, seed_avg: Optional[float] = None,
               venue_deals: Iterable[dict] = (), venue_magic: Optional[int] = None,
               venue_rate: float = 1.0, venue_fx: Optional[FxSeries] = None,
-              mt5_price_rate: Optional[float] = None) -> dict:
+              mt5_price_rate: Optional[float] = None,
+              transfers: Iterable[dict] = (),
+              quote_fx: Optional[FxSeries] = None,
+              quote_rate: Optional[float] = None) -> dict:
     """Realized PnL per local date, both legs, no mark-to-market.
 
     The venue leg is avg-cost realized over EVERY fill (older fills feed the
@@ -260,7 +273,10 @@ def daily_pnl(fills: Iterable[dict], deals: Iterable[dict], magic: Optional[int]
     took), ``funding``, ``net``
     (``kr_realized − kr_fees + mt5_realized + funding``) and ``cum``."""
     fills = sorted(fills, key=lambda f: float(f["ts"]))
-    acc = avg_cost(fills, pos0=seed_pos, avg0=seed_avg)
+    # deposits / withdrawals move the replay's position, never its PnL
+    # (``transfers``: fill-shaped, transfer=True), 2026-12-02
+    acc = avg_cost(sorted(list(fills) + list(transfers or ()), key=lambda f: float(f["ts"])),
+                   pos0=seed_pos, avg0=seed_avg)
     price_rate = venue_rate if mt5_price_rate is None else mt5_price_rate
 
     def inside(ts: float) -> bool:
@@ -306,6 +322,10 @@ def daily_pnl(fills: Iterable[dict], deals: Iterable[dict], magic: Optional[int]
             venue_realized[d] = venue_realized.get(d, 0.0) + float(rp)
     for ts, usd in acc["realized_events"]:
         if inside(ts):
+            # the replay's PnL is in the pair's QUOTE currency (EUR on
+            # USDC/EUR): to USD at the day's rate where one is given
+            if quote_rate is not None or quote_fx is not None:
+                usd *= deal_rate({"ts": ts}, quote_fx, float(quote_rate or 1.0))[0]
             row(ts)["kr_realized"] += usd
     # Prefer the venue's figure for a date it reported in FULL. The
     # average-cost replay needs a correct opening basis, and a seed that is

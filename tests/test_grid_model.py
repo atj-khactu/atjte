@@ -16,6 +16,7 @@ import unittest
 from atjte.engines.common.grid_model import (
     DesiredOrder, bollinger_ladder_orders, dynamic_level_units, bollinger_orders,
     bollinger_short_ladder_orders, bollinger_short_orders, bollinger_two_sided,
+    clamp_exit_levels,
     fixed_entry_exit_levels, grid_long_orders, grid_short_orders, grid_two_sided,
     held_level_units, level_fills, one_per_side, round_to_step,
 )
@@ -941,6 +942,86 @@ class TestRoundToStep(unittest.TestCase):
         self.assertAlmostEqual(round_to_step(0.019, 0.01), 0.01)
         self.assertAlmostEqual(round_to_step(0.03, 0.01), 0.03)
         self.assertAlmostEqual(round_to_step(1.0, 0.0), 1.0)
+
+
+class TestClampExitLevels(unittest.TestCase):
+    """BB_EXIT_ZERO_LIMIT: a sell exit never below -limit, a buy exit never
+    above +limit (USDC/EUR, 3 pips = 0.0003); entries untouched."""
+    LIM = 0.0003
+
+    def _o(self, side, purpose, level):
+        return DesiredOrder(key=f"k-{side}-{purpose}", side=side, purpose=purpose,
+                            level_index=1, level=level, size=1000.0)
+
+    def test_off_returns_orders_unchanged(self):
+        orders = [self._o("sell", "exit", -0.001)]
+        self.assertIs(clamp_exit_levels(orders, None), orders)
+
+    def test_sell_exit_below_limit_is_quoted_at_the_limit(self):
+        (o,) = clamp_exit_levels([self._o("sell", "exit", -0.0005)], self.LIM)
+        self.assertAlmostEqual(o.level, -0.0003)
+        self.assertEqual(o.size, 1000.0)
+
+    def test_buy_exit_above_limit_is_quoted_at_the_limit(self):
+        (o,) = clamp_exit_levels([self._o("buy", "exit", 0.0007)], self.LIM)
+        self.assertAlmostEqual(o.level, 0.0003)
+
+    def test_exits_inside_or_on_the_good_side_are_untouched(self):
+        orders = [self._o("sell", "exit", -0.0002), self._o("sell", "exit", 0.0009),
+                  self._o("buy", "exit", 0.0003), self._o("buy", "exit", -0.0009)]
+        self.assertEqual(clamp_exit_levels(orders, self.LIM), orders)
+
+    def test_entries_are_never_moved(self):
+        orders = [self._o("buy", "entry", 0.0009), self._o("sell", "entry", -0.0009)]
+        self.assertEqual(clamp_exit_levels(orders, self.LIM), orders)
+
+    def test_ladder_long_exit_at_a_low_mean(self):
+        # long 1000 held; the mean drifted to -0.0006: the exit at the mean
+        # would sell 6 pips below 0 -- it rests at -3 pips instead
+        out = bollinger_ladder_orders(1000.0, -0.0006, 0.0001, cap=2000.0, clip=1000.0,
+                                      entry_ladder=[(1.0, 1.0)], exit_ladder=[(1.0, 0.0)],
+                                      zero_rule=True)
+        exits = [o for o in clamp_exit_levels(out, self.LIM) if o.purpose == "exit"]
+        self.assertTrue(exits)
+        for o in exits:
+            self.assertEqual(o.side, "sell")
+            self.assertGreaterEqual(o.level, -0.0003 - 1e-12)
+
+
+class TestZeroBand(unittest.TestCase):
+    """BB_ZERO_BAND (2026-12-10): within +/-band of 0 the zero rule lets
+    BOTH sides enter; outside it the rule is unchanged."""
+    B = 0.0003
+    LAD = dict(cap=2000.0, clip=1000.0, entry_ladder=[(1.0, 1.0)],
+               exit_ladder=[(1.0, 0.0)], zero_rule=True)
+
+    def entries(self, mean, std=0.0001, band=None):
+        kw = dict(self.LAD) if band is None else dict(self.LAD, zero_band=band)
+        out = bollinger_ladder_orders(0.0, mean, std, **kw)
+        out += bollinger_short_ladder_orders(0.0, mean, std, **kw)
+        return {o.side for o in out if o.purpose == "entry"}
+
+    def test_both_sides_within_the_band(self):
+        # buy at mean-1s = +0.0001, sell at mean+1s = +0.0003 -> only the sell
+        # without the band; both with it
+        self.assertEqual(self.entries(0.0002), {"sell"})
+        self.assertEqual(self.entries(0.0002, band=self.B), {"buy", "sell"})
+        self.assertEqual(self.entries(-0.0002, band=self.B), {"buy", "sell"})
+
+    def test_outside_the_band_unchanged(self):
+        # buy level +0.0004 >= band: no buy; sell level -0.0004 <= -band: no sell
+        self.assertEqual(self.entries(0.0005, band=self.B), {"sell"})
+        self.assertEqual(self.entries(-0.0005, band=self.B), {"buy"})
+
+    def test_single_band_and_two_sided(self):
+        out = bollinger_two_sided(0.0, 0.0002, 0.0001, 1.0, 1000.0, max_pos=2000.0,
+                                  max_short=2000.0, zero_rule=True, zero_band=self.B)
+        self.assertEqual({o.side for o in out if o.purpose == "entry"}, {"buy", "sell"})
+
+    def test_band_ignored_without_the_rule(self):
+        kw = dict(self.LAD, zero_rule=False, zero_band=self.B)
+        out = bollinger_ladder_orders(0.0, 0.01, 0.0001, **kw)
+        self.assertTrue([o for o in out if o.purpose == "entry"])
 
 
 if __name__ == "__main__":

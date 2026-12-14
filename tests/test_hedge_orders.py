@@ -162,6 +162,34 @@ class RetcodeTest(unittest.TestCase):
 
 
 
+class ConfirmedRejectTest(unittest.TestCase):
+    """Only the broker's own NO: the engine stops counting its repair, so an
+    unknown outcome must never read as one."""
+
+    def test_the_brokers_refusals(self):
+        for text in ("RuntimeError: order rejected: retcode=10006 'Request rejected'",
+                     "order rejected: retcode=10018 'Market closed'",
+                     "order rejected: retcode=10019 'No money'",
+                     "order rejected: retcode=10004 'Requote'",
+                     "order rejected: retcode=10014 'Invalid volume'",
+                     "order rejected: invalid argument (-2, 'Invalid \"volume\" argument')",
+                     "cTrader refused the hedge: NOT_ENOUGH_MONEY",
+                     "IBKR refused the hedge: ib_code=201 Order rejected - reason: margin"):
+            self.assertTrue(ho.confirmed_reject(RuntimeError(text)), text)
+
+    def test_an_unknown_outcome_is_not_a_reject(self):
+        for err in (None, TimeoutError("no gateway reply within 10s"),
+                    ConnectionError("order rejected: retcode=10006"),      # the type wins
+                    RuntimeError("order rejected: retcode=10010 'Done partially'"),
+                    RuntimeError("order rejected: retcode=10012 'Request timed out'"),
+                    RuntimeError("order rejected: retcode=10031 'No connection'"),
+                    RuntimeError("order rejected: retcode=10099 'a code of tomorrow'"),
+                    RuntimeError("order filled 0 of 0.03 lot"),
+                    RuntimeError("IBKR refused the hedge: ib_code=202 Order cancelled"),
+                    RuntimeError("cTrader: the hedge was not confirmed in 10s")):
+            self.assertFalse(ho.confirmed_reject(err), repr(err))
+
+
 class CommentAndArgumentTest(unittest.TestCase):
     def test_an_argument_refusal_is_permanent(self):
         err = RuntimeError("order rejected: invalid argument (-2, 'Invalid \"volume\" argument')")

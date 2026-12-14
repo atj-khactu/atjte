@@ -1,7 +1,7 @@
 """FIXED ENTRY / EXIT strategy — one entry level and one exit level per
 direction, one direction held at a time.
 
-An ``atjte.engines.arb.arb_bot.ArbBot`` subclass that supplies ONLY the
+An ``atjte.engines.arb.arb_bot.CrossExchangeEngine`` subclass that supplies ONLY the
 quoting logic. Everything else (websocket fills, immediate MT5 hedging,
 amend-chasing, margin / funding gates, reconcile, session gate, risk limits,
 blackouts, state persistence, teardown) is the shared engine, and it works
@@ -58,7 +58,7 @@ from pathlib import Path
 # ``strategy_settings`` is that strategy's file; the engine loads the
 # project's project_settings.py by path from there).
 from atjte.engines.common.grid_model import DesiredOrder, fixed_entry_exit_levels  # noqa: E402
-from atjte.engines.arb.arb_bot import POS_EPS, UNIT_LABEL, ArbBot, _log  # noqa: E402
+from atjte.engines.arb.arb_bot import POS_EPS, UNIT_LABEL, CrossExchangeEngine, _log  # noqa: E402
 import strategy_settings as _S                                # noqa: E402
 from strategy_settings import (                               # noqa: E402
     LONG_ENTRY_SPREAD, LONG_EXIT_SPREAD, MAX_POSITION_UNITS,
@@ -129,7 +129,7 @@ def _fmt(v) -> str:
     return "off" if v is None else f"{v:+g}"
 
 
-class FixedEntryExitBot(ArbBot):
+class FixedEntryExitBot(CrossExchangeEngine):
     STRATEGY_KEY = "fixed_entry_exit"
     STRATEGY_LABEL = "fixed entry/exit bot"
     # what SIZE_UNIT = 'contracts' multiplies by the contract size

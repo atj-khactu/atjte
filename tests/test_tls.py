@@ -17,7 +17,12 @@ from atjte import tls
 def _truststore():
     """The truststore a ``pip-system-certs`` .pth injects into ``ssl`` at start
     (this dev venv has it; the frozen exe and a server do not), or None."""
-    for name in ("truststore", "pip._vendor.truststore"):
+    # the one that injected itself first: with both installed (anthropic
+    # brings the standalone one), extracting the other would change nothing
+    injected = ssl.SSLContext.__module__
+    names = sorted(("truststore", "pip._vendor.truststore"),
+                   key=lambda n: not injected.startswith(n + "."))
+    for name in names:
         try:
             return __import__(name, fromlist=["extract_from_ssl"])
         except ImportError:

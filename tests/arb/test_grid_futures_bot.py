@@ -348,7 +348,7 @@ class CarryWiringTest(unittest.TestCase):
         The expiry check runs in the engine's ``_venue_ready`` hook, after
         ``venue.connect()`` and before anything hedges or quotes."""
         import inspect
-        src = inspect.getsource(pb.ArbBot.startup)
+        src = inspect.getsource(pb.CrossExchangeEngine.startup)
         self.assertLess(src.index("self.venue.connect()"), src.index("self._venue_ready()"))
         self.assertLess(src.index("self._venue_ready()"), src.index("self._start_event_hedger()"))
         self.assertIs(gc.GridFuturesBot._banner, grid_bot.GridBot._banner)

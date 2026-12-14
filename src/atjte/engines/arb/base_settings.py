@@ -151,6 +151,16 @@ POSITION_BASE_UNITS = 0.0
 # BASE_INVENTORY_UNITS and the fixed caps; None = the typed value always.
 BASE_INVENTORY_PCT = 50.0
 
+# What the panel's headline "Today's PnL" is for a SPOT strategy (2026-12-02;
+# display only - the bot's own day book, MAX_DAILY_LOSS_USD and the
+# drawdown are unchanged):
+#   "realized" - the average-cost replay of today's fills (the default)
+#   "nav"      - the change in both accounts' NAV since the day's start
+#                (the 1-min Equity snapshots), less deposits and plus
+#                withdrawals: everything the account made, the held
+#                inventory's move included
+PNL_BASIS = "realized"
+
 # --- The gateways: how this bot reaches every platform ----------------------
 # A bot holds NO venue key and NO terminal login, and opens no venue or
 # terminal connection of its own. Every platform connection goes through a
@@ -351,6 +361,16 @@ HEDGE_ROUND_FRACTION = 1.0
 #               between the fill and the MT5 order.
 # Startup and the reconciler always hedge by parity, whichever mode.
 HEDGE_MODE = 'event'
+# Hedging on/off (2026-12-02). False = PURE MARKET MAKING on the Quote
+# exchange: the Hedge (MT5) leg stays the PRICE SOURCE - the bands, levels
+# and freshness gates read it as before, so its gateway must still run - but
+# the bot sends it NO order: no fill is hedged, no startup or parity hedge,
+# no reconciler, no unhedged alarm, no MT5 health / volume-limit gate on
+# quoting. The position is OPEN market risk: the position caps (fixed or
+# dynamic) and the daily loss limit are what bound it. A hedge already on
+# MT5 is left as it is (the bot says so at start) - close it by hand.
+# Refused with EXECUTION_MODE 'market' / 'ioc' (a market PAIR is two legs).
+HEDGE_ENABLED = True
 
 # --- Execution: resting limit quotes, or a MARKET PAIR ---
 # 'limit' (the default) rests post-only quotes on the venue and hedges each
@@ -445,6 +465,10 @@ RECONCILE_TOLERANCE_UNITS = None  # >= one broker min lot in base units; None = 
 # traded 0.03 lot back and forth across a 20-pip spread). The last fix is
 # sent, then the bot HALTS: quotes stay down and the reconciler stops
 # hedging until the bot is restarted. 0 = off.
+# Only a fix that traded counts, and not one that made good a fill's hedge
+# the broker REJECTED (same side, no more lots than were refused): the cause
+# is known and that order certainly did not execute. A hedge that timed out
+# or lost its connection may have filled, so its repair does count.
 MAX_RECONCILE_FIXES = 3
 # An ALARM when the exposure has been out of parity this long (seconds): the
 # venue leg is open and MT5 does not offset it -- every hedge refused, a
@@ -567,6 +591,12 @@ QUOTE_AT_TOB_ONLY = False
 # buyer took the exit, the bot re-offered the entry at the pre-move price and
 # was swept again 0.17 below its level). None/0 = off.
 MIN_ORDER_INTERVAL_S = None
+# The smallest order the bot sends (base units, 2026-12-02), on top of the
+# venue's own minimum: an entry, or the free-balance trim of one on spot, that
+# comes out smaller is not placed. An exit smaller than this still goes out
+# when it closes the WHOLE position (else a residue below it could never be
+# closed), and the de-risk exit is never held by it. None = the venue's minimum.
+MIN_ORDER_UNITS = None
 
 # --- Price reference (EXPERIMENTAL) ---
 # What the quotes are PRICED off: 'mt5' (default) = the MT5 tick, as always;
@@ -793,6 +823,13 @@ CLOSE_ONLY_ON_VENUE_FEE = False
 # midnight, False = the machine's local midnight.
 RISK_DAY_UTC = False
 MAX_DAILY_LOSS_USD = None            # today's PnL <= -this -> close-only for the day (REQUIRED live)
+# Max drawdown in a day (2026-12-02): close-only for the rest of the day
+# once today's PnL (the figure MAX_DAILY_LOSS_USD reads: realized + the
+# open position's move) falls this far below the day's HIGH - the highest
+# PnL seen today, the day's start included. USD, or '1%' of the day's
+# capital (both accounts' equity in USD at the day's start). Deposits,
+# withdrawals and an idle balance's FX move do not count. None = off.
+MAX_DAILY_DRAWDOWN_USD = None
 # ONE daily volume cap for both exchanges: either exchange's notional traded
 # today >= this -> close-only. The per-exchange names below override it for
 # that exchange only (None = the shared cap).

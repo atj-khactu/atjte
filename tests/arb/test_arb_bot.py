@@ -43,8 +43,9 @@ _fixtures.bind(_STRATEGY)
 
 import atjte.engines.arb.arb_bot as pb  # noqa: E402
 from atjte.engines.common.grid_model import DesiredOrder  # noqa: E402
-from atjte.engines.arb.arb_bot import OrderRec, ArbBot, _classify_order_error  # noqa: E402
+from atjte.engines.arb.arb_bot import OrderRec, CrossExchangeEngine, _classify_order_error  # noqa: E402
 from atjte.clients.base import OrderStatus  # noqa: E402
+from atjte.engines.arb.venue import Venue  # noqa: E402
 
 # the tolerances default to None (one MT5 min lot, resolved at startup,
 # which these bots never run): the values a gold bot resolves them to
@@ -111,6 +112,7 @@ class StubVenue:
         self._get_order_error = get_order_error
         self._can_amend = can_amend
         self.amend_replaces = False
+        self.reduce_only_clamps = False      # Hyperliquid's True: a test flips it
         self.edited = []
         # live figures
         self.position_units = None
@@ -212,18 +214,11 @@ class StubVenue:
             return max(self.free_quote / (price * max(safety, 1.0)), 0.0)
         return None if self.free_base is None else max(self.free_base, 0.0)
 
-    def note_entry_placed(self, units, price, margin=None):
-        if self.is_perp and self.available_margin is not None:
-            used = margin if margin is not None else units * price * self.im_rate
-            self.available_margin = max(0.0, self.available_margin - used)
-        elif not self.is_perp and self.free_quote is not None:
-            self.free_quote = max(0.0, self.free_quote - units * price)
-
-    def note_entry_released(self, units, price, margin=None):
-        if self.is_perp and self.available_margin is not None:
-            self.available_margin += margin if margin is not None else units * price * self.im_rate
-        elif not self.is_perp and self.free_quote is not None:
-            self.free_quote += units * price
+    # the real Venue's bookkeeping, run on this stub's figures
+    note_entry_placed = Venue.note_entry_placed
+    note_entry_released = Venue.note_entry_released
+    note_spot_fill = Venue.note_spot_fill
+    maker_fee = taker_fee = 0.0
 
     # orders
     def place_limit(self, side, units, price, post_only=True, reduce_only=False):
@@ -287,9 +282,9 @@ def gateway_reads(bot):
 
 
 def make_bot(logs=None):
-    """An ArbBot with only the attributes the tested methods need — no
+    """An CrossExchangeEngine with only the attributes the tested methods need — no
     __init__ (no clients, no feed, no credentials)."""
-    bot = ArbBot.__new__(ArbBot)
+    bot = CrossExchangeEngine.__new__(CrossExchangeEngine)
     bot.orders = {}
     bot.intents = {}
     bot._retired = {}
@@ -1114,14 +1109,81 @@ class MinOrderValueTest(unittest.TestCase):
         bot.venue.cost_min = None                            # no minimum published
         self.assertIsNone(bot._lift_to_min_value({"amount": 0.1, "price": 1.0}))
 
-    def test_a_lifted_exit_drops_reduce_only(self):
+    # 2026-12-09, USDJPY on Hyperliquid: a +0.01 dust exit lifted to 0.07
+    # WITHOUT reduce-only sold to -0.06, whose exit was lifted to 0.07 again
+    # and bought back to +0.01 — a 2-cycle for every remainder under the
+    # minimum, none of it hedgeable. An exit never passes the position now.
+    EXIT_L1 = {"side": "sell", "purpose": "exit", "level_index": 1,
+               "level": 0.0, "price": 1.1192, "amount": 2.0}
+
+    def test_a_lifted_exit_keeps_reduce_only_where_the_venue_caps_it(self):
+        pb.REDUCE_ONLY_EXITS = True
+        logs = []
+        bot = self._bot(logs)
+        bot.venue.reduce_only_clamps = True              # Hyperliquid
+        bot.venue_pos_units = 2.0                        # the dust: long 2 ($2.24)
+        bot._place("grid-exit-L1", dict(self.EXIT_L1))
+        sent = bot.venue.placed[0]
+        self.assertAlmostEqual(sent["units"], 9.0)       # worth the $10 minimum...
+        self.assertTrue(sent["params"].get("reduceOnly"))   # ...filled only up to +2
+        self.assertTrue(any("no further" in m for m in logs))
+
+    def test_a_lifted_exit_past_the_position_is_not_sent_where_reduce_only_is_refused(self):
+        pb.REDUCE_ONLY_EXITS = True
+        logs = []
+        bot = self._bot(logs)
+        bot.venue.reduce_only_clamps = False             # IBKR-style: oversize refused
+        bot.venue_pos_units = 2.0
+        bot._place("grid-exit-L1", dict(self.EXIT_L1))
+        self.assertEqual(bot.venue.placed, [])
+        self.assertNotIn("grid-exit-L1", bot.orders)
+        self.assertTrue(any("skip grid-exit-L1" in m and "other side" in m for m in logs))
+
+    def test_without_reduce_only_a_dust_exit_waits(self):
+        pb.REDUCE_ONLY_EXITS = False                     # the setting off
+        bot = self._bot([])
+        bot.venue.reduce_only_clamps = True
+        bot.venue_pos_units = 2.0
+        bot._place("grid-exit-L1", dict(self.EXIT_L1))
+        self.assertEqual(bot.venue.placed, [])           # nothing could stop it at zero
+
+    def test_a_lifted_exit_inside_the_position_goes_reduce_only(self):
         pb.REDUCE_ONLY_EXITS = True
         bot = self._bot([])
-        bot._place("grid-exit-S1", {"side": "buy", "purpose": "exit", "level_index": 1,
-                                    "level": 0.0, "price": 1.1192, "amount": 2.0})
+        bot.venue.reduce_only_clamps = False
+        bot.venue_pos_units = 20.0                       # a level's slice of a bigger position
+        bot._place("grid-exit-L1", dict(self.EXIT_L1))
         sent = bot.venue.placed[0]
         self.assertAlmostEqual(sent["units"], 9.0)
-        self.assertNotIn("reduceOnly", sent["params"])
+        self.assertTrue(sent["params"].get("reduceOnly"))
+
+    def test_the_dust_exit_cannot_cycle(self):
+        """The 2026-12-09 sequence replayed on a venue that caps reduce-only:
+        each fill is what the venue lets the order trade, and the position
+        lands on zero instead of flipping."""
+        pb.REDUCE_ONLY_EXITS = True
+        for venue_caps in (True, False):
+            bot = self._bot([])
+            bot.venue.reduce_only_clamps = venue_caps
+            pos = 2.0
+            for _ in range(4):
+                bot.venue.placed.clear()
+                bot.orders.clear()
+                bot.venue_pos_units = pos
+                side = "sell" if pos > 0 else "buy"
+                bot._place(f"grid-exit-{side}", {**self.EXIT_L1, "side": side,
+                                                 "amount": abs(pos)})
+                if not bot.venue.placed:
+                    break                                # the dust waits
+                sent = bot.venue.placed[0]
+                filled = sent["units"]
+                if sent["params"].get("reduceOnly"):
+                    filled = min(filled, abs(pos))       # the venue's cap
+                pos += -filled if side == "sell" else filled
+                self.assertGreaterEqual(pos * (1 if side == "sell" else -1), -1e-9)
+                if abs(pos) < 1e-9:
+                    break
+            self.assertAlmostEqual(pos, 0.0 if venue_caps else 2.0)
 
     def test_a_lifted_order_resting_is_not_requoted_for_its_size(self):
         bot = self._bot([])
@@ -1438,7 +1500,7 @@ class RestateTest(unittest.TestCase):
     silence reads as an idle bot (2026-11-06, PAXG)."""
 
     def _bot(self, logs):
-        bot = pb.ArbBot.__new__(pb.ArbBot)      # the two dicts are all it needs
+        bot = pb.CrossExchangeEngine.__new__(pb.CrossExchangeEngine)      # the two dicts are all it needs
         bot._last_msgs, bot._restated_t = {}, {}
         return bot
 
@@ -2015,6 +2077,38 @@ class EquitySnapshotTest(unittest.TestCase):
         self.assertEqual([r["ts"] for r in rows], [6000, 6060])
         self.assertAlmostEqual(rows[0]["mt5_usd"], 1100.0)
         self.assertAlmostEqual(rows[0]["total_usd"], 1600.0)
+        self.assertIn("accounts", rows[0])
+
+    def test_a_spot_row_carries_its_balances(self):
+        """2026-12-02: the balances behind the value, so the panel can tell
+        a deposit from trading."""
+        import json
+        from pathlib import Path
+        bot = make_bot()
+        d = Path(tempfile.mkdtemp())
+        bot.reporter = types.SimpleNamespace(
+            dir=d, mt5_account=lambda _c: {"equity": 1000.0, "usd_rate": 1.1, "ccy": "EUR"})
+        bot._venue_value_usd = lambda: 500.0
+        bot.mt5 = object()
+        bot._spot_value = {"usd": 500.0, "ts": 5990.0, "assets": [
+            {"code": "USDC", "amount": 100.0, "price": 0.999, "usd": 99.9},
+            {"code": "EUR", "amount": 369.0, "price": 1.086, "usd": 400.1}]}
+        with mock.patch.object(pb.ArbBot, "is_perp", new_callable=mock.PropertyMock,
+                               return_value=False):
+            bot._equity_snapshot(6000.0)
+        row = json.loads((d / pb.EQUITY_1M_FILE).read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(row["venue_assets"], {"USDC": [100.0, 0.999], "EUR": [369.0, 1.086]})
+        self.assertEqual(row["venue_assets_ts"], 5990.0)
+
+    def test_the_accounts_key_names_both_gateways(self):
+        k = pb._equity_accounts_key(
+            {"gateway_host": "127.0.0.1", "gateway_port": 5651, "account": "main"},
+            {"gateway_host": "127.0.0.1", "gateway_port": 5622})
+        self.assertEqual(k, "venue=127.0.0.1:5651/main;mt5=127.0.0.1:5622")
+        self.assertNotEqual(k, pb._equity_accounts_key(
+            {"gateway_host": "127.0.0.1", "gateway_port": 5651, "account": "main"},
+            {"gateway_host": "127.0.0.1", "gateway_port": 5620}))
+        self.assertEqual(pb._equity_accounts_key({}, {}), "venue=direct;mt5=direct")
 
 
 class FeeGuardTest(unittest.TestCase):
@@ -2930,6 +3024,37 @@ class PositionReconcileTest(unittest.TestCase):
         self.assertAlmostEqual(bot.pos_divergence_units, 1.4)
         self.assertTrue(any("diverged" in m for m in logs))
 
+    def test_a_gap_under_the_tolerance_is_resynced_at_startup(self):
+        """2026-12-09, USDJPY: a +0.01 dust position closed by hand while the
+        bot was down stayed +0.01 tracked across the restart (both venues
+        flat): 0.01 is far under half an IC min lot, the reconcile
+        tolerance. At startup, with nothing of the bot resting, the venue's
+        figure is taken down to half a size step."""
+        live = pb.LIVE_TRADING
+        pb.LIVE_TRADING = True
+        try:
+            logs = []
+            bot = make_bot(logs)
+            bot.venue.amount_step = 0.01
+            bot.venue_pos_units = 0.0
+            bot.pos_units = 0.01
+            bot._reconcile_position(1000.0, force=True)
+            self.assertAlmostEqual(bot.pos_units, 0.01)      # in tolerance: kept
+            bot._resync_tracked_at_start()
+            self.assertAlmostEqual(bot.pos_units, 0.0)
+            self.assertTrue(any("traded while the bot was down" in m for m in logs))
+            # rounding (under half a step) is left alone, and so is a start
+            # with an order of the bot's still on the book
+            bot.pos_units = 0.004
+            bot._resync_tracked_at_start()
+            self.assertAlmostEqual(bot.pos_units, 0.004)
+            bot.pos_units = 0.01
+            bot.orders["grid-exit-L1"] = resting(amount=0.07, booked=0.0)
+            bot._resync_tracked_at_start()
+            self.assertAlmostEqual(bot.pos_units, 0.01)
+        finally:
+            pb.LIVE_TRADING = live
+
     def test_in_tolerance_clears_gate_and_resumes(self):
         logs = []
         bot = make_bot(logs)
@@ -3299,6 +3424,17 @@ class RiskUnitPctTest(unittest.TestCase):
         self.assertAlmostEqual(bot._max_daily_loss(), 400.0)    # ... 2% of 20,000
         pb.UNITS["MAX_DAILY_LOSS_USD"], pb.MAX_DAILY_LOSS_USD = "abs", 300
         self.assertEqual(bot._max_daily_loss(), 300.0)
+
+    def test_a_spot_accounts_capital_is_its_valued_holdings(self):
+        """2026-12-07: spot has no margin equity, so a '1%' limit was off."""
+        pb.UNITS["MAX_DAILY_LOSS_USD"], pb.MAX_DAILY_LOSS_USD = "pct", 1
+        bot = make_bot([])
+        bot.venue.kind, bot.venue_margin_equity = "spot", None
+        bot._mt5_equity_usd = lambda: 0.0                       # an emptied hedge account
+        bot._spot_value = {"usd": 90_000.0, "unpriced": [{"code": "EUR", "amount": 1.0}]}
+        self.assertIsNone(bot._max_daily_loss())                # a partial value is no base
+        bot._spot_value = {"usd": 134_900.0, "unpriced": []}
+        self.assertAlmostEqual(bot._max_daily_loss(), 1349.0)
 
     def test_each_floor_takes_its_own_accounts_day_base(self):
         pb.UNITS["DERISK_MT5_FREE_MARGIN"] = "pct"
@@ -4574,6 +4710,35 @@ class DirectionLockTest(unittest.TestCase):
         self.assertIsNone(getattr(bot, "_halt_reason", None))
         self.assertEqual(bot.dir_lock["floor"], 27.0)
 
+    def test_an_order_sent_before_a_stale_lock_read_is_not_growth(self):
+        """2026-12-03 08:44: a pair's venue buy timed out (it filled); reads
+        failed, the lock took +39 from the read BEFORE the buy, and the +40
+        read after the settle HALTED a bot at parity. The first read after
+        such a lock is the floor; growth after it still halts."""
+        import time as _t
+        bot = self._bot(39.0)
+        bot._venue_read_t = _t.time() - 40.0        # the last good read
+        bot._last_fire_t = _t.time() - 30.0         # the buy sent after it
+        bot._update_direction_lock(["mt5 position read failed (timeout)"])
+        self.assertTrue(bot.dir_lock["stale"])
+        bot.dir_lock["settle_until"] = 0.0          # the settle is over
+        bot._check_exposure(40.0, "read")
+        self.assertIsNone(getattr(bot, "_halt_reason", None))
+        self.assertEqual(bot.dir_lock["floor"], 40.0)
+        bot._check_exposure(41.0, "read")
+        self.assertIn("GREW from 40", bot._halt_reason)
+
+    def test_a_lock_from_a_fresh_read_judges_at_once(self):
+        import time as _t
+        bot = self._bot(39.0)
+        bot._last_fire_t = _t.time() - 30.0
+        bot._venue_read_t = _t.time() - 1.0         # read after the last order
+        bot._update_direction_lock(["x"])
+        self.assertFalse(bot.dir_lock["stale"])
+        bot.dir_lock["settle_until"] = 0.0
+        bot._check_exposure(40.0, "read")
+        self.assertIn("GREW from 39", bot._halt_reason)
+
     def test_a_dry_run_never_halts(self):
         bot = self._locked(26.0)
         pb.LIVE_TRADING = False
@@ -5679,6 +5844,29 @@ class EntryCapacityTest(unittest.TestCase):
         s.note_entry_placed(1.0, 4400.0)
         self.assertAlmostEqual(s.free_quote, 5600.0)
 
+    def test_a_spot_sell_entry_locks_base_not_quote(self):
+        s = StubVenue(kind="spot", free_base=10_000.0, free_quote=5_000.0)
+        s.note_entry_placed(4_000.0, 0.925, side="sell")
+        self.assertAlmostEqual(s.free_base, 6_000.0)
+        self.assertAlmostEqual(s.free_quote, 5_000.0)
+        s.note_entry_released(4_000.0, 0.925, side="sell")   # cancelled unfilled
+        self.assertAlmostEqual(s.free_base, 10_000.0)
+
+    def test_a_spot_fill_frees_what_it_received_at_once(self):
+        # 2026-12-04 OKX USDC/EUR: an exit bought back 10,000 USDC and the
+        # short re-entry a second later was skipped on the pre-fill 6.4e-07
+        s = StubVenue(kind="spot", free_base=6.4e-07, free_quote=100.0)
+        s.note_spot_fill("buy", 10_000.0, 0.92579)
+        self.assertAlmostEqual(s.entry_capacity("sell", 0.9258, 1.05), 10_000.0, places=3)
+        s.note_spot_fill("sell", 10_000.0, 0.9258)            # sold: EUR comes in
+        self.assertAlmostEqual(s.free_quote, 100.0 + 9_258.0)
+        s.taker_fee = 0.001                                    # net of the larger fee
+        s.note_spot_fill("buy", 1_000.0, 0.9258)
+        self.assertAlmostEqual(s.free_base, 10_000.0 + 6.4e-07 + 999.0, places=3)
+        p = StubVenue(kind="swap", available_margin=1000.0)     # a perp: untouched
+        p.note_spot_fill("buy", 1.0, 4400.0)
+        self.assertAlmostEqual(p.available_margin, 1000.0)
+
     def test_spot_has_no_reduce_only_or_funding(self):
         self.assertFalse(StubVenue(kind="spot").supports_reduce_only)
         self.assertFalse(StubVenue(kind="spot").supports_funding)
@@ -5867,6 +6055,45 @@ class DailyLimitWiringTest(unittest.TestCase):
         bot.xau_bid, bot.xau_ask = 4400.0, 4400.5
         bot._book_hedge(pb.OrderSide.SELL, 0.01, types.SimpleNamespace(raw={}))
         self.assertAlmostEqual(bot.mt5_ledger.avg_cost, 4400.0)   # sold at the bid
+
+    def test_the_startup_hedge_is_booked_from_a_fresh_tick(self):
+        """2026-12-01: at startup no MT5 tick is cached and the order had no
+        price - the 0.17 lot startup hedge was missing from the day's volume."""
+        bot = make_bot([])
+        bot.contract_size = 100.0
+        bot.xau_bid = bot.xau_ask = None
+        bot.mt5 = types.SimpleNamespace(
+            get_ticker=lambda s: types.SimpleNamespace(bid=4400.0, ask=4400.5))
+        bot._book_hedge(pb.OrderSide.SELL, 0.01, types.SimpleNamespace(raw={}))
+        self.assertAlmostEqual(bot.day.mt5_volume_usd, 4400.0)
+        self.assertAlmostEqual(bot._mt5_px(pb.OrderSide.BUY), 4400.5)
+
+    def _eur_quoted(self, bot, eurusd=1.08):
+        bot.venue = types.SimpleNamespace(quote="EUR")
+        bot.mt5 = types.SimpleNamespace(
+            get_ticker=lambda s: (types.SimpleNamespace(bid=eurusd, ask=eurusd)
+                                  if s == "EURUSD" else None))
+        bot.__dict__.pop("_q2usd_hit", None)
+
+    def test_a_eur_quoted_venue_counts_its_pnl_and_volume_in_usd(self):
+        """USDC/EUR: the ledgers book in EUR price numbers; the day's book
+        (what the USD limits judge) takes them to USD at EURUSD."""
+        bot = make_bot([])
+        self._eur_quoted(bot)
+        self.assertAlmostEqual(bot._q2usd(), 1.08)
+        bot.contract_size = 1000.0
+        bot._book_hedge(pb.OrderSide.SELL, 1.0, types.SimpleNamespace(raw={"price": 0.92}))
+        self.assertAlmostEqual(bot.day.mt5_volume_usd, 1000.0 * 0.92 * pb.HEDGE_RATIO * 1.08)
+        bot._book_hedge(pb.OrderSide.BUY, 1.0, types.SimpleNamespace(raw={"price": 0.91}))
+        self.assertAlmostEqual(bot.day.realized_mt5_usd, 1000.0 * 0.01 * pb.HEDGE_RATIO * 1.08)
+
+    def test_a_usd_quote_or_no_rate_leaves_figures_as_they_are(self):
+        bot = make_bot([])
+        bot.venue = types.SimpleNamespace(quote="USDC")
+        self.assertEqual(bot._q2usd(), 1.0)
+        self._eur_quoted(bot)
+        bot.mt5 = types.SimpleNamespace(get_ticker=lambda s: None)    # no EURUSD
+        self.assertEqual(bot._q2usd(), 1.0)
 
     def test_loss_limit_latches_the_entry_gate_and_exits_survive(self):
         pb.MAX_DAILY_LOSS_USD = 100.0
@@ -6073,7 +6300,7 @@ class GatewayHistoryTest(unittest.TestCase):
         self.assertIsNone(bot._srv_offset_s)
         tick(now + 3 * 3600 - 0.4, 4101.0)             # live
         self.assertEqual(bot._srv_offset_s, 3 * 3600.0)
-        self.assertEqual(pb.ArbBot._live_srv_offset(now + 2.5 * 3600 + 30, now), 2.5 * 3600)
+        self.assertEqual(pb.CrossExchangeEngine._live_srv_offset(now + 2.5 * 3600 + 30, now), 2.5 * 3600)
 
     def test_history_comes_through_the_gateways_paged(self):
         t0 = 1_800_000_000
@@ -6294,6 +6521,108 @@ class BlackoutWiringTest(unittest.TestCase):
         self.assertIn("session reopen", bot._blackout_reason(now + 3))
         self.assertFalse(bot._quotes_blocked(now + 2 + 121))    # guard lapsed
 
+    # ── a start: the first MT5 read is never a live quote ───────────────────
+    # 2026-12-05 (a member's XYZ-SILVER grid): restarted on a Saturday, the
+    # bot took Friday's XAGUSD close for a live quote for MT5_STALE_S, quoted
+    # an exit against it, was filled, and the hedge was refused "Market
+    # closed" — naked until the Sunday reopen.
+    def _started_bot(self, logs=None):
+        pb.REOPEN_BLACKOUT_S = 120.0
+        pb.MT5_STALE_S = 300.0
+        bot = make_bot([] if logs is None else logs)
+        bot.feed = types.SimpleNamespace(get_ticker=lambda: None, ticker_age_s=0.0,
+                                         get_extra=lambda: {})
+        bot._pending_marks = []
+        bot._ws_gate = lambda: "no ticker (test)"      # stop the pass early
+        bot._mt5_sig = bot._mt5_change_t = bot._mt5_first_t = None
+        bot.session_open, bot._tick_t = False, 5.0
+        return bot
+
+    @staticmethod
+    def _xau(bid, msc):
+        return types.SimpleNamespace(bid=bid, ask=bid + 0.05, mid=bid + 0.025,
+                                     raw={"time_msc": msc})
+
+    def test_a_start_on_a_frozen_quote_never_opens_the_session(self):
+        bot = self._started_bot()
+        friday = self._xau(46.31, 1_000_000)           # the terminal's last tick
+        for dt in (0.0, 1.0, 14.6, 120.0, 299.0):      # the old rule: open for 300 s
+            bot.fast_pass(1000.0 + dt, friday)
+            self.assertFalse(bot.session_open, dt)
+            self.assertIsNone(bot._session_was_open)   # waiting, not yet "closed"
+        self.assertEqual((bot.xau_bid, bot.xau_ask), (46.31, 46.36))   # the report's mark
+        self.assertIsNone(bot.mt5_quote_age(1299.0))
+        bot.fast_pass(1000.0 + 301.0, friday)          # the wait is MT5_STALE_S long:
+        self.assertIs(bot._session_was_open, False)    # ... the market IS closed
+        self.assertFalse(bot.session_open)
+        # the Sunday reopen: the first tick opens it, behind the reopen blackout
+        bot.fast_pass(90_000.0, self._xau(46.80, 1_000_000 + 172_800_000))
+        self.assertTrue(bot.session_open)
+        self.assertEqual(bot._session_reopen_t, 90_000.0)
+        self.assertTrue(bot._quotes_blocked(90_001.0))
+        self.assertEqual(bot._tick_t, 0.0)             # the slow tick runs this turn
+
+    def test_a_start_in_an_open_market_opens_on_the_first_tick_no_blackout(self):
+        logs = []
+        bot = self._started_bot(logs)
+        bot.fast_pass(1000.0, self._xau(46.31, 1_000_000))
+        self.assertFalse(bot.session_open)
+        bot.fast_pass(1000.4, self._xau(46.32, 1_000_350))     # it ticked
+        self.assertTrue(bot.session_open)
+        self.assertIsNone(bot._session_reopen_t)               # a start is not a reopen
+        self.assertFalse(bot._quotes_blocked(1000.5))
+        self.assertEqual(bot._tick_t, 0.0)
+        self.assertEqual(bot._mt5_tick_t, 1000.4)
+        self.assertAlmostEqual(bot.mt5_quote_age(1001.4), 1.0)
+        self.assertTrue(any("is ticking" in m for m in logs), logs)
+
+    def test_a_start_just_before_the_open_is_a_reopen(self):
+        """Started 30 s before the Sunday open: the first tick's own stamp
+        is two days after the one the bot started on."""
+        bot = self._started_bot()
+        bot.fast_pass(1000.0, self._xau(46.31, 1_000_000))
+        bot.fast_pass(1030.0, self._xau(46.80, 1_000_000 + 172_800_000))
+        self.assertTrue(bot.session_open)
+        self.assertEqual(bot._session_reopen_t, 1030.0)
+        self.assertTrue(bot._quotes_blocked(1031.0))
+
+    def test_a_change_that_does_not_advance_is_not_the_first_tick(self):
+        """A terminal still loading hands out an empty tick, then its old
+        one: the quote CHANGED, nothing ticked."""
+        bot = self._started_bot()
+        bot.fast_pass(1000.0, self._xau(0.0, 0))
+        bot.fast_pass(1001.0, self._xau(46.31, 1_000_000))     # Friday's, again
+        self.assertFalse(bot.session_open)
+        bot.fast_pass(1002.0, self._xau(46.30, 999_000))       # an older stamp
+        self.assertFalse(bot.session_open)
+        bot.fast_pass(1003.0, self._xau(46.32, 1_000_200))     # a tick
+        self.assertTrue(bot.session_open)
+
+    def test_a_connector_without_tick_times_opens_on_the_first_change(self):
+        bot = self._started_bot()
+        bot.fast_pass(1000.0, self._xau(46.31, None))
+        bot.fast_pass(1001.0, self._xau(46.31, None))
+        self.assertFalse(bot.session_open)
+        bot.fast_pass(1002.0, self._xau(46.32, None))
+        self.assertTrue(bot.session_open)
+        self.assertIsNone(bot._session_reopen_t)
+
+    def test_the_slow_tick_says_which_wait_it_is(self):
+        logs = []
+        bot = self._started_bot(logs)
+        bot._equity_snapshot = bot._check_mt5_health = lambda *a, **k: None
+        bot._auto_inventory = lambda now: False
+        bot._retire_all_quotes = bot._report = lambda *a, **k: None
+        bot.dump_state = lambda: None
+        friday = self._xau(46.31, 1_000_000)
+        bot.fast_pass(1000.0, friday)
+        bot.tick(1000.0)
+        self.assertTrue(any("no live tick since the start" in m for m in logs), logs)
+        self.assertFalse(any("market closed" in m for m in logs), logs)
+        bot.fast_pass(1301.0, friday)
+        bot.tick(1301.0)
+        self.assertTrue(any("market closed" in m for m in logs), logs)
+
     def test_the_tick_retires_quotes_but_keeps_the_exposure_work(self):
         pb.EVENT_SPECS = pb._blackout.parse_events(
             [("2026-09-05 12:30", "US NFP")], 2.0, 2.0, pb.BLACKOUT_ZONE)
@@ -6505,6 +6834,7 @@ class BasisFillerTest(BasisWindowCoverageTest):
         # the loop's verdicts and the caches' own freshness, each on its own
         for spoil in (lambda b: setattr(b, "ws_ok", False),
                       lambda b: setattr(b, "session_open", False),
+                      lambda b: setattr(b, "_mt5_change_t", None),   # no live tick yet
                       lambda b: setattr(self, "age", pb.VENUE_TICKER_STALE_S + 1),
                       lambda b: setattr(self, "tick", None),
                       lambda b: setattr(b.mt5, "via_gateway", False),
@@ -6701,7 +7031,7 @@ class RatioFitTest(unittest.TestCase):
         bot.contract_size = 1.0 / pb.HEDGE_RATIO
         bot.hedger = types.SimpleNamespace(contract_size=bot.contract_size)
         bot.mt5.k = 10.95
-        with mock.patch.object(ArbBot, "_rederive_lot_gates") as gates:
+        with mock.patch.object(CrossExchangeEngine, "_rederive_lot_gates") as gates:
             bot._refresh_ratio_fit(bot.ratio_fit["ts"] + 60)   # not due: nothing
             self.assertIsNone(bot._ratio_job)
             due = bot._ratio_fit_due(bot.ratio_fit["ts"])
@@ -6736,8 +7066,8 @@ class RatioFitTest(unittest.TestCase):
 
     def test_the_fit_is_due_at_the_utc_time(self):
         day = 1_763_510_400.0                               # a UTC midnight
-        self.assertEqual(ArbBot._ratio_fit_due(day + 3600), day + 21 * 3600 + 900)
-        self.assertEqual(ArbBot._ratio_fit_due(day + 22 * 3600),
+        self.assertEqual(CrossExchangeEngine._ratio_fit_due(day + 3600), day + 21 * 3600 + 900)
+        self.assertEqual(CrossExchangeEngine._ratio_fit_due(day + 22 * 3600),
                          day + 86400 + 21 * 3600 + 900)
 
 
@@ -8018,6 +8348,136 @@ class ReconcileHaltTest(unittest.TestCase):
         self.assertEqual(bot.reconcile_fix_streak, 0)
         self.assertIsNone(bot.hedge_halt)
 
+    # ── a fill's hedge the broker REJECTED, made good by the reconciler ─────
+    REJECT = "RuntimeError: order rejected: retcode=10006 'Request rejected'"
+
+    def _live_pair(self, answers):
+        """The REAL event hedger, _hedge and _reconcile over one fake MT5
+        book; ``answers`` is what each order_send does, in order: None fills
+        it, an exception is raised (a tuple: raised AFTER it filled)."""
+        from atjte.engines.arb.hedger import EventHedger
+        bot, logs = self._bot()
+        for name in ("_hedge", "_parity_drift_units", "_rebase_hedger_if_quiet"):
+            delattr(bot, name)                                 # the real ones
+        book = {"venue": 0.0, "mt5": 0.0}
+        clock = [1000.0]
+
+        def place(side, lots):
+            a = answers.pop(0) if answers else None
+            if a is not None and not isinstance(a, tuple):
+                raise a
+            book["mt5"] += lots * 100.0 * (1 if side is pb.OrderSide.BUY else -1)
+            if a is not None:
+                raise a[0]
+            return types.SimpleNamespace(filled=lots, order_id="1", raw={})
+        bot._mt5_market = place
+        bot._venue_parity_units = lambda settle=True: book["venue"]
+        bot._read_mt5_net_units = lambda: book["mt5"]
+        bot._arm_mt5_settle = bot._book_hedge = bot._order_event = lambda *a, **k: None
+        bot._mt5_settle_until = 0.0
+        bot._reconcile_over_volume = lambda side, lots: False
+        bot._wake = threading.Event()
+        bot._hedge_results = queue.Queue()
+        bot.hedge_refusal = bot.pos_fault = None
+        bot.contract_size, bot.volume_step, bot.volume_min, bot.volume_max = 100.0, .01, .01, 0.0
+        saved = pb.LIVE_TRADING, pb.HEDGE_THRESHOLD_UNITS
+        pb.LIVE_TRADING, pb.HEDGE_THRESHOLD_UNITS = True, 1.0
+
+        def restore():
+            pb.LIVE_TRADING, pb.HEDGE_THRESHOLD_UNITS = saved
+        self.addCleanup(restore)
+        bot.hedger = EventHedger(
+            place=place, symbol_venue="X", to_units=lambda a: a, contract_size=100.0,
+            volume_step=0.01, volume_min=0.01, threshold_units=1.0, live=True,
+            on_result=bot._on_event_hedge, on_failure=bot._on_event_hedge_failed,
+            on_reject=bot._note_hedge_reject, clock=lambda: clock[0])
+
+        def fill(units):
+            """One venue buy, hedged (or not) by the hedger, then the re-check."""
+            book["venue"] += units
+            bot.hedger._hedge_batch([types.SimpleNamespace(
+                amount=units, side=pb.OrderSide.BUY, trade_id="t", timestamp=None, raw={})])
+            bot._drain_event_hedges()
+            clock[0] += 15.0
+            self._recheck(bot, clock[0])
+            while not bot.hedger._q.empty():                   # the parity hand-off
+                bot.hedger._apply(bot.hedger._q.get_nowait())
+            clock[0] += 60.0
+        return bot, logs, book, fill
+
+    def test_repairing_a_rejected_hedge_never_halts(self):
+        bot, logs, book, fill = self._live_pair([RuntimeError(self.REJECT), None] * 5)
+        for i in range(5):
+            fill(3.0)
+            self.assertEqual(book["venue"] + book["mt5"], 0.0)     # repaired
+            self.assertEqual(bot.reconcile_fix_streak, 0, i)
+            self.assertTrue(bot.hedge_ok)
+        self.assertIsNone(bot.hedge_halt)
+        self.assertEqual(bot.counters["reconcile_reject_repairs"], 5)
+        self.assertTrue(any("not counted" in m for m in logs), logs)
+
+    def test_a_reject_the_reconciler_also_gets_is_still_one_repair(self):
+        rej = RuntimeError(self.REJECT)
+        bot, _l, book, fill = self._live_pair([rej, rej, rej, None])
+        fill(3.0)                                              # refused, the fix too
+        self.assertFalse(bot.hedge_ok)
+        for t in (5000.0, 6000.0):                             # refused, then filled
+            self._recheck(bot, t)
+        self.assertEqual(book["venue"] + book["mt5"], 0.0)
+        self.assertEqual(bot.reconcile_fix_streak, 0)
+        self.assertTrue(bot.hedge_ok)
+
+    def test_a_timed_out_hedge_still_counts_and_halts(self):
+        bot, _l, _b, fill = self._live_pair([TimeoutError("no gateway reply"), None] * 3)
+        for _ in range(3):
+            fill(3.0)
+        self.assertIn("3 reconciler fixes in a row", bot.hedge_halt)
+        self.assertEqual(bot._hedge_rejects, ())
+
+    def test_a_reject_then_a_timeout_explains_nothing(self):
+        bot, _l, _b, _fill = self._live_pair([])
+        bot._note_hedge_reject(pb.OrderSide.SELL, 0.03, RuntimeError(self.REJECT))
+        bot._on_event_hedge_failed(TimeoutError("no gateway reply"))
+        self.assertIsNone(bot._hedge_reject)
+
+    def test_more_than_was_rejected_or_the_other_way_counts(self):
+        sell, buy = pb.OrderSide.SELL, pb.OrderSide.BUY
+        bot, _l = self._bot()
+        bot.volume_step = 0.01
+        for rejected, sent, repairs in (((sell, 0.03), ("sell", 0.03), True),
+                                        ((sell, 0.03), ("sell", 0.02), True),
+                                        ((sell, 0.03), ("sell", 0.04), False),
+                                        ((sell, 0.03), ("buy", 0.03), False),
+                                        ((buy, 0.03), None, False)):
+            bot._note_hedge_reject(*rejected, RuntimeError(self.REJECT))
+            bot._fix_sent = sent
+            self.assertIs(bot._fix_repairs_reject(), repairs, (rejected, sent))
+        # it is spent once: the same size again is a new, unexplained drift
+        bot._note_hedge_reject(sell, 0.03, RuntimeError(self.REJECT))
+        bot._fix_sent = ("sell", 0.03)
+        self.assertTrue(bot._fix_repairs_reject())
+        self.assertFalse(bot._fix_repairs_reject())
+
+    def test_a_clean_read_or_an_accepted_hedge_forgets_the_reject(self):
+        bot, _l = self._bot(drift=0.0)
+        bot._wake, bot._hedge_results = threading.Event(), queue.Queue()
+        bot._note_hedge_reject(pb.OrderSide.SELL, 0.03, RuntimeError(self.REJECT))
+        self._recheck(bot, 100.0)
+        self.assertIsNone(bot._hedge_reject)
+        bot._note_hedge_reject(pb.OrderSide.SELL, 0.03, RuntimeError(self.REJECT))
+        bot._on_event_hedge(pb.OrderSide.SELL, 0.06, None, -6.0, 1.0, 1)
+        self.assertIsNone(bot._hedge_reject)
+
+    def test_three_rejects_in_an_hour_raise_the_alarm(self):
+        bot, _l = self._bot()
+        self.assertIsNone(bot._hedge_reject_state(time.time()))
+        for n in (1, 2, 3):
+            bot._note_hedge_reject(pb.OrderSide.SELL, 0.03, RuntimeError(self.REJECT))
+            st = bot._hedge_reject_state(time.time())
+            self.assertEqual((st["count"], st["alarm"] is not None), (n, n >= 3))
+        self.assertIn("retcode=10006", st["alarm"])
+        self.assertIsNone(bot._hedge_reject_state(time.time() + pb.HEDGE_REJECT_WINDOW_S + 1))
+
     def test_zero_is_off(self):
         bot, _l = self._bot()
         pb.MAX_RECONCILE_FIXES = 0
@@ -8527,7 +8987,7 @@ class SpreadSampleFilterTest(unittest.TestCase):
     printed a closing mid — +14 spikes in the bands and the chart)."""
 
     def _bot(self, now):
-        bot = pb.ArbBot.__new__(pb.ArbBot)
+        bot = pb.CrossExchangeEngine.__new__(pb.CrossExchangeEngine)
         bot._spike = pb.SpikeFilter(3.0, 60, 30.0)
         bot._spike.seed([28.9] * 60)
         bot.sample_reject, bot._reject_run, bot.samples_dropped = None, None, 0
@@ -8585,6 +9045,156 @@ class SpreadSampleFilterTest(unittest.TestCase):
         with mock.patch.object(pb, "SPREAD_FILTER_ON", False):
             self._sample(bot, now, 43.87)
         self.assertEqual([v for _, v in bot._samples], [43.87])
+
+
+class NoHedgeTest(unittest.TestCase):
+    """HEDGE_ENABLED = False (2026-12-02): pure market making - the MT5 leg
+    prices the quotes and is never traded."""
+
+    class _Mt5:
+        """Any MT5 call is a test failure (prices are read from the cache)."""
+
+        def __getattr__(self, name):
+            raise AssertionError(f"MT5 touched: {name}")
+
+    def _bot(self, logs=None):
+        bot = make_bot(logs)
+        bot.mt5 = self._Mt5()
+        return bot
+
+    def test_on_by_default(self):
+        self.assertIs(pb.HEDGE_ENABLED, True)
+
+    def test_no_hedge_is_ever_sent(self):
+        bot = self._bot()
+        bot.pos_units = bot.venue_pos_units = 5000.0
+        bot._hedge_dirty = True
+        with mock.patch.object(pb, "HEDGE_ENABLED", False):
+            for source in ("fill", "startup", "reconcile"):
+                bot._hedge(source=source)
+            self.assertFalse(bot._hedge_dirty)
+            with self.assertRaises(RuntimeError):     # the last line
+                bot._mt5_market(pb.OrderSide.SELL, 0.05)
+
+    def test_no_parity_reconcile_or_alarm(self):
+        bot = self._bot()
+        bot._recheck_at = 0.0
+        bot.venue_pos_units = 5000.0
+        bot.unhedged_since, bot.unhedged_alarm = 0.0, None
+        live, pb.LIVE_TRADING = pb.LIVE_TRADING, True
+        try:
+            with mock.patch.object(pb, "HEDGE_ENABLED", False):
+                bot._recheck_at = None
+                bot._parity_watch(1e9)
+                bot._recheck_at = 0.0
+                bot._reconcile(1e9)
+                bot._unhedged_watch(1e9)
+                bot._retire_unhedgeable_entries()
+        finally:
+            pb.LIVE_TRADING = live
+        self.assertIsNone(bot.unhedged_alarm)
+
+    def test_an_unfit_terminal_does_not_hold_the_quotes(self):
+        bot = self._bot()
+        bot.mt5_ok = False
+        t = {"purpose": "entry", "side": "buy", "amount": 1.0, "key": "boll-entry"}
+        self.assertIn("MT5 cannot hedge", bot._preplace_block(t))
+        self.assertTrue(bot._quotes_blocked(1e9))
+        with mock.patch.object(pb, "HEDGE_ENABLED", False):
+            self.assertIsNone(bot._preplace_block(t))
+            self.assertFalse(bot._quotes_blocked(1e9))
+
+
+class DustAmountTest(unittest.TestCase):
+    """2026-12-02 USDC/EUR: a spot sell sized to a dust free balance (9e-7
+    USDC) made CCXT RAISE in amount_to_precision - the quote pass threw and
+    the bot backed off 30 s. Below one step is 0.0 (not placed)."""
+
+    def test_below_one_step_is_zero_not_an_error(self):
+        import ccxt
+        from atjte.engines.arb.venue import Venue
+
+        class _Ex:
+            def amount_to_precision(self, symbol, amount):
+                if amount < 1e-6:
+                    raise ccxt.InvalidOrder("okx amount of USDC/EUR must be greater than "
+                                            "minimum amount precision of 0.000001")
+                return f"{int(amount * 1e6) / 1e6:.6f}"
+
+            def __getattr__(self, name):
+                raise AttributeError(name)
+
+        v = Venue.__new__(Venue)
+        v.client = types.SimpleNamespace(exchange=_Ex())
+        v.symbol, v.contract_size = "USDC/EUR", 1.0
+        self.assertEqual(v.amount_to_precision(9.306e-07), 0.0)
+        self.assertAlmostEqual(v.amount_to_precision(1234.5678909), 1234.567890)
+
+    def test_other_errors_still_raise(self):
+        from atjte.engines.arb.venue import Venue
+
+        class _Ex:
+            def amount_to_precision(self, symbol, amount):
+                raise RuntimeError("market USDC/EUR not loaded")
+
+        v = Venue.__new__(Venue)
+        v.client = types.SimpleNamespace(exchange=_Ex())
+        v.symbol, v.contract_size = "USDC/EUR", 1.0
+        with self.assertRaises(RuntimeError):
+            v.amount_to_precision(5.0)
+
+
+class MinOrderUnitsTest(unittest.TestCase):
+    """MIN_ORDER_UNITS (2026-12-02): no order below it, except an exit that
+    closes the whole position and the de-risk exit."""
+
+    def test_entries_below_it_are_not_sent(self):
+        bot = make_bot([])
+        bot._position_units = lambda: 0.0
+        with mock.patch.object(pb, "MIN_ORDER_UNITS", 100):
+            self.assertTrue(bot._below_min_order("entry", 99.0))
+            self.assertFalse(bot._below_min_order("entry", 100.0))
+        self.assertFalse(bot._below_min_order("entry", 5.0))      # None = off
+
+    def test_an_exit_closing_the_position_still_goes(self):
+        bot = make_bot([])
+        bot._position_units = lambda: 60.0
+        with mock.patch.object(pb, "MIN_ORDER_UNITS", 100):
+            self.assertFalse(bot._below_min_order("exit", 60.0))   # the whole residue
+            bot._position_units = lambda: 500.0
+            self.assertTrue(bot._below_min_order("exit", 60.0))    # a slice of it
+            bot.derisk_active = True
+            self.assertFalse(bot._below_min_order("exit", 60.0))   # getting out
+
+
+class MaxDrawdownTest(unittest.TestCase):
+    """MAX_DAILY_DRAWDOWN_USD (2026-12-02): close-only for the rest of the day
+    once today's PnL falls that far below the day's high."""
+
+    def test_from_the_days_high(self):
+        day = pb.DayBook(date="2026-12-02")
+        self.assertIsNone(pb.drawdown_reason(day, 300.0, 500.0))
+        self.assertIsNone(pb.drawdown_reason(day, 900.0, 500.0))    # a new high
+        self.assertEqual(day.pnl_peak_usd, 900.0)
+        self.assertIsNone(pb.drawdown_reason(day, 401.0, 500.0))    # 499 below it
+        r = pb.drawdown_reason(day, 400.0, 500.0)                   # 500 below it
+        self.assertIn("max drawdown hit", r)
+        self.assertIsNotNone(pb.drawdown_reason(day, 950.0, 500.0))  # sticky for the day
+        day.roll("2026-12-03")
+        self.assertIsNone(pb.drawdown_reason(day, 0.0, 500.0))
+        self.assertEqual(day.pnl_peak_usd, 0.0)
+
+    def test_the_start_of_the_day_counts_as_a_high(self):
+        day = pb.DayBook(date="2026-12-02")
+        self.assertIsNotNone(pb.drawdown_reason(day, -500.0, 500.0))
+
+    def test_off_still_tracks_the_high_and_survives_a_restart(self):
+        day = pb.DayBook(date="2026-12-02")
+        self.assertIsNone(pb.drawdown_reason(day, 120.0, None))
+        back = pb.DayBook.from_dict(day.to_dict())
+        self.assertEqual(back.pnl_peak_usd, 120.0)
+        day.drawdown_latched = True
+        self.assertTrue(pb.DayBook.from_dict(day.to_dict()).drawdown_latched)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,11 @@ ARGUMENT (``order_send`` returns None, ``last_error`` (-2, 'Invalid
 (:data:`ARGUMENT_REFUSED`): it used to be raised as a lost connection, so
 nothing held or escalated it (2026-11-04, a member's hedge unsent for 2 h).
 
+CONFIRMED REJECTS. :func:`confirmed_reject` says whether an error is the
+broker's own NO — the order did not execute, for certain — as opposed to an
+outcome nobody knows (a timeout, a lost connection). The engine does not
+count the reconciler's repair of a confirmed reject toward its halt.
+
 THE COMMENT. :func:`mt5_comment` is what every MT5 order's comment goes
 out as: printable ASCII, at most :data:`MT5_COMMENT_MAX` characters. The
 comment is cosmetic (the magic is the book), so it must never stop an
@@ -80,6 +85,30 @@ IB_PERMANENT_CODES = {
 
 _IB_CODE = re.compile(r"ib_code=(\d{2,5})")
 
+#: retcodes that say the order did NOT execute. A list of what is certain:
+#: a code not in it is an unknown outcome — 10008 (placed), 10010 (PARTLY
+#: filled, which the MT5 client also raises as "order rejected"), 10011
+#: (processing error), 10012 (timed out), 10031 (no connection) among them
+REJECTED_RETCODES = frozenset(PERMANENT_RETCODES) | {
+    10004,      # requote
+    10006,      # request rejected
+    10015,      # invalid price
+    10018,      # market closed
+    10019,      # not enough money
+    10020,      # prices changed
+    10021,      # no quotes to process the request
+    10024,      # too many requests
+    10026,      # autotrading disabled by the server
+    10027,      # autotrading disabled by the terminal
+    10033,      # pending orders limit reached
+    10034,      # volume limit for the symbol reached
+}
+#: IBKR: the permanent codes, and 201 "Order rejected - reason: …"
+IB_REJECTED_CODES = frozenset(IB_PERMANENT_CODES) | {201}
+
+#: the other hedge gateways' refusal (``cTrader refused the hedge: …``)
+_REFUSED_HEDGE = re.compile(r"\b(?:refused|rejected) the hedge\b", re.I)
+
 
 def retcode_of(err: Any) -> Optional[int]:
     """The MT5 retcode an error's text carries, else None."""
@@ -96,6 +125,22 @@ def permanent_retcode(err: Any) -> Optional[int]:
         return ARGUMENT_REFUSED
     m = _IB_CODE.search(str(err or ""))
     return int(m.group(1)) if m and int(m.group(1)) in IB_PERMANENT_CODES else None
+
+
+def confirmed_reject(err: Any) -> bool:
+    """True when ``err`` is the broker's own refusal, so the order certainly
+    did not execute. False for everything else: a timeout or a lost
+    connection (the order may have filled), a short fill, an unknown code."""
+    if err is None or isinstance(err, (TimeoutError, ConnectionError)):
+        return False
+    text = str(err)
+    rc = retcode_of(text)
+    if rc is not None:
+        return rc in REJECTED_RETCODES
+    m = _IB_CODE.search(text)
+    if m:
+        return int(m.group(1)) in IB_REJECTED_CODES
+    return bool(_ARGUMENT.search(text) or _REFUSED_HEDGE.search(text))
 
 
 def mt5_comment(text: Any) -> str:

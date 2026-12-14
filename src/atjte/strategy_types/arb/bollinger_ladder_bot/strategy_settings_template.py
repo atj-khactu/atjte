@@ -63,6 +63,17 @@ MAX_SHORT_UNITS = 5          # short cap; None = MAX_POSITION_UNITS
 # structural discount); False = enter wherever the bands sit.
 BB_ZERO_RULE = False
 
+# With the zero rule on: a band of this width around 0 (spread points; 0 =
+# off) where BOTH sides may enter - a buy while its level is below +band, a
+# sell while its level is above -band. E.g. 0.0003 on USDC/EUR (3 pips).
+BB_ZERO_BAND = 0.0
+
+# Exits within this distance of 0 (spread points; None = off): a SELL exit
+# (out of a long) never below -limit, a BUY exit (covering a short) never
+# above +limit. An exit band further out is quoted AT the limit, so the exit
+# waits for the spread to come back instead of closing far from fair value.
+BB_EXIT_ZERO_LIMIT = None
+
 # --- Engine overrides (optional) ---
 # Any name from atjte.engines.arb.base_settings redefined here wins for THIS
 # strategy only; the engine logs the overridden names at startup. Examples:

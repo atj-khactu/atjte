@@ -216,6 +216,11 @@ class DayBook:
     loss_latched_cap: float = 0.0
     venue_volume_latched: bool = False
     mt5_volume_latched: bool = False
+    #: the day's HIGHEST PnL so far (USD, the figure the loss limit reads;
+    #: the day starts at 0, so the start counts as a high) and the drawdown
+    #: latch (MAX_DAILY_DRAWDOWN_USD), 2026-12-02
+    pnl_peak_usd: Optional[float] = None
+    drawdown_latched: bool = False
 
     def roll(self, today: str) -> bool:
         """Reset everything — counters AND latches — when the day changed.
@@ -231,6 +236,8 @@ class DayBook:
         self.loss_latched = False
         self.loss_latched_cap = 0.0
         self.venue_volume_latched = self.mt5_volume_latched = False
+        self.pnl_peak_usd = None
+        self.drawdown_latched = False
         return True
 
     @property
@@ -265,8 +272,14 @@ class DayBook:
                 setattr(out, k, float(d.get(k, 0.0) or 0.0))
             except (TypeError, ValueError):
                 pass
-        for k in ("loss_latched", "venue_volume_latched", "mt5_volume_latched"):
+        for k in ("loss_latched", "venue_volume_latched", "mt5_volume_latched",
+                  "drawdown_latched"):
             setattr(out, k, bool(d.get(k, False)))
+        try:
+            p = d.get("pnl_peak_usd")
+            out.pnl_peak_usd = None if p is None or isinstance(p, bool) else float(p)
+        except (TypeError, ValueError):
+            pass
         try:
             u = d.get("unrealized_open_usd")
             out.unrealized_open_usd = None if u is None or isinstance(u, bool) else float(u)
@@ -290,6 +303,34 @@ def open_change(day: DayBook, unrealized: Optional[float]) -> Optional[float]:
     return float(unrealized) - day.unrealized_open_usd
 
 
+def drawdown_reason(day: DayBook, pnl_usd: Optional[float],
+                    max_drawdown_usd: Optional[float]) -> Optional[str]:
+    """MAX_DAILY_DRAWDOWN_USD (2026-12-02): close-only for the rest of the
+    day once today's PnL has fallen this far below the day's HIGH (the
+    highest PnL seen today; the day's start, PnL 0, counts as one). Measured
+    on the same PnL as the loss limit - realized + the open position's move -
+    so a deposit, a withdrawal or an idle balance's FX move never trips it.
+    Sticky until the day rolls (:meth:`DayBook.roll`). Tracks the high as a
+    side effect, whether the limit is set or not. None or <= 0 = off."""
+    if pnl_usd is not None:
+        peak = day.pnl_peak_usd if day.pnl_peak_usd is not None else 0.0
+        day.pnl_peak_usd = max(peak, float(pnl_usd))
+    if not max_drawdown_usd or max_drawdown_usd <= 0:
+        return None
+    cap = float(max_drawdown_usd)
+    dd = None
+    if pnl_usd is not None and day.pnl_peak_usd is not None:
+        dd = day.pnl_peak_usd - float(pnl_usd)
+        if dd >= cap:
+            day.drawdown_latched = True
+    if not day.drawdown_latched:
+        return None
+    seen = ("" if dd is None else
+            f": today {float(pnl_usd):+.2f} USD, {dd:.2f} below the day's high "
+            f"{day.pnl_peak_usd:+.2f}")
+    return f"max drawdown hit ({cap:g} USD{seen})"
+
+
 def daily_limit_reasons(day: DayBook, pnl_usd: Optional[float],
                         max_loss_usd: Optional[float],
                         max_venue_volume_usd: Optional[float],
@@ -301,7 +342,7 @@ def daily_limit_reasons(day: DayBook, pnl_usd: Optional[float],
     rule): close-only while today's PnL is at or below -limit, trading
     normally again once it recovers above it. (It was sticky for the rest of
     the day.) Twice the limit is not a limit but a HALT - the engine's
-    (``ArbBot._loss_hard_stop``). A PnL of None cannot latch the loss limit
+    (``CrossExchangeEngine._loss_hard_stop``). A PnL of None cannot latch the loss limit
     but never clears one either.
 
     A VOLUME limit is sticky for the rest of the day: the traded volume

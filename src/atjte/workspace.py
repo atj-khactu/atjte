@@ -10,6 +10,9 @@ work in. It holds
 - ``license.key`` — the control panel's license;
 - ``gateways/<kind>/<name>/`` — the gateway instances (:mod:`atjte.gateways`),
   each a ``gateway.json`` + its own ``gateway.env`` with the venue keys;
+- ``strategy_types/<name>/`` — the IMPORTED (custom) strategy types
+  (:mod:`atjte.custom_types`): each a ``strategy.json`` manifest + its code,
+  shared by every project that runs it;
 - ``atjte_workspace.json`` — the MARKER that makes a folder a workspace
   (optional path overrides inside).
 
@@ -51,6 +54,7 @@ _PATH_KEYS = {
     "env_file": "env/.env",
     "license_file": "license.key",
     "gateways_dir": "gateways",
+    "types_dir": "strategy_types",
 }
 
 
@@ -68,6 +72,8 @@ class Workspace:
     license_file: Path
     #: the gateway INSTANCES, ``gateways/<kind>/<name>/`` (keys inside: never tracked)
     gateways_dir: Path
+    #: the IMPORTED strategy types, ``strategy_types/<name>/`` (:mod:`atjte.custom_types`)
+    types_dir: Path
     #: how the root was chosen: ``ATJTE_HOME`` | ``default`` | ``marker`` | ``explicit``
     source: str = "explicit"
 
@@ -81,6 +87,7 @@ class Workspace:
                 "archive_dir": str(self.archive_dir), "env_file": str(self.env_file),
                 "license_file": str(self.license_file),
                 "gateways_dir": str(self.gateways_dir),
+                "types_dir": str(self.types_dir),
                 "marker": self.marker_file.is_file(), "env_file_exists": self.env_file.is_file()}
 
 

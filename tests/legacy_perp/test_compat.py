@@ -65,7 +65,7 @@ class PerpLiteralOnTheArbEngineTest(unittest.TestCase):
         self.assertIs(old_grid, grid_bot)
         self.assertIs(old_ccxt_grid, grid_bot)
         self.assertEqual(ab.__spec__.name, "atjte.engines.arb.arb_bot")   # its own spec kept
-        self.assertTrue(issubclass(grid_bot.GridBot, ab.ArbBot))
+        self.assertTrue(issubclass(grid_bot.GridBot, ab.CrossExchangeEngine))
 
     def test_check_report_names_the_kraken_futures_venue(self):
         rep = runtime.check_report("perp", "grid_bot")

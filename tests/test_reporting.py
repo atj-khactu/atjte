@@ -279,6 +279,33 @@ class ReporterTest(unittest.TestCase):
         self.assertFalse(self.rep.due(time.time()))
         self.assertTrue(self.rep.due(time.time() + 6))
 
+    def test_an_inverting_hedge_client_still_reads_usd_per_eur(self):
+        """2026-12-01: an inverse-hedge client (USDC/EUR on EURUSD) hands
+        EURUSD out as 1 / EURUSD; the EUR account read 0.92 USD per EUR."""
+        import dataclasses
+
+        class _Inv(_FakeMt5):
+            def _is_inv(self, s):
+                return str(s).upper() == "EURUSD"
+
+            def get_ticker(self, s):
+                t = super().get_ticker(s)
+                if t is not None and self._is_inv(s):
+                    return dataclasses.replace(t, bid=1 / t.ask, ask=1 / t.bid)
+                return t
+        mt5 = _Inv()
+        self.assertAlmostEqual(self.rep.mt5_account(mt5)["usd_rate"], 1.11, places=3)
+        self.assertEqual(R.resolve_fx_symbol(mt5, "EUR"), ("EURUSD", True))
+        self.assertEqual(R.resolve_fx_symbol(_FakeMt5(), "EUR"), ("EURUSD", False))
+
+    def test_fx_daily_written_the_other_way_round_is_replaced(self):
+        d = Path(tempfile.mkdtemp())
+        R.write_fx_daily(d, "EUR", "EURUSD", False, [[86400, 0.92]])
+        R.write_fx_daily(d, "EUR", "EURUSD", True, [[2 * 86400, 1.086]])
+        self.assertEqual(R.read_fx_daily(d)["points"], [[2 * 86400, 1.086]])
+        R.write_fx_daily(d, "EUR", "EURUSD", True, [[3 * 86400, 1.09]])
+        self.assertEqual(len(R.read_fx_daily(d)["points"]), 2)
+
     def test_bars_roll_per_minute(self):
         t0 = 1_800_000_000.0 - 1_800_000_000.0 % 60
         self.rep.mark(t0 + 1, 2400.0, 2390.0)

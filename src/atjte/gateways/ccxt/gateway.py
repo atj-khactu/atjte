@@ -55,7 +55,7 @@ READ_WHAT = ("fetch_balance", "fetch_positions", "fetch_open_orders",
              "fetch_closed_orders", "fetch_order", "fetch_my_trades",
              "fetch_ticker", "fetch_tickers", "fetch_ohlcv", "fetch_order_book",
              "fetch_funding_rate", "fetch_funding_rates", "fetch_trades",
-             # the account's funding PAYMENTS (ArbBot._poll_funding_history;
+             # the account's funding PAYMENTS (CrossExchangeEngine._poll_funding_history;
              # OKX: its bills of type 8)
              "fetch_funding_history",
              # the venue's funding RATES of the last periods (public;
