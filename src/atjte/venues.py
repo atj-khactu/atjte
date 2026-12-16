@@ -111,7 +111,7 @@ SUPPORTED: dict[str, Venue] = {
     # and spot since 2026-12-01 (USDC/EUR against EURUSD). ONE CCXT id for
     # every market type (unlike binance / binanceusdm); the third credential
     # is the API passphrase set when the key is created (``okx_password``)
-    "okx": Venue("okx", "okx", "OKX (perpetuals, X-Perps, spot)", "both", passphrase=True,
+    "okx": Venue("okx", "okx", "OKX", "both", passphrase=True,
                  ws_orders=True, ws_amend=True),
     # not a CCXT exchange: the IBKR gateway (atjte.gateways.ibkr) speaks TWS's
     # API and hands the bot CCXT-shaped markets, tickers and fills. The keys

@@ -34,6 +34,7 @@ on a read-only lease.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import time
@@ -188,13 +189,26 @@ def read(path: Path) -> Optional[dict]:
 
 
 # ── the gateways ─────────────────────────────────────────────────────────────
+#: each lease of this process gets a name of its own: a gateway refuses a
+#: second client under a name already connected (the panel holds a lease per
+#: market and gateway: two markets on one gateway were refused, 2026-12-16)
+_LEASE_SEQ = itertools.count(1)
+
+
+def lease_name() -> str:
+    """``spread_history_<pid>`` for the process's first lease, then
+    ``spread_history_<pid>_2``, ``_3`` …"""
+    n = next(_LEASE_SEQ)
+    return f"spread_history_{os.getpid()}" + ("" if n == 1 else f"_{n}")
+
+
 def venue_client(exchange_id: str, symbol: str, *, gateway_port: int, account: str = "main",
                  network: str = "", fix: bool = False, attach_timeout_s: float = 30.0):
     """A connected :class:`atjte.engines.arb.venue.Venue` on the gateway at
     ``gateway_port``, READ-ONLY."""
     from .engines.arb.venue import Venue
     opts: dict[str, Any] = {"gateway_host": "127.0.0.1", "gateway_port": int(gateway_port),
-                            "client_name": f"spread_history_{os.getpid()}",
+                            "client_name": lease_name(),
                             "symbol": symbol, "readonly": True,
                             "attach_timeout_s": attach_timeout_s}
     if not fix:
@@ -259,7 +273,7 @@ def data_client(exchange_id: str, symbol: str, *, gateway_port: int,
     from .clients.gateway.base import gateway_token_from_env
     from .gateways.databento.config import TOKEN_NAME
     from .gateways.hyperliquid.client import HlGatewayClient
-    lease = HlGatewayClient(f"spread_history_{os.getpid()}", symbol, "main",
+    lease = HlGatewayClient(lease_name(), symbol, "main",
                             host="127.0.0.1", port=int(gateway_port),
                             token=gateway_token_from_env(TOKEN_NAME), readonly=True,
                             request_timeout_s=REQUEST_TIMEOUT_S)

@@ -35,7 +35,7 @@ from ..backtester.run_screen import parse_value
 from ..panel import apps, data, workspaces
 from ..panel.app import CREDIT
 from ..panel.app import CSS as PANEL_CSS
-from ..panel.edit_screen import TextScreen
+from ..panel.edit_screen import TextScreen, ask
 from ..panel.theme import AMBER, DIM, GREEN, RED
 from . import replay
 
@@ -538,7 +538,7 @@ class SimulatorApp(App):
                 return
             self.overrides[s.key] = parse(raw)
             self.render_all()
-        self.push_screen(TextScreen(
+        ask(self, TextScreen(
             f"Values for this replay — {s.project}",
             "NAME=value, separated by commas. Used by this replay only: the strategy's "
             "settings on the Strategy Panel stay as they are. Empty = the strategy's own.",

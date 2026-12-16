@@ -190,11 +190,16 @@ def load(name_or_path: str, env_file: Optional[Path] = None) -> GatewayConfig:
     except OSError:
         env = {}
     cfg.private_key = env.get("hyperliquid_private_key", "")
-    cfg.wallet_address = env.get("hyperliquid_wallet_address", "")
+    cfg.wallet_address = _plain(env.get("hyperliquid_wallet_address", ""))
     cfg.token = env.get("hl_gateway_token", "")
-    cfg.sub_accounts = {a: env.get(f"hyperliquid_sub_account_{a}", "")
+    cfg.sub_accounts = {a: _plain(env.get(f"hyperliquid_sub_account_{a}", ""))
                         for a in accounts if a != MAIN}
     return cfg
+
+
+def _plain(address: str) -> str:
+    """An address without the ``HL:`` Hyperliquid's site shows before it."""
+    return re.sub(r"(?i)^hl\s*:\s*", "", str(address or "").strip())
 
 
 def scaffold(name: str, network: str = "mainnet") -> Path:
@@ -202,11 +207,14 @@ def scaffold(name: str, network: str = "mainnet") -> Path:
     copy the template for that network."""
     if network not in NETWORKS:
         raise ConfigError(f"network must be one of {', '.join(NETWORKS)}")
-    if not _NAME_RE.match(name):
-        raise ConfigError("a gateway name is lower-case letters, digits and _, 2-40 long")
+    from atjte.gateways import name_clash, name_problem
+    problem = name_problem(name)
+    if problem:
+        raise ConfigError(problem)
     d = gateways_dir() / name
-    if d.exists():
-        raise ConfigError(f"{d} already exists")
+    taken = name_clash(d)
+    if taken is not None:
+        raise ConfigError(f"{taken} already exists")
     shutil.copytree(template_dir(), d)
     p = d / CONFIG_NAME
     raw = json.loads(p.read_text(encoding="utf-8"))

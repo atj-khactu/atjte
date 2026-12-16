@@ -29,6 +29,6 @@
     {"name": "MAX_POSITION_UNITS", "label": "Max long (base units)", "type": "number",
      "required": true, "min": 0, "size": true, "category": "Exposure Settings"},
     {"name": "MAX_DAILY_LOSS_USD", "label": "Daily loss limit (quote currency)",
-     "type": "number", "required": true, "min": 0, "category": "Maximum Loss Settings"}
+     "type": "number", "required": true, "min": 0, "category": "Risk Limits"}
   ]
 }

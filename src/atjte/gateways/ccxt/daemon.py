@@ -24,6 +24,21 @@ from .. import shutdown as SD
 from . import config as C
 
 
+
+def market_rows(up) -> list[dict]:
+    """The active markets the gateway loaded: symbol, kind (spot / swap /
+    future / option), base, quote and settle."""
+    markets = getattr(getattr(up, "_public", None), "exchange", None)
+    markets = getattr(markets, "markets", None) or {}
+    out = []
+    for sym, m in sorted(markets.items()):
+        m = m or {}
+        if m.get("active") is False:
+            continue
+        out.append({"symbol": sym, "kind": str(m.get("type") or ""),
+                    "base": m.get("base"), "quote": m.get("quote"), "settle": m.get("settle")})
+    return out
+
 def key_hint(exchange: str, text: str) -> str:
     """What to change for OKX's two usual refusals at the start ("" else)."""
     if exchange != "okx":
@@ -142,6 +157,11 @@ def main(argv=None) -> int:
             f"{type(e).__name__}: {text[:300]}{key_hint(cfg.exchange, text)}")
         up.stop()
         return 2
+    try:
+        write_state(cfg.dir / C.MARKETS_NAME, {"t": time.time(), "exchange": cfg.exchange,
+                                               "markets": market_rows(up)})
+    except Exception as e:                                   # noqa: BLE001 (only the panel's)
+        log(f"{cfg.name}: cannot write {C.MARKETS_NAME}: {e}")
     gw = CcxtGateway(up, port=cfg.listen_port, token=cfg.token,
                      owners_file=cfg.dir / C.OWNERS_NAME,
                      allowed_clients=set(cfg.clients), msgs_per_min=cfg.msgs_per_min,
@@ -149,7 +169,18 @@ def main(argv=None) -> int:
                      log=log)
     gw.start()
     from atjte.gateways.accounts import AccountPublisher
-    accounts = AccountPublisher(cfg.dir, gw.account_snapshot, name=cfg.name, venue="ccxt",
+    build = gw.account_snapshot
+    if up.exchange_id == "okx":
+        # each account's NAV over the UTC day, net of transfers (nav_day.json)
+        from atjte.gateways import nav_day as ND
+
+        def _read(account: str, what: str, args: dict):
+            return gw._reads.get(account, what, args, lambda: up.read(account, what, args))
+        nav = ND.NavDay(cfg.dir, ND.okx_ledger(lambda a, w, x: up.read(a, w, x)),
+                        rates=lambda a: ND.usd_rates((_read(a, "fetch_balance", {}) or {}).get("info")),
+                        log=log)
+        build = lambda: nav.annotate(gw.account_snapshot())        # noqa: E731
+    accounts = AccountPublisher(cfg.dir, build, name=cfg.name, venue="ccxt",
                                 every_s=cfg.accounts_every_s,
                                 enabled=cfg.publish_accounts, log=log)
     accounts.start()

@@ -23,7 +23,7 @@
     {"name": "MAX_POSITION_UNITS", "label": "Max long (base units)", "type": "number",
      "required": true, "min": 0, "size": true, "category": "Exposure Settings"},
     {"name": "MAX_DAILY_LOSS_USD", "label": "Daily loss limit (quote currency)",
-     "type": "number", "required": true, "min": 0, "category": "Maximum Loss Settings"},
+     "type": "number", "required": true, "min": 0, "category": "Risk Limits"},
     {"name": "REQUOTE_MIN_MOVE", "label": "Re-quote threshold (price points)",
      "type": "number", "default": 0.0, "min": 0, "category": "Order specifications"}
   ]

@@ -206,11 +206,14 @@ def save_tokens(cfg: GatewayConfig, access_token: str, refresh_token: str) -> No
 
 
 def scaffold(name: str) -> Path:
-    if not _NAME_RE.match(name):
-        raise ConfigError("a gateway name is lower-case letters, digits and _, 2-40 long")
+    from atjte.gateways import name_clash, name_problem
+    problem = name_problem(name)
+    if problem:
+        raise ConfigError(problem)
     d = gateways_dir() / name
-    if d.exists():
-        raise ConfigError(f"{d} already exists")
+    taken = name_clash(d)
+    if taken is not None:
+        raise ConfigError(f"{taken} already exists")
     shutil.copytree(template_dir(), d)
     p = d / CONFIG_NAME
     raw = json.loads(p.read_text(encoding="utf-8"))

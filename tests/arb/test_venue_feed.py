@@ -122,6 +122,47 @@ class HyperliquidEmptyAccountTest(unittest.TestCase):
         self.assertNotEqual(f._private_state, "subscribed")
 
 
+class KrakenV2ExecutionsTest(unittest.TestCase):
+    """Kraken spot through CCXT 4.5+: own fills on the v2 ``executions``
+    channel. A quiet account's snapshot resolves no watch, so the stream sat
+    at "authenticated — subscribing to own fills" for ever and a LIVE bot
+    never quoted (measured 2026-12-12). The ack or any executions frame
+    confirms it."""
+
+    ACK = {"method": "subscribe", "success": True, "req_id": 7,
+           "result": {"channel": "executions", "snapshot": True}}
+    SNAPSHOT = {"channel": "executions", "type": "snapshot", "data": [], "sequence": 1}
+
+    def _feed(self):
+        return VenueFeed("kraken", "BTC/USDC", "k", "s")
+
+    def test_the_subscribe_ack_confirms(self):
+        f = self._feed()
+        f._on_ws_message(PRIVATE, self.ACK)
+        self.assertEqual(f._private_state, "subscribed")
+
+    def test_the_empty_snapshot_confirms(self):
+        f = self._feed()
+        f._on_ws_message(PRIVATE, self.SNAPSHOT)
+        self.assertEqual(f._private_state, "subscribed")
+
+    def test_a_rejected_subscribe_is_an_error_not_a_wait(self):
+        f = self._feed()
+        f._on_ws_message(PRIVATE, {"method": "subscribe", "success": False,
+                                   "error": "EGeneral:Permission denied",
+                                   "result": {"channel": "executions"}})
+        self.assertEqual(f._private_state, "error")
+        self.assertIn("Permission denied", f.private_reason)
+
+    def test_other_channels_and_the_public_socket_do_not(self):
+        f = self._feed()
+        f._on_ws_message(PRIVATE, {"method": "subscribe", "success": True,
+                                   "result": {"channel": "balances"}})
+        f._on_ws_message(PUBLIC, self.SNAPSHOT)
+        f._on_ws_message(PUBLIC, self.ACK)
+        self.assertNotEqual(f._private_state, "subscribed")
+
+
 class OkxSubscribeAckTest(unittest.TestCase):
     """OKX frames the channel inside ``arg`` and acks with ``event:
     "subscribe"`` (not ``"subscribed"``). Its CCXT
@@ -629,3 +670,81 @@ class BookLoopTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class KrakenOrderTimesTest(unittest.TestCase):
+    """Kraken's own time_in / time_out reach the order's info (CCXT parses
+    only ``result``): the bot splits a round trip into network and Kraken."""
+
+    def test_time_in_and_out_are_kept(self):
+        cls = VF._ws_class("kraken", lambda tag, m: None)
+        seen = {}
+
+        class Probe(cls):
+            def __init__(self):
+                pass
+
+        def parent(self, client, message):
+            seen["result"] = dict(message["result"])
+        with mock.patch.object(cls.__mro__[2], "handle_create_edit_order", parent):
+            Probe().handle_create_edit_order(None, {
+                "method": "amend_order", "req_id": 1,
+                "result": {"amend_id": "A", "order_id": "O"}, "success": True,
+                "time_in": "2025-05-14T13:54:10.840342Z",
+                "time_out": "2025-05-14T13:54:10.855046Z"})
+        self.assertEqual(seen["result"]["time_in"], "2025-05-14T13:54:10.840342Z")
+        self.assertEqual(seen["result"]["time_out"], "2025-05-14T13:54:10.855046Z")
+
+
+class TickerParamsTest(unittest.TestCase):
+    """2026-12-13, Kraken: the v2 ticker pushed only on trades — 1 update in
+    20 s on a quiet night against 414 with event_trigger "bbo" — so the bot
+    paused on VENUE_TICKER_STALE_S while the book moved."""
+
+    def test_kraken_asks_for_every_best_bid_ask_change(self):
+        self.assertEqual(VF._ticker_params("kraken"), {"event_trigger": "bbo"})
+
+    def test_other_venues_send_nothing_extra(self):
+        self.assertEqual(VF._ticker_params("binance"), {})
+
+    def test_each_call_gets_its_own_dict(self):
+        p = VF._ticker_params("kraken")
+        p["x"] = 1
+        self.assertNotIn("x", VF._ticker_params("kraken"))
+
+
+class WsSendRateTest(unittest.TestCase):
+    """CCXT throttled each ws ORDER send with the REST limiter: ~1 s each
+    (2026-12-12, cost 1), then ~50 ms each (2026-12-13, cost 0.05: its
+    bucket refills only while its loop runs, so an idle gap earns nothing)."""
+
+    def test_the_private_socket_is_not_held_back_by_ccxt(self):
+        from types import SimpleNamespace as NS
+        from atjte.engines.arb import venue_feed as VF
+        x = NS(rateLimit=1000, options={"ws": {"cost": 1, "other": 2}})
+        VF._ws_send_cost(x)
+        self.assertEqual(x.options["ws"], {"cost": 0.0, "other": 2})
+        odd = NS(rateLimit=None, options=None)
+        VF._ws_send_cost(odd)                     # no options: left alone
+        self.assertIsNone(odd.options)
+
+    def test_ccxts_bucket_lets_every_send_through_at_once(self):
+        import asyncio
+        try:
+            from ccxt.async_support.base.throttler import Throttler
+        except ImportError:
+            self.skipTest("ccxt not installed")
+        from atjte.engines.arb import venue_feed as VF
+
+        async def waits(cost):
+            th = Throttler({"refillRate": 1 / 1000, "delay": 0.001, "capacity": 1.0,
+                            "rateLimit": 1000})
+            out = []
+            for _ in range(4):
+                await asyncio.sleep(0.05)          # idle between sends
+                t = time.perf_counter()
+                await th(cost)
+                out.append(time.perf_counter() - t)
+            return out
+        self.assertGreater(max(asyncio.run(waits(0.05))[1:]), 0.03)   # the old cost: ~50 ms
+        self.assertLess(max(asyncio.run(waits(VF.WS_SEND_COST))), 0.01)

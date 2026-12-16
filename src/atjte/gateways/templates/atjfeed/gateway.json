@@ -1,0 +1,13 @@
+{
+  "_comment": "An ATJ Feed gateway: market DATA only. It reads the largest spot venues' PUBLIC websockets (no key, no account) and serves each coin's volume-weighted mid as quotes - BTC/USD, BTC/USDC (divided by the live USDC/USD rate), BTC/USDT - to the bots that price off it. 'venues' empty = every one. A market is left out while its quote is older than stale_s, crossed, without volume, under min_vol_usd of 24 h notional, or outlier_bps from the others' median. It trades nothing.",
+  "name": "atj_feed",
+  "venue": "atjfeed",
+  "listen_port": 5680,
+  "bases": ["BTC"],
+  "venues": ["binance", "okx", "bybit", "coinbase", "bitget", "kraken", "gate", "htx", "hyperliquid"],
+  "hz": 20,
+  "stale_s": 30,
+  "outlier_bps": 100,
+  "min_vol_usd": 500000,
+  "clients": []
+}

@@ -59,7 +59,7 @@ RISK_INPUTS = (
     {"name": "MAX_POSITION_UNITS", "label": "Max long (base units)", "type": "number",
      "required": True, "min": 0, "size": True, "category": "Exposure Settings"},
     {"name": "MAX_DAILY_LOSS_USD", "label": "Daily loss limit (quote currency)",
-     "type": "number", "required": True, "min": 0, "category": "Maximum Loss Settings"},
+     "type": "number", "required": True, "min": 0, "category": "Risk Limits"},
 )
 
 

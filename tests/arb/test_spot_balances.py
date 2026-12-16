@@ -181,3 +181,47 @@ class ValuesTheAccountTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class BalancedTargetTest(unittest.TestCase):
+    """INVENTORY_TARGET "balanced": flat at half the pair's value in each
+    coin, the target rounded to its step."""
+
+    def venue(self, base, quote, mid, step=0.0):
+        v = spot_venue(StubExchange({"free": {"PAXG": base, "USD": quote},
+                                     "total": {"PAXG": base, "USD": quote}}))
+        v.balance_mid, v.balance_step = (lambda: mid), step
+        v._read_spot_position()
+        return v
+
+    def test_flat_at_fifty_fifty(self):
+        v = self.venue(100.0, 200.0, 2.0)          # 100 + 200/2 = 200 -> half 100
+        self.assertEqual(v.base_inventory, 100.0)
+        self.assertEqual(v.position_units, 0.0)
+
+    def test_long_when_heavy_in_base(self):
+        v = self.venue(120_508.89, 100_000.0, 0.93)   # value 228,035 -> 114,018 each
+        self.assertAlmostEqual(v.position_units, 120_508.89 - (120_508.89 + 100_000 / 0.93) / 2, 4)
+
+    def test_rounded_to_its_step(self):
+        v = self.venue(120_508.89, 100_000.0, 0.93, step=1000)
+        self.assertEqual(v.base_inventory, 114_000.0)
+        self.assertAlmostEqual(v.position_units, 6_508.89, 6)
+
+    def test_no_mid_keeps_the_last_target(self):
+        v = self.venue(10.0, 10.0, None)
+        self.assertEqual(v.base_inventory, 0.0)
+        self.assertEqual(v.position_units, 10.0)
+
+
+class BalancedTargetAtStartTest(unittest.TestCase):
+    def test_no_live_mid_one_ticker_read(self):
+        ex = StubExchange({"free": {"PAXG": 100.0, "USD": 200.0},
+                           "total": {"PAXG": 100.0, "USD": 200.0}})
+        ex.fetch_ticker = lambda sym: {"bid": 1.9, "ask": 2.1}
+        v = spot_venue(ex)
+        v.balance_mid, v.balance_day = (lambda: None), (lambda: "2026-12-15")
+        v._read_spot_position()
+        self.assertEqual(v.base_inventory, 100.0)
+        self.assertEqual(v.position_units, 0.0)
+        self.assertEqual(v.balance_value, 200.0)

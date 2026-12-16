@@ -2,8 +2,10 @@
 the bots and the gateways.
 
 A process the panel starts is DETACHED: it keeps running when the panel (or
-its browser tab) closes, exactly like one started by hand in a terminal, and
-stops only when asked. Its output goes to ``<folder>/logs/<name>_<stamp>.log``
+its browser tab) closes, or is stopped or killed, exactly like one started
+by hand in a terminal, and stops only when asked. It is started through
+:mod:`atjte.panel.detach`, a launcher that exits at once, so no process tree
+of the panel's leads to it. Its output goes to ``<folder>/logs/<name>_<stamp>.log``
 (the file the panel shows). Stopping is always the process's own clean way:
 a ``stop.signal`` file in its folder — a bot cancels its orders, a gateway
 every client's orders, on the way out. The panel never kills a process.
@@ -15,6 +17,7 @@ heartbeat, so a second press cannot start it twice.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -32,7 +35,56 @@ STOP_WAIT_S = 60.0
 
 _lock = threading.Lock()
 #: folder -> (process, started at)
-_starting: dict[Path, tuple[subprocess.Popen, float]] = {}
+_starting: dict[Path, tuple["Detached", float]] = {}
+#: how long the launcher may take to name the process
+LAUNCH_TIMEOUT_S = 30.0
+
+
+class Detached:
+    """A process started through the launcher: not this process's child,
+    so it is watched by its pid. On Windows a handle is held from the start:
+    it keeps the pid from being reused and gives the exit code."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self._handle = None
+        if sys.platform == "win32":
+            import ctypes
+            k = ctypes.windll.kernel32
+            k.OpenProcess.restype = ctypes.c_void_p
+            self._handle = k.OpenProcess(0x1000 | 0x00100000, False, pid) or None
+            # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+
+    def poll(self) -> Optional[int]:
+        """None while it runs, else its exit code (-1: unknown)."""
+        if sys.platform == "win32":
+            if self._handle is None:
+                return -1
+            import ctypes
+            code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(ctypes.c_void_p(self._handle),
+                                                             ctypes.byref(code)):
+                return -1
+            return None if code.value == 259 else int(code.value)       # STILL_ACTIVE
+        try:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid == 0:
+                return None
+            return os.waitstatus_to_exitcode(status)
+        except ChildProcessError:                  # not ours to reap: is it there?
+            try:
+                os.kill(self.pid, 0)
+                return None
+            except OSError:
+                return -1
+
+    def __del__(self) -> None:
+        if self._handle is not None:
+            try:
+                import ctypes
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle))
+            except Exception:                      # noqa: BLE001 (interpreter exit)
+                pass
 
 
 def starting(folder: Path) -> bool:
@@ -83,14 +135,23 @@ def spawn(cmd: list[str], folder: Path, log_name: str, ws_root: Path) -> int:
     log_path = logs / f"{log_name}_{stamp}.log"
     env = {**os.environ, "ATJTE_HOME": str(ws_root), "PYTHONIOENCODING": "utf-8",
            "PYTHONUNBUFFERED": "1"}
-    flags = 0
-    if sys.platform == "win32":
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-    with open(log_path, "a", encoding="utf-8", buffering=1) as logf:
-        proc = subprocess.Popen(cmd, cwd=str(folder), stdin=subprocess.DEVNULL,
-                                stdout=logf, stderr=subprocess.STDOUT, env=env,
-                                creationflags=flags, close_fds=True,
-                                start_new_session=sys.platform != "win32")
+    # by its file: it needs only the standard library, so it starts whatever
+    # the folder and the path (a relative PYTHONPATH would miss it there)
+    launcher = [python(), str(Path(__file__).with_name("detach.py")), str(log_path),
+                str(folder), json.dumps(cmd)]
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        out = subprocess.run(launcher, cwd=str(folder), stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, env=env, creationflags=flags,
+                             timeout=LAUNCH_TIMEOUT_S)
+    except subprocess.TimeoutExpired as e:
+        raise OSError("the launcher did not answer") from e
+    try:
+        pid = int(out.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        why = (out.stderr or out.stdout or "").strip().splitlines()
+        raise OSError(f"could not start it: {why[-1] if why else f'exit {out.returncode}'}")
+    proc = Detached(pid)
     with _lock:
         _starting[folder] = (proc, time.time())
     return proc.pid

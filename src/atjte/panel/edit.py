@@ -152,8 +152,11 @@ def problem(s: data.Strategy, st: data.Setting, value: Any) -> Optional[str]:
     why = why_not_editable(st)
     if why:
         return why
-    if st.kind in ("gateway", "symbol") and data.status(s)["running"]:
-        return f"its bot is running: stop it before you change its {st.name.lower()}"
+    if st.kind == "name":
+        n = " ".join(str(value or "").split())
+        return f"at most {data.MAX_NAME} characters" if len(n) > data.MAX_NAME else None
+    # a running bot keeps the gateway and symbol it started with: saving one
+    # tells the user to Restart it (app.save_pending)
     if st.spec is not None:
         err = ct.input_error(st.spec, value)
         if err:
@@ -169,7 +172,10 @@ def live_problem(s: data.Strategy) -> Optional[str]:
         return "pick its GATEWAY and SYMBOL first"
     values = data.resolved(s)
     errs = ct.check_values(s.manifest, values) if s.manifest is not None else []
-    errs += [f"{n}: a LIVE start needs it set" for n in LIVE_NEEDS
+    needs = [n for n in LIVE_NEEDS
+             if not (n == "MAX_DAILY_LOSS_USD" and values.get("REQUIRE_DAILY_LOSS_LIMIT") is False)
+             and not (n == "MAX_POSITION_UNITS" and values.get("REQUIRE_POSITION_CAP") is False)]
+    errs += [f"{n}: a LIVE start needs it set" for n in needs
              if values.get(n) is None and not any(e.startswith(n + ":") for e in errs)]
     if errs:
         return "set these first — " + "; ".join(errs)
@@ -191,6 +197,9 @@ def save(s: data.Strategy, st: data.Setting, value: Any, read_digest: str) -> Pa
     err = problem(s, st, value)
     if err:
         raise ValueError(err)
+    if st.kind == "name":                  # the panel's own file: a running bot keeps on
+        data.set_display_name(s.project_dir, value or "")
+        return s.project_dir / data.PANEL_FILE
     if st.kind in ("gateway", "symbol"):
         # the project's file, not the strategy's: its gateway routing / market
         from . import importer

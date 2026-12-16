@@ -113,7 +113,12 @@ HEARTBEAT_SPEC: dict[str, dict] = {
 #: (measured 2026-09-25: the frame at 0.8 s, ``watch_my_trades`` silent) —
 #: so the frame itself is the confirmation there, or a fresh account could
 #: never start quoting.
-_FILL_FEEDS = {"fills", "fills_snapshot", "ownTrades", "userFills"}
+#: Kraken spot v2 (CCXT 4.5+): ``executions`` (``{"channel": "executions",
+#: "type": "snapshot" | "update", "data": [...]}``), acked by
+#: ``{"method": "subscribe", "success": true, "result": {"channel": "executions"}}``;
+#: a quiet account's snapshot resolves no watch (measured 2026-12-12: the
+#: stream stuck at "authenticated" for ever)
+_FILL_FEEDS = {"fills", "fills_snapshot", "ownTrades", "userFills", "executions"}
 
 #: Venues whose own-fill stream carries EVERY symbol's fills and confirms a
 #: subscription with a SNAPSHOT of the account's recent fills.
@@ -407,12 +412,58 @@ def _ws_class(exchange_id: str, tap: Callable[[str, dict], None]):
                     return None
                 return super().handle_message(client, message)
 
+            def handle_create_edit_order(self, client, message):
+                """CCXT parses only ``result``: Kraken's own ``time_in`` /
+                ``time_out`` (when its engine took the order and answered)
+                are kept in the order's ``info``, so the bot can split an
+                order's round trip into network and Kraken."""
+                if isinstance(message, dict) and isinstance(message.get("result"), dict):
+                    for k in ("time_in", "time_out"):
+                        if message.get(k) is not None:
+                            message["result"].setdefault(k, message[k])
+                return super().handle_create_edit_order(client, message)
+
         _TappedKraken.__name__ = "_TappedKraken"
         return _TappedKraken
 
     _TappedWs.__name__ = f"_Tapped{exchange_id.capitalize()}"
     return _TappedWs
 
+
+
+#: The PRIVATE (order) connection's ws sends are not throttled by CCXT: the
+#: gateway's own budget (msgs_per_min) governs the order rate.
+#: CCXT throttles every ws send with the exchange's REST limiter. Kraken's
+#: rateLimit is 1000 ms: each order waited ~1 s (2026-12-12). A cost of 0.05
+#: (20/s) still cost every send ~50 ms (2026-12-13, London: amend 61 ms, of
+#: it network ~7 ms and Kraken ~2 ms), because CCXT's leaky bucket refills
+#: only while its loop runs, and the loop stops when the queue empties: an
+#: idle connection never earns the token back, and each send waits
+#: cost × rateLimit whatever the gap. Cost 0 sends at once.
+WS_SEND_COST = 0.0
+
+# Venues whose ticker stream pushes only on a TRADE unless asked otherwise:
+# Kraken's v2 "ticker" channel defaults to event_trigger "trades", so on a
+# quiet book the best bid/ask the bot holds goes stale (and trips
+# VENUE_TICKER_STALE_S) while the book keeps moving. "bbo" pushes on every
+# best bid/ask change.
+TICKER_PARAMS = {"kraken": {"event_trigger": "bbo"}}
+
+
+def _ticker_params(exchange_id: str) -> dict:
+    """watch_ticker params for a venue — a fresh dict (CCXT mutates it)."""
+    return dict(TICKER_PARAMS.get(exchange_id, {}))
+
+
+def _ws_send_cost(x, cost: float = WS_SEND_COST) -> None:
+    """Set the cost of *x*'s websocket sends against CCXT's token bucket
+    (see WS_SEND_COST: 0 = never held back by CCXT)."""
+    opts = x.options if isinstance(getattr(x, "options", None), dict) else None
+    if opts is None:
+        return
+    ws = dict(opts.get("ws") or {})
+    ws["cost"] = max(0.0, float(cost))
+    opts["ws"] = ws
 
 class VenueFeed:
     _PRIVATE_WHERE = ("authenticate", "watch_my_trades", "on_fill")
@@ -621,11 +672,16 @@ class VenueFeed:
 
     def amend_order(self, order_id: str, side: str, price: float,
                     amount: Optional[float] = None,
-                    timeout_s: float = WS_ORDER_TIMEOUT_S) -> dict:
+                    timeout_s: float = WS_ORDER_TIMEOUT_S, post_only: bool = False) -> dict:
         """``editOrderWs`` where the venue has it (see
-        :attr:`supports_ws_amend`)."""
+        :attr:`supports_ws_amend`). *post_only*: the amended order stays
+        post-only — the venue refuses an amend that would take (without it
+        Kraken's amend_order let a maker quote cross and fill as a TAKER,
+        measured 2026-12-12)."""
+        params = {"postOnly": True} if post_only else {}
         return self._run_private(
-            lambda x: x.edit_order_ws(order_id, self.symbol, "limit", side, amount, price, {}),
+            lambda x: x.edit_order_ws(order_id, self.symbol, "limit", side, amount, price,
+                                      dict(params)),
             "edit_order_ws", timeout_s)
 
     #: venues whose ``cancelOrderWs`` cancels BY ORDER ID ONLY and raise
@@ -861,6 +917,8 @@ class VenueFeed:
         x = self._ws_cls(cfg, tag)
         if tag == PRIVATE and self._nonce is not None:
             x.nonce = self._nonce
+        if tag == PRIVATE:
+            _ws_send_cost(x)
         return x
 
     async def _main(self) -> None:
@@ -1054,6 +1112,21 @@ class VenueFeed:
                     "fills stream live (subscribe acked)" if event == "subscribe"
                     else "fills stream live (frame received)", now=now)
             return
+        result = message.get("result")
+        if message.get("method") == "subscribe" and isinstance(result, dict):
+            # Kraken v2's subscribe reply: {"method": "subscribe", "success":
+            # true|false, "result": {"channel": "executions", ...}, "error": ...}
+            if tag == PRIVATE and result.get("channel") in _FILL_FEEDS:
+                if message.get("success") is False:
+                    text = str(message.get("error") or "rejected")
+                    with self._lock:
+                        self.private_error = f"ws subscribe error: {text}"
+                        self._private_error_t = now
+                    self._mark_private("error", f"subscribe rejected: {text}", now=now)
+                elif self._private_state != "subscribed":
+                    self._mark_private("subscribed", "fills stream live (subscribe acked)",
+                                       now=now)
+            return
         if message.get("channel") == "subscriptionResponse":
             # Hyperliquid's subscribe ack: {"channel": "subscriptionResponse",
             # "data": {"method": "subscribe", "subscription": {"type": ...}}}
@@ -1140,7 +1213,7 @@ class VenueFeed:
     async def _ticker_loop(self, exchange) -> None:
         while not self._stop_evt.is_set():
             try:
-                t = await exchange.watch_ticker(self.symbol)
+                t = await exchange.watch_ticker(self.symbol, _ticker_params(self.exchange_id))
                 fund = self._okx_funding
                 if fund:
                     # OKX: its funding rides in the ticker, so a gateway's

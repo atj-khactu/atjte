@@ -26,7 +26,7 @@ DEFAULT_PORT = 5670
 
 class DatabentoRefFeed:
     def __init__(self, symbol: str, *, port: int = DEFAULT_PORT, token: str = "",
-                 client: str = "", inverse: bool = False,
+                 host: str = "127.0.0.1", client: str = "", inverse: bool = False,
                  on_ticker: Optional[Callable[[], None]] = None,
                  log: Optional[Callable[[str], None]] = None,
                  quotes: Any = None, clock: Callable[[], float] = time.time) -> None:
@@ -40,11 +40,13 @@ class DatabentoRefFeed:
         self.counters = {"tickers": 0}
         self.ticker_error: Optional[str] = None
         if quotes is None:
-            from atjte.clients.gateway.base import gateway_token_from_env
+            from atjte.clients.gateway.base import gateway_token_for
             from atjte.gateways.exante.quotes import DatabentoQuotes
-            quotes = DatabentoQuotes(port=int(port), client=client or "ref",
-                                     token=token or gateway_token_from_env(TOKEN_NAME),
-                                     gateway=f"port {int(port)}", log=log)
+            where = f"port {int(port)}" if host in ("", "127.0.0.1") else f"{host}:{int(port)}"
+            quotes = DatabentoQuotes(port=int(port), host=host or "127.0.0.1",
+                                     client=client or "ref",
+                                     token=token or gateway_token_for(host, int(port), TOKEN_NAME),
+                                     gateway=where, log=log)
         self.quotes = quotes
         self.quotes.set_handler(self._on)
 

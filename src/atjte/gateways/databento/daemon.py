@@ -104,7 +104,16 @@ def main(argv=None) -> int:
         return 2
     write_state(cfg.dir / C.MARKETS_NAME, {"t": time.time(), "dataset": cfg.dataset,
                                             "markets": up.market_rows()})
-    gw = DatabentoGateway(up, port=cfg.listen_port, token=cfg.token,
+    from atjte.gateways.remote import RemoteError, resolve_listen_host
+    try:
+        host = resolve_listen_host(cfg.listen_host)
+    except RemoteError as e:
+        log(f"{cfg.name}: cannot start — {e}")
+        up.stop()
+        return 2
+    if host != "127.0.0.1":
+        log(f"{cfg.name}: serving the TAILNET on {host}:{cfg.listen_port} (not loopback)")
+    gw = DatabentoGateway(up, host=host, port=cfg.listen_port, token=cfg.token,
                           allowed_clients=set(cfg.clients), log=log)
     gw.start()
     if not cfg.token:
@@ -120,7 +129,8 @@ def main(argv=None) -> int:
             s = gw.status()
             write_state(state, {"name": cfg.name, "pid": os.getpid(), "t": time.time(),
                                 "dialect": "databento", "venue": "databento",
-                                "listen_port": gw.port, "clients_allowed": list(cfg.clients),
+                                "listen_port": gw.port, "listen_host": host,
+                                "clients_allowed": list(cfg.clients),
                                 "token_set": bool(cfg.token), "dataset": cfg.dataset,
                                 "symbols": list(cfg.symbols), **s})
             if SD.daemon_tick(cfg.dir, None, lease, log):

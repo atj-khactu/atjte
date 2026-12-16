@@ -1,0 +1,10 @@
+[Unit]
+Description=ATJTE: note which gateways and bots run, every 15 s
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

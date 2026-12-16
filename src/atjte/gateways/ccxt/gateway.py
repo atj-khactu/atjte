@@ -63,6 +63,10 @@ READ_WHAT = ("fetch_balance", "fetch_positions", "fetch_open_orders",
              "fetch_funding_rate_history",
              "fetch_trading_fee", "fetch_trading_fees", "fetch_leverage",
              "fetch_ledger", "private_post_tradebalance",
+             # OKX's own bills, by bill type (gateways.nav_day: type 1, the
+             # transfers in and out of the trading account; ccxt's
+             # fetch_ledger takes "type" as the MARKET type)
+             "private_get_account_bills",
              # Kraken Futures' own execution history (atjte backfill pages it)
              "history_get_executions", P.MARKETS)
 READ_TTL_S = {**_HL_TTL, "fetch_closed_orders": 1.0, "fetch_ticker": 0.5,
@@ -110,6 +114,13 @@ class CcxtGateway(HlGateway):
     #: on OKX each took ~345 ms and the bot's next amend queued behind it.
     #: Places and cancels keep arrival order on the connection thread.
     OFF_THREAD_OPS = frozenset({P.AMEND})
+    #: reads answered on a thread of their own: the connection thread serves
+    #: a client's messages one at a time, and CCXT throttles REST to about one
+    #: call a second (Kraken), so an amend sent while the bot's position read
+    #: was out waited for it (2026-12-13). Places and cancels stay in order.
+    OFF_THREAD_READS = ("fetch_balance", "fetch_positions", "fetch_open_orders",
+                        "fetch_closed_orders", "fetch_order", "fetch_my_trades",
+                        "fetch_ohlcv", "fetch_funding_history")
     READ_TTL_S = READ_TTL_S
     _account_args = staticmethod(A.positional_args)
 

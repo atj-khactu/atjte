@@ -51,6 +51,8 @@ from atjte.credentials import key_names, parse_env_text
 CONFIG_NAME = "gateway.json"
 ENV_NAME = "gateway.env"
 STATE_NAME = "gateway_state.json"
+#: the markets it loaded, for the panel's symbol pickers (written at each start)
+MARKETS_NAME = "markets.json"
 STOP_NAME = "stop.signal"
 OWNERS_NAME = "owners.json"
 LOG_DIR_NAME = "logs"
@@ -257,11 +259,14 @@ def _free_port() -> int:
 def scaffold(name: str, exchange: str) -> Path:
     """``atjte-gateway --new NAME --venue ccxt --exchange coinbase``."""
     exchange = check_exchange(exchange)
-    if not _NAME_RE.match(name):
-        raise ConfigError("a gateway name is lower-case letters, digits and _, 2-40 long")
+    from atjte.gateways import name_clash, name_problem
+    problem = name_problem(name)
+    if problem:
+        raise ConfigError(problem)
     d = gateways_dir() / name
-    if d.exists():
-        raise ConfigError(f"{d} already exists")
+    taken = name_clash(d)
+    if taken is not None:
+        raise ConfigError(f"{taken} already exists")
     port = _free_port()
     shutil.copytree(template_dir(), d)
     p = d / CONFIG_NAME

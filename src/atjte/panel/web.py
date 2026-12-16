@@ -35,6 +35,8 @@ vendored in ``web_static/lightweight-charts/``, Apache-2.0). Its data is
 the server runs ``python -m atjte.panel.bars`` — the fetch through the
 strategy's own gateway, read-only — in a process of its own, one per cache
 at a time, a failed one not retried for :data:`FETCH_RETRY_S`.
+On top of all this, switched on at deployment: a Google sign-in, an
+authenticator-app code and an IP allowlist (:mod:`atjte.panel.auth`).
 """
 from __future__ import annotations
 
@@ -63,7 +65,7 @@ except ImportError as e:                                     # pragma: no cover
                       "pip install atjte[panel]") from e
 
 from .. import workspace as _workspace
-from . import apps, bars, brand, data, prefs, workspaces
+from . import apps, auth, bars, brand, data, prefs, workspaces
 from .app import APP_NAME, URL_ENV
 
 HERE = Path(__file__).resolve().parent
@@ -110,9 +112,12 @@ class PanelServer(Server):
 
     def __init__(self, *args, ws, ts_name: Optional[str] = None,
                  ts_port: Optional[int] = None, allow_users: Iterable[str] = (),
-                 **kwargs) -> None:
+                 auth_cfg: Optional[auth.Config] = None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.ws = ws
+        #: the sign-in / 2FA / IP allowlist (none: the panel as before)
+        self.auth_cfg = auth_cfg if auth_cfg is not None and auth_cfg.any else None
+        self.gate: Optional[auth.Gate] = None
         self.ts_name = (ts_name or "").strip().rstrip(".").lower() or None
         self.ts_port = ts_port if self.ts_name else None
         self.allow_users = frozenset(u.strip().lower() for u in allow_users if u.strip())
@@ -132,6 +137,10 @@ class PanelServer(Server):
 
     def _ts_origin(self) -> str:
         return f"https://{self.ts_name}"
+
+    def _base_url(self, request: web.Request) -> str:
+        """The address the browser used: the tailnet's, else the local one."""
+        return self._ts_origin() if self._via_tailscale(request) else f"http://{request.host}"
 
     def _own(self, request: web.Request) -> bool:
         if self._via_tailscale(request):
@@ -184,6 +193,13 @@ class PanelServer(Server):
         context = await Server.handle_index.__wrapped__(self, request)
         context["font_size"] = prefs.font_size(workspaces.current() or self.ws)
         context["favicon"] = brand.FAVICON_DATA_URI          # the ATJ mark, inline
+        # the chart script's version in its URL: a reload after an update
+        # never runs a cached copy (its mtime changes with every edit)
+        try:
+            context["chart_v"] = int(max((PANEL_STATIC / f).stat().st_mtime
+                                         for f in ("panel_chart.js", "panel_feed.js", "panel_book.js")))
+        except OSError:
+            context["chart_v"] = 0
         if self._via_tailscale(request):
             ws_url, http = f"wss://{self.ts_name}", self._ts_origin()
         else:
@@ -259,6 +275,61 @@ class PanelServer(Server):
         doc["fetch"] = state
         return web.json_response(doc, headers={"Cache-Control": "no-store"})
 
+    async def handle_feed(self, request: web.Request):
+        """The Overview's fair value charts (a strategy priced off the ATJ
+        Feed): its market against the feed, from the feed gateway."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        from . import feed
+        ws = self._workspace_named(request.query.get("ws", ""))
+        if ws is None:
+            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+        try:
+            window = int(request.query.get("window", "300"))
+        except ValueError:
+            window = -1
+        if window not in feed.WINDOWS:
+            return web.json_response({"error": "unknown window"}, status=400)
+        try:
+            tf = int(request.query.get("tf", "0"))
+        except ValueError:
+            tf = -1
+        if tf not in feed.TIMEFRAMES:
+            return web.json_response({"error": "unknown timeframe"}, status=400)
+        key = request.query.get("key", "")
+        loop = asyncio.get_running_loop()
+        s = await loop.run_in_executor(None, lambda: data.strategies(ws).get(key))
+        if s is None:
+            return web.json_response({"error": "no such strategy"}, status=404)
+        doc = await loop.run_in_executor(None, feed.reader().history, ws, s, window, tf)
+        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+
+    async def handle_book(self, request: web.Request):
+        """The Overview's order book (``what=book``) or time & sales
+        (``what=trades``): the venue's, for the strategy's market, through
+        its gateway (read-only), with the bot's own orders / fills."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        from . import book
+        what = request.query.get("what", "book")
+        if what not in ("book", "trades"):
+            return web.json_response({"error": "unknown view"}, status=400)
+        ws = self._workspace_named(request.query.get("ws", ""))
+        if ws is None:
+            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+        key = request.query.get("key", "")
+        loop = asyncio.get_running_loop()
+        s = await loop.run_in_executor(None, lambda: data.strategies(ws).get(key))
+        if s is None:
+            return web.json_response({"error": "no such strategy"}, status=404)
+        try:
+            r = book.reader()
+            doc = await loop.run_in_executor(None, r.book if what == "book" else r.trades, s)
+        except Exception as e:                               # noqa: BLE001
+            doc = {"bids": [], "asks": [], "ours": [], "error": f"{type(e).__name__}: {e}"[:200]}
+        doc["panel"] = bars.panel_options(s)            # the type's own book options
+        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+
     def _workspace_named(self, raw: str):
         """The workspace the page names, only if it is on the list (or the
         one the server started in): never an arbitrary folder."""
@@ -322,6 +393,12 @@ class PanelServer(Server):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):       # Windows: no port sharing
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                # POSIX: a restart binds again at once, though closed browser
+                # connections still sit in TIME-WAIT (2026-12-13, the London
+                # droplet: the panel could not restart while a tunnelled tab
+                # kept reconnecting). It never lets two servers share the port.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind((HOST, port))
             socks.append(s)
         return socks
@@ -329,12 +406,21 @@ class PanelServer(Server):
     async def _make_app(self) -> web.Application:
         app = await super()._make_app()
         app.router.add_get("/api/chart", self.handle_chart)
-        app.router.add_get(apps.APPS["simulator"][1], self.handle_simulator_index)
-        app.router.add_get("/ws/simulator", self.handle_simulator_websocket)
+        app.router.add_get("/api/feed", self.handle_feed)
+        app.router.add_get("/api/book", self.handle_book)
+        if apps.enabled("simulator"):             # off for now: atjte.panel.apps
+            app.router.add_get(apps.APPS["simulator"][1], self.handle_simulator_index)
+            app.router.add_get("/ws/simulator", self.handle_simulator_websocket)
         if apps.enabled("backtester"):            # off for now: atjte.panel.apps
             app.router.add_get(apps.APPS["backtester"][1], self.handle_backtester_index)
             app.router.add_get("/ws/backtester", self.handle_backtester_websocket)
         app.router.add_static("/panel-static", PANEL_STATIC)
+        if self.auth_cfg is not None:
+            self.gate = auth.Gate(self.auth_cfg, auth.Store(self.ws.root),
+                                  base_url=self._base_url, via_proxy=self._via_tailscale,
+                                  own=self._own, log=self.console.print)
+            app.middlewares.insert(0, self.gate.middleware)      # before any route
+            self.gate.routes(app)
         return app
 
     async def on_startup(self, app: web.Application) -> None:
@@ -350,6 +436,21 @@ class PanelServer(Server):
             else:
                 self.console.print("  [yellow]open to EVERY device on the tailnet: "
                                    "--allow-user LOGIN limits it[/yellow]")
+        cfg = self.auth_cfg
+        if cfg is not None and cfg.google:
+            self.console.print("sign-in: Google, for " + ", ".join(sorted(cfg.emails))
+                               + (" + authenticator code" if cfg.totp else "")
+                               + f"; a session lasts {cfg.session_h:g} h")
+            for base in ([self._ts_origin()] if self.ts_port is not None else []) + \
+                    [f"http://{HOST}:{self.port}"]:
+                self.console.print(f"  redirect URI (the Google client's): {base}/auth/callback")
+        if cfg is not None and cfg.pin:
+            self.console.print(f"sign-in: PIN ({auth.PIN_ENV}) first; a session lasts "
+                               f"{cfg.session_h:g} h; {auth.MAX_FAILURES} wrong PINs lock "
+                               f"it for {auth.PIN_LOCK_S // 60} min")
+        if cfg is not None and cfg.networks:
+            self.console.print("only from: " + ", ".join(str(n) for n in cfg.networks)
+                               + " (and this machine)")
         self.console.print("Ctrl+C stops it")
 
     def serve(self, debug: bool = False) -> None:
@@ -373,7 +474,8 @@ class PanelServer(Server):
 
 def make_server(ws, port: int = DEFAULT_PORT, *, ts_name: Optional[str] = None,
                 ts_port: Optional[int] = None,
-                allow_users: Iterable[str] = ()) -> PanelServer:
+                allow_users: Iterable[str] = (),
+                auth_cfg: Optional[auth.Config] = None) -> PanelServer:
     # each tab's app process inherits this environment: the same workspace
     # whatever its working folder, colour on (NO_COLOR would draw it grey),
     # and the relative URL a session reloads its page at
@@ -388,4 +490,4 @@ def make_server(ws, port: int = DEFAULT_PORT, *, ts_name: Optional[str] = None,
     return PanelServer(command, host=HOST, port=port, title=APP_NAME,
                        templates_path=TEMPLATES, ws=ws, ts_name=ts_name,
                        ts_port=(ts_port or port + 1) if ts_name else None,
-                       allow_users=allow_users)
+                       allow_users=allow_users, auth_cfg=auth_cfg)

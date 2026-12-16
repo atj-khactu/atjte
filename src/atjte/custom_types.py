@@ -149,6 +149,18 @@ class Input:
     choices: tuple = ()
     category: str = ""
     help: str = ""
+    #: shown in the settings form only while each named input holds one of
+    #: its listed values, e.g. ``{"QUOTE_MODE": ["fixed"]}`` (the bot still
+    #: reads it: a field that does not apply is only hidden)
+    when: Optional[dict] = None
+
+    def shown_for(self, values: dict) -> bool:
+        """Whether the form shows this input, given the others' *values*
+        (by name; one not given counts as matching)."""
+        for k, allowed in (self.when or {}).items():
+            if k in values and values[k] not in allowed:
+                return False
+        return True
 
     @property
     def text_label(self) -> str:
@@ -224,6 +236,8 @@ class Manifest:
     min_acp_version: str = ""
     metadata: Metadata = field(default_factory=Metadata)
     raw: dict = field(default_factory=dict)
+    #: its own tabs under the price chart (:mod:`atjte.strategy_tabs`)
+    tabs: list = field(default_factory=list)
 
     @property
     def engine(self) -> str:
@@ -291,6 +305,12 @@ def parse_input(raw: Any, where: str) -> Input:
             if not _num(raw[key]) or typ not in ("number", "integer", "number_list"):
                 raise ManifestError(f"{where} {name}: {key} is a number, on a numeric input")
             setattr(inp, attr, float(raw[key]))
+    when = raw.get("when")
+    if when is not None:
+        if not isinstance(when, dict) or not all(
+                isinstance(k, str) and isinstance(v, list) and v for k, v in when.items()):
+            raise ManifestError(f"{where} {name}: when is {{\"INPUT\": [values]}}")
+        inp.when = {k: tuple(v) for k, v in when.items()}
     if typ == "choice":
         ch = raw.get("choices")
         if not isinstance(ch, list) or not ch:
@@ -462,6 +482,11 @@ def parse_manifest(raw: Any) -> Manifest:
                  min_atjte_version=str(raw.get("min_atjte_version") or ""),
                  min_acp_version=str(raw.get("min_acp_version") or ""),
                  metadata=parse_metadata(raw.get("metadata")), raw=raw)
+    from . import strategy_tabs
+    try:
+        m.tabs = strategy_tabs.parse(raw.get("tabs"))
+    except strategy_tabs.TabsError as e:
+        raise ManifestError(str(e)) from None
     if m.min_atjte_version:
         from . import __version__
         have = _version_tuple(__version__)
@@ -915,7 +940,7 @@ def new_package(parent: Path, name: str, base: str = "single_exchange", *, label
                     "category": "Exposure Settings"},
                    {"name": "MAX_DAILY_LOSS_USD", "label": "Daily loss limit",
                     "type": "number", "required": True, "min": 0,
-                    "category": "Maximum Loss Settings"}]}
+                    "category": "Risk Limits"}]}
     parse_manifest(manifest)                     # what it writes must load
     folder.mkdir(parents=True)
     (folder / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

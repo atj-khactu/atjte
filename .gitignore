@@ -1,0 +1,21 @@
+# Private, never commit or push anything in it:
+#   private/workspace/    personal strategies, gateway keys, env files
+#   private/research/     research scratch area
+#   private/deployments/  deployment keys and server settings
+/private/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# IDE settings (PyCharm): per machine
+/.idea/
+
+# Secrets, wherever they are (the private.example/ template included):
+# only their .example copies are tracked.
+.env
+gateway.env
+ssh_config
+id_ed25519
+id_ed25519.pub
+known_hosts

@@ -121,6 +121,17 @@ class ReadsTest(ClientCase):
         self.assertEqual(got["fetch_ohlcv"]["limit"], 5)
         self.assertEqual(got["fetch_funding_history"]["since"], 2000)
 
+    def test_the_order_book_is_a_public_read_through_the_gateway(self):
+        """The Strategy Panel's order book: never a direct venue call."""
+        from atjte.gateways.hyperliquid import protocol as P
+        self.assertIn("fetch_order_book", P.READ_WHAT)
+        x = self.conn.exchange
+        del self.up.reads[:]
+        x.fetch_order_book(EUR, 25)
+        got = {r[1]: r[2] for r in self.up.reads}
+        self.assertEqual(got["fetch_order_book"]["symbol"], EUR)
+        self.assertEqual(got["fetch_order_book"]["limit"], 25)
+
 
 class OwnFundingTest(unittest.TestCase):
     """Hyperliquid's funding history is the whole account, and CCXT labels

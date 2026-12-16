@@ -29,6 +29,7 @@ from atjte.gateways.ccxt import upstream as U  # noqa: E402
 from atjte.gateways.hyperliquid.client import HlGatewayClient  # noqa: E402
 
 TOKEN = "t0ken"
+BTC_SPOT = "BTC/USDC"
 BTC = "BTC/USD"
 PF = "BTC/USD:USD"
 BTC_MARKET = {"symbol": BTC, "id": "BTC-USD", "base": "BTC", "quote": "USD",
@@ -337,6 +338,52 @@ class ConcurrentAmendTest(GatewayCase):
             pass
 
 
+class SlowReadUpstream(FakeCcxtUpstream):
+    """An account read that waits on a gate the test opens (CCXT's REST
+    throttle: about one call a second on Kraken)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.gate = threading.Event()
+        self.reading = 0
+
+    def read(self, account, what, args):
+        if what == "fetch_balance":
+            with self._lock:
+                self.reading += 1
+            self.gate.wait(5)
+        return super().read(account, what, args)
+
+
+class SlowReadTest(GatewayCase):
+    """2026-12-13: the connection thread answered a bot's account read before
+    its next message, so an amend sent while the read was out waited for it.
+    Account reads are answered off that thread (OFF_THREAD_READS)."""
+
+    def _gateway(self):
+        self.up = SlowReadUpstream(amend=True)
+        return G.CcxtGateway(self.up, port=0, token=TOKEN,
+                             owners_file=self.dir / "owners.json")
+
+    def test_an_amend_is_answered_while_a_balance_read_is_out(self):
+        c = self.lease()
+        o = c.place("sell", 0.02, 100.0)
+        out = []
+        th = threading.Thread(target=lambda: out.append(c.read("fetch_balance")))
+        th.start()
+        wait_for(lambda: self.up.reading == 1)
+        c.amend(o["id"], "", 99.5)                      # answered while the read waits
+        self.assertTrue(any(x[0] == "amend" for x in self.up.calls))
+        self.assertEqual(out, [])
+        self.up.gate.set()
+        th.join(5)
+        self.assertEqual(len(out), 1)
+
+    def test_the_account_reads_are_off_the_connection_thread(self):
+        for what in ("fetch_balance", "fetch_positions", "fetch_open_orders", "fetch_my_trades"):
+            self.assertIn(what, G.CcxtGateway.OFF_THREAD_READS)
+
+
 class LeverageUpstream(FakeCcxtUpstream):
     """An upstream that sets leverage; ``held`` = an open position's mode."""
 
@@ -475,6 +522,28 @@ class UpstreamLeverageTest(unittest.TestCase):
         params = [c for c in up.x.calls if c[0] == "create_order"][0][5]
         self.assertEqual(params.get("marginMode"), "isolated")
         self.assertTrue(params.get("postOnly"))
+
+
+    def test_okx_spot_trades_cross_in_multi_currency_margin(self):
+        """acctLv 3 / 4: a spot order's tdMode is 'cross' (CCXT's 'cash' is
+        refused there); a contract, or acctLv 2, keeps CCXT's own."""
+        up = self._up()
+        for lv, symbol, want in (("3", BTC_SPOT, "cross"), ("4", BTC_SPOT, "cross"),
+                                 ("2", BTC_SPOT, None), ("3", "BTC/USD:USD-310404", None)):
+            up._acct_lv = {"main": lv}
+            up.x.calls.clear()
+            up.place("main", symbol, "buy", 0.01, 46000.0, post_only=False,
+                     reduce_only=False, time_in_force="IOC")
+            params = [c for c in up.x.calls if c[0] == "create_order"][0][5]
+            self.assertEqual(params.get("marginMode"), want, (lv, symbol))
+            self.assertEqual(params.get("timeInForce"), "IOC")
+        up._acct_lv = {"main": "3"}                 # a mode asked for still wins
+        up.x.calls.clear()
+        up.place("main", BTC_SPOT, "buy", 0.01, 46000.0, post_only=False, reduce_only=False,
+                 margin_mode="isolated")
+        self.assertEqual([c for c in up.x.calls if c[0] == "create_order"][0][5]["marginMode"],
+                         "isolated")
+        self.assertFalse(self._up(exchange_id="kraken").spot_needs_cross("main", BTC_SPOT))
 
 
 class ReadsTest(GatewayCase):
@@ -619,8 +688,9 @@ class FakeFeed:
         self.calls.append(("place", side, amount, price, dict(params or {})))
         return {"id": "w1", "status": "open"}
 
-    def amend_order(self, order_id, side, price, amount=None):
-        self.calls.append(("amend", order_id, price, amount))
+    def amend_order(self, order_id, side, price, amount=None, post_only=False):
+        self.calls.append(("amend", order_id, price, amount)
+                          + (("post_only",) if post_only else ()))
         return {"id": order_id}
 
     def cancel_order(self, order_id, **_k):
@@ -645,6 +715,10 @@ class FakeX:
 
     def cancel_order(self, oid, symbol):
         self.calls.append(("cancel_order", oid, symbol))
+
+    def edit_order(self, *a):
+        self.calls.append(("edit_order", *a))
+        return {"id": a[0]}
 
     def cancel_all_orders_after(self, ms):
         self.calls.append(("cancel_all_orders_after", ms))
@@ -726,6 +800,19 @@ class UpstreamTest(unittest.TestCase):
         feed = up._feed("main", BTC)
         self.assertEqual(feed.calls[-1], ("place", "buy", 0.01, 100.0, {"postOnly": True}))
         self.assertEqual(conns[1].exchange.calls, [])
+
+    def test_an_amend_stays_post_only_on_both_paths(self):
+        """Measured 2026-12-12 on Kraken: an amend sent without post-only let
+        a maker quote cross and fill as a TAKER (twice the fee)."""
+        up, _ = self.make()
+        up.amend("main", BTC, "o1", "buy", 99.0, 0.01, post_only=True)
+        self.assertEqual(up._feed("main", BTC).calls[-1], ("amend", "o1", 99.0, 0.01, "post_only"))
+        up.amend("main", BTC, "o1", "buy", 98.0, 0.01, post_only=False)
+        self.assertEqual(up._feed("main", BTC).calls[-1], ("amend", "o1", 98.0, 0.01))
+        up, conns = self.make(ws=False, has={"editOrder": True})
+        up.amend("main", BTC, "o2", "sell", 101.0, 0.01, post_only=True)
+        self.assertEqual(conns[1].exchange.calls[-1],
+                         ("edit_order", "o2", BTC, "limit", "sell", 0.01, 101.0, {"postOnly": True}))
 
     def test_orders_over_rest_where_the_venue_has_no_ws_entry(self):
         up, conns = self.make(ws=False)
@@ -887,6 +974,32 @@ class ConfigTest(unittest.TestCase):
         text = json.dumps(cfg.status())
         for secret in ("K1", "S1", "K2", "S2", "TT"):
             self.assertNotIn(f'"{secret}"', text)
+
+    def test_a_name_may_carry_capitals_and_spaces(self):
+        d = CFG.scaffold("Kraken Main", "kraken")
+        self.assertEqual(d.name, "Kraken Main")
+        cfg = CFG.load("Kraken Main")
+        self.assertEqual(cfg.name, "Kraken Main")
+        self.assertEqual(cfg.accounts, ["main"])
+
+    def test_a_name_differing_only_in_case_is_taken(self):
+        CFG.scaffold("OKX Main", "okx")
+        with self.assertRaises(CFG.ConfigError):
+            CFG.scaffold("okx main", "okx")
+
+    def test_bad_gateway_names_are_refused(self):
+        for bad in ("", "a", "1okx", " okx", "okx ", "okx/main", "okx-main", "OKX.main",
+                    "con", "COM1", "x" * 41):
+            with self.assertRaises(CFG.ConfigError, msg=repr(bad)):
+                CFG.scaffold(bad, "okx")
+
+    def test_account_names_keep_the_strict_rule(self):
+        d = CFG.scaffold("Coinbase Main", "coinbase")
+        raw = json.loads((d / "gateway.json").read_text(encoding="utf-8"))
+        raw["accounts"] = ["Sub One"]
+        (d / "gateway.json").write_text(json.dumps(raw), encoding="utf-8")
+        with self.assertRaises(CFG.ConfigError):
+            CFG.load("Coinbase Main")
 
     def test_a_venue_with_its_own_gateway_is_refused(self):
         with self.assertRaises(CFG.ConfigError):

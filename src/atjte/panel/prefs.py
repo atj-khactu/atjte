@@ -50,3 +50,24 @@ def set_font_size(ws, size: int) -> None:
         raise ValueError(f"font size {size} is not one of {FONT_SIZES}")
     _write(ws, font_size=size)
 
+
+
+# ── favorite TEMPLATES (by template name): first in New Strategy's menu ──────
+def favorites(ws) -> list[str]:
+    """The favorite templates' names, in the order they were starred."""
+    v = _read(ws).get("favorites")
+    return [str(x) for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def is_favorite(ws, name: str) -> bool:
+    return name in favorites(ws)
+
+
+def set_favorite(ws, name: str, on: bool) -> None:
+    """Star (*on*) or unstar the template *name*."""
+    favs = favorites(ws)
+    if on and name not in favs:
+        favs.append(name)
+    elif not on:
+        favs = [f for f in favs if f != name]
+    _write(ws, favorites=favs)

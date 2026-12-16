@@ -184,7 +184,7 @@ class ImportPackageScreen(ModalScreen[Optional[Path]]):
     """Dismissed with the package's folder in the workspace, or None."""
 
     DEFAULT_CSS = f"""
-    ImportPackageScreen {{ align: center middle; background: #000000 60%; }}
+    ImportPackageScreen {{ align: center middle; background: #000000 0%; }}
     #ip-box {{ width: 100; max-width: 95%; height: 90%; border: round {GREEN};
                background: #1a1a1a; padding: 1 2; }}
     #ip-head {{ height: auto; }}

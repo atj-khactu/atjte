@@ -572,6 +572,8 @@ class HyperliquidUpstream:
             coro = fn(a.get("symbol"), a.get("since"), a.get("limit"), params)
         elif what == "fetch_order":
             coro = fn(a.get("id"), a.get("symbol"), params)
+        elif what == "fetch_order_book":        # public: no account in it
+            coro = fn(a.get("symbol"), a.get("limit"), {})
         elif what == "fetch_ohlcv":             # public: no account in it
             coro = fn(a.get("symbol"), a.get("timeframe") or "1m", a.get("since"),
                       a.get("limit"), {})

@@ -29,18 +29,23 @@ from .theme import AMBER, DIM, GREEN, RED
 FIELD_MAX = 48
 #: a secret's box: wide enough for its placeholder
 SECRET_W = 26
+#: what a SAVED secret's empty box shows (as the password dots do)
+SAVED_MASK = "\u2022" * 16
 
 CSS = f"""
 GatewayForm {{ height: auto; }}
 #gf-head {{ height: 1; margin: 1 0 0 0; color: {GREEN}; text-style: bold; }}
-#gf-rows {{ height: auto; max-height: 18; }}
-.gf-row {{ height: 1; }}
+#gf-rows {{ height: auto; max-height: 34; }}
+/* a thin rule between rows: a row's own line + its separator line */
+.gf-row {{ height: 2; border-bottom: solid #333333; }}
+.gf-row:last-of-type {{ height: 1; border-bottom: none; }}
 .gf-name {{ width: 26; }}
 .gf-name.-pending {{ color: {AMBER}; text-style: bold; }}
 .gf-fixed {{ width: auto; color: {DIM}; padding: 0 1; }}
 .gf-row Input {{ width: auto; background: #262626; padding: 0 1; }}
 .gf-row Input:focus {{ background: #11463a; }}
 .gf-row Input.-pending {{ color: {AMBER}; text-style: bold; }}
+.gf-row Input.-saved > .input--placeholder {{ color: #c8c8c8; }}
 #gf-bar {{ margin: 1 0 0 0; }}
 #gf-changes {{ width: 1fr; }}
 #gf-msg {{ height: auto; }}
@@ -95,6 +100,12 @@ class GatewayForm(Vertical):
             self.display = False
             return
         self.display = True
+        if g.remote is not None:
+            rows.mount(Static(Text(f"A remote gateway: set it up on its gateway host's page, "
+                                   f"http://{g.remote['host']}:{g.remote['status_port']}/ "
+                                   f"(over Tailscale).", style=DIM)))
+            self._bar()
+            return
         if g.kind not in ctl.KINDS:
             rows.mount(Static(Text(f"The panel does not edit {g.kind} gateways: edit its "
                                    f"{ctl.CONFIG} / {ctl.ENV} by hand.", style=DIM)))
@@ -113,6 +124,8 @@ class GatewayForm(Vertical):
         port = values.get("listen_port")
         row("listen_port", "Port", self._input("listen_port", "" if port is None else str(port)))
         for f in k.fields:
+            if not ctl.shows(g.kind, f.key, str(values.get("exchange") or "")):
+                continue
             if f.create_only:
                 row(f.key, f.label, Static(str(values.get(f.key) or "—"), classes="gf-fixed"))
                 continue
@@ -124,9 +137,11 @@ class GatewayForm(Vertical):
                 w.width_needed = dropdown_width(opts)
             elif f.kind == "secret":
                 saved = (values.get("_set") or {}).get(f.key)
+                # a saved secret shows as dots, never as its value: the box
+                # stays EMPTY (nothing to select or copy; blank keeps it)
                 w = Input(password=True, id=wid, compact=True,
-                          placeholder="saved — blank keeps it" if saved else
-                          ("not set — required" if f.required else "not set"))
+                          placeholder=SAVED_MASK if saved else "")
+                w.set_class(bool(saved), "-saved")
                 w.width_needed = SECRET_W
             else:
                 v = values.get(f.key, "")
@@ -173,15 +188,18 @@ class GatewayForm(Vertical):
         kinds = [(kk.label, kk.id) for kk in ctl.KINDS.values()]
         w = Dropdown(kinds, kind, id="gf-kind")
         w.width_needed = dropdown_width(kinds)
-        row("kind", "Kind", w)
-        w = Input(draft["name"], id="gf-name", compact=True,
-                  placeholder="lower-case letters, digits and _")
+        row("kind", "Connector", w)
+        w = Input(draft["name"], id="gf-name", compact=True)
         w.width_needed = 34
         row("name", "Name *", w)
-        if kind != "ccxt":                     # a CCXT gateway's port follows its exchange
-            port = vals.get("listen_port") or str(ctl.suggest_port(ws, kind))
-            row("listen_port", "Port", self._input("listen_port", str(port)))
+        # the next port free in EVERY listed workspace (one port, one gateway)
+        port = vals.get("listen_port") or str(ctl.suggest_port(ws, kind))
+        row("listen_port", "Port", self._input("listen_port", str(port)))
+        exchange = str(vals.get("exchange") or next(
+            (f.default for f in k.fields if f.key == "exchange"), "") or "")
         for f in k.fields:
+            if not ctl.shows(kind, f.key, exchange):
+                continue
             wid = f"gf-f-{f.key}"
             if f.kind == "select":
                 opts = [(str(o), o) for o in ctl.options(f)]
@@ -189,8 +207,7 @@ class GatewayForm(Vertical):
                 w = Dropdown(opts, cur if any(v == cur for _l, v in opts) else None, id=wid)
                 w.width_needed = dropdown_width(opts)
             elif f.kind == "secret":
-                w = Input(vals.get(f.key, ""), password=True, id=wid, compact=True,
-                          placeholder="not set — required" if f.required else "not set")
+                w = Input(vals.get(f.key, ""), password=True, id=wid, compact=True)
                 w.width_needed = SECRET_W
             else:
                 v = vals.get(f.key, f.default)
@@ -212,7 +229,19 @@ class GatewayForm(Vertical):
         if w.id == "gf-name":
             d["name"] = w.value
         elif (w.id or "").startswith("gf-f-"):
-            d["values"][w.id[5:]] = w.value
+            key = w.id[5:]
+            was = str(d["values"].get(key) or "")
+            d["values"][key] = w.value
+            # the exchange decides which rows show (OKX's Region): redraw
+            if key == "exchange" and ((was or "kraken") == "okx") != (str(w.value) == "okx"):
+                self.call_later(self._redraw_draft)
+
+    def _redraw_draft(self) -> None:
+        for w in self.query("#gf-rows Input, #gf-rows Picker"):   # keep what was typed
+            if (w.id or "").startswith("gf-f-"):
+                self.draft["values"][w.id[5:]] = w.value
+        self.load_new(self.ws, self.draft, force=True)
+        self.call_after_refresh(lambda: self.query_one("#gf-f-exchange").focus())
 
     def _rekind(self) -> None:
         self.load_new(self.ws, self.draft, force=True)
@@ -277,7 +306,7 @@ class GatewayForm(Vertical):
     def _bar(self) -> None:
         if self.draft is not None:
             self.query_one("#gf-changes", Static).update(Text(
-                "not created yet: Create writes it, Discard drops the row",
+                "not created yet",
                 style=f"bold {AMBER}"))
             self.query_one("#gf-save", Button).disabled = False
             self.query_one("#gf-discard", Button).disabled = False

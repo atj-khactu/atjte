@@ -1491,7 +1491,7 @@ class QuoteSourceConfigTest(unittest.TestCase):
     def test_absent_is_tws_and_bad_shapes_are_refused(self):
         self.assertEqual(self._load({}).quote_gateway, "")
         self.assertIsNone(CFG.make_quotes(self._load({})))
-        for bad in ([{"gateway": "databento_cme"}], {"gateway": "Bad Name"},
+        for bad in ([{"gateway": "databento_cme"}], {"gateway": "Bad/Name"},
                     {"gateway": "databento_cme", "dataset": "X"},
                     {"gateway": "databento_cme", "symbols": ["GCZ6"]}):
             with self.assertRaises(CFG.ConfigError, msg=bad):

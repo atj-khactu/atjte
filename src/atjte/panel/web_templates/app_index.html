@@ -88,6 +88,11 @@
       .ch-tool:first-child { border-left: none; }
       .ch-tool:hover { color: #ededed; background: #2a2a2a; }
       .ch-tool.on { background: #11463a; color: #00ffc2; font-weight: 700; }
+      .ch-select { background: #262626; color: #ededed; border: 1px solid #3a3a3a; border-radius: 4px;
+                   font: inherit; padding: 0 4px; height: 20px; cursor: pointer; outline: none; }
+      .ch-select:hover { border-color: #555555; }
+      .ch-select:focus { background: #11463a; border-color: #1f6b56; }
+      .ch-select option { background: #262626; color: #ededed; }
       .ch-seg:has(.ch-tool.on) { border-color: #1f6b56; }
       #ch-status { margin-left: auto; color: #9e9e9e; white-space: nowrap; overflow: hidden;
                    text-overflow: ellipsis; }
@@ -95,24 +100,167 @@
       #ch-price { position: relative; flex: 64 1 0; min-height: 0; }
       #ch-pnl-box { position: relative; flex: 36 1 0; min-height: 0; display: flex;
                     flex-direction: column; border-top: 1px solid #333333; margin-top: 4px; }
-      #ch-pnl { flex: 1 1 0; min-height: 0; }
+      #ch-pnl-box .ch-pnl-plot { position: relative; flex: 1 1 0; min-height: 0; }
+      #ch-cum-legend, #ch-nav-legend { position: static; padding: 6px 6px 2px;
+                                       border-top: 1px solid #333333; }
+      .ch-empty { position: absolute; inset: 0; display: flex; align-items: center; z-index: 2;
+                  justify-content: center; color: #9e9e9e; pointer-events: none; }
+      .ch-empty[hidden] { display: none; }
+      #ch:not(.-view-pnl) .ch-seg.-ccy { display: none; }
+      .ch-legend .dim { color: #9e9e9e; }
+      .ch-legend .stale { color: #fbbf24; }
       .ch-legend { position: absolute; z-index: 3; left: 6px; top: 4px; pointer-events: none;
                    color: #b3b3b3; white-space: nowrap; }
       #ch-pnl-legend { position: static; padding: 3px 6px 2px; }
       #ch-pnl-empty { position: absolute; inset: 0; display: flex; align-items: center;
                       justify-content: center; color: #9e9e9e; pointer-events: none; }
       #ch-pnl-empty[hidden] { display: none; }
+      /* one plot at a time: the Chart tab's price, the PnL tab's PnL by day */
+      #ch.-view-chart #ch-pnl-box { display: none; }
+      #ch.-view-pnl #ch-price { display: none; }
+      #ch.-view-pnl #ch-pnl-box { border-top: none; margin-top: 0; }
+      #ch.-view-pnl .ch-seg.-tf { display: none; }
+      /* the Chart tab's bottom half: the position in every market, then the totals */
+      #ch-pos { flex: 0 1 auto; max-height: 40%; min-height: 0; overflow: auto;
+                border-top: 1px solid #333333; margin-top: 4px; padding: 4px 6px 2px; }
+      #ch.-view-pnl #ch-pos { display: none; }
+      /* the overlay's scrollbars: the TUI's look (thin, green on dark) */
+      #ch, #ch * { scrollbar-width: thin; scrollbar-color: #00a37c #262626; }
+      #ch ::-webkit-scrollbar { width: 8px; height: 8px; background: #262626; }
+      #ch ::-webkit-scrollbar-track { background: #262626; }
+      #ch ::-webkit-scrollbar-thumb { background: #00a37c; border-radius: 0; }
+      #ch ::-webkit-scrollbar-thumb:hover { background: #00d9a5; }
+      #ch ::-webkit-scrollbar-thumb:active { background: #00ffc2; }
+      #ch ::-webkit-scrollbar-corner { background: #262626; }
+      #ch ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+      /* the Chart tab: the price chart a third of the page high, the positions below */
+      #ch.-view-chart #ch-price { flex: 0 0 auto; height: 33.3vh; }
+      #ch.-view-chart #ch-pos { flex: 1 1 auto; max-height: none; }
+      #ch-pos-head { color: #b3b3b3; margin-bottom: 3px; }
+      /* risk limits: a bar of how much of each limit today has used */
+      #ch-risk-table td.bar { width: 120px; }
+      #ch-risk-table .rbar { display: inline-block; width: 100px; height: 6px; background: #262626;
+                             vertical-align: 1px; }
+      #ch-risk-table .rbar i { display: block; height: 6px; background: #00a37c; }
+      #ch-risk-table .rbar i.warn { background: #fbbf24; }
+      #ch-risk-table .rbar i.hit { background: #ff6b6b; }
+      #ch-risk-table td.note { color: #9e9e9e; text-align: left; }
+      #ch-pos-head .live { color: #00ffc2; }
+      #ch-pos-head .stale { color: #fbbf24; }
+      #ch-pos table { width: 100%; border-collapse: collapse; }
+      #ch-pos th { color: #9e9e9e; font-weight: 400; text-align: right; padding: 1px 6px;
+                   border-bottom: 1px solid #333333; white-space: nowrap; }
+      #ch-pos td { text-align: right; padding: 2px 6px; white-space: nowrap; color: #d4d4d4; }
+      #ch-pos th:first-child, #ch-pos td:first-child,
+      #ch-pos th:nth-child(2), #ch-pos td:nth-child(2) { text-align: left; }
+      #ch-pos tr.total td { border-top: 1px solid #555555; font-weight: 700; color: #ededed; }
+      #ch-pos tr.nav td { text-align: left; color: #d4d4d4; padding-top: 6px; white-space: normal; }
+      #ch-pos .long { color: #00ffc2; }
+      #ch-pos .short { color: #ff6b6b; }
+      #ch-pos .dim { color: #6b6b6b; }
+      #ch-ord-table th:nth-child(3), #ch-ord-table td:nth-child(3),
+      #ch-fill-table th:nth-child(3), #ch-fill-table td:nth-child(3),
+      #ch-fill-table th:nth-child(4), #ch-fill-table td:nth-child(4),
+      #ch-ord-table th:last-child, #ch-ord-table td:last-child,
+      #ch-fill-table th:last-child, #ch-fill-table td:last-child { text-align: left; }
+      #ch-pos .sec-head { color: #b3b3b3; margin: 10px 0 3px; display: flex; gap: 10px;
+                          align-items: baseline; }
+      #ch-pos .sec-head .grow { flex: 1; }
+      #ch-pos .empty { color: #6b6b6b; padding: 2px 6px; }
+      #ch-pos .pager { flex: none; display: flex; align-items: center; white-space: nowrap; }
+      #ch-pos .pager button { background: #252525; color: #d4d4d4; border: 1px solid #3a3a3a;
+                              font: inherit; padding: 0 8px; cursor: pointer; }
+      #ch-pos .pager button:disabled { color: #555555; cursor: default; }
+      #ch-pos .pager span { color: #9e9e9e; margin: 0 6px; }
+      /* a strategy priced off the ATJ Feed: its fair value charts (panel_feed.js) in
+         place of the candles, the positions below */
+      #ch-feed { display: none; flex: 0 0 auto; height: 52vh; min-height: 0; flex-direction: column; }
+      #ch.-feed.-view-chart #ch-feed { display: flex; }
+      #ch.-feed.-view-chart #ch-price, #ch.-feed.-view-chart #ch-tools .ch-seg,
+      #ch.-feed.-view-chart #ch-status { display: none; }
+      #chf-head { display: flex; align-items: center; gap: 12px; padding: 0 4px 4px; flex: none; color: #b3b3b3; }
+      #chf-head .chf-lbl { color: #9e9e9e; margin-right: 6px; }
+      #chf-head label { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+      #chf-head input { accent-color: #00ffc2; margin: 0; }
+      #chf-status { margin-left: auto; color: #9e9e9e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #chf-status.err { color: #fbbf24; }
+      .chf-pane { position: relative; border: 1px solid #555555; border-radius: 4px; margin: 8px 2px 0;
+                  padding: 12px 6px 4px; display: flex; flex-direction: column; min-height: 0; }
+      .chf-pane > .t { position: absolute; top: -8px; left: 10px; padding: 0 6px; background: #1a1a1a; color: #b3b3b3; }
+      /* the charts on the left, the order book on the right (panel_book.js) */
+      #chf-body { display: flex; flex: 1 1 0; min-height: 0; gap: 4px; }
+      #chf-charts { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; }
+      #chf-book { flex: 0 0 330px; overflow: hidden; }
+      #chb-head { padding: 0 2px 6px; flex: none; display: flex; justify-content: center; }
+      #chs-wrap { flex: 1 1 0; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #00a37c #262626; }
+      #chs-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; table-layout: fixed; }
+      #chs-table th { color: #9e9e9e; font-weight: 400; text-align: right; padding: 0 4px 2px;
+                      border-bottom: 1px solid #333333; position: sticky; top: 0; background: #1a1a1a; }
+      #chs-table th.l, #chs-table td.l { text-align: left; }
+      #chs-table th:last-child { width: 58px; }
+      #chs-table td { text-align: right; padding: 0 4px; color: #d4d4d4; white-space: nowrap; line-height: 16px; }
+      #chs-table td.l { color: #9e9e9e; }
+      #chs-table tr.buy td.px { color: #00ffc2; }
+      #chs-table tr.sell td.px { color: #ff6b6b; }
+      #chs-table td.tag { text-align: left; color: #00ffc2; font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
+      #chs-table tr.ours td { background-color: #11463a; }
+      #chs-table tr.new td { animation: chs-new 1.2s ease-out; }
+      @keyframes chs-new { from { background-color: #262626; } to { background-color: transparent; } }
+      #chf-book { display: flex; flex-direction: column; }
+      #chb-status { color: #9e9e9e; padding: 0 2px 4px; text-align: center; flex: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #chb-status.err { color: #fbbf24; }
+      #chb-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; table-layout: fixed; }
+      #chb-table th { color: #9e9e9e; font-weight: 400; text-align: right; padding: 0 4px 2px;
+                      border-bottom: 1px solid #333333; }
+      #chb-table th:last-child { width: 58px; }
+      #chb-table td { text-align: right; padding: 0 4px; color: #d4d4d4; white-space: nowrap; line-height: 16px; }
+      #chb-table td.px { font-weight: 400; }
+      #chb-asks td.px { color: #ff6b6b; }
+      #chb-bids td.px { color: #00ffc2; }
+      #chb-table td.cum { color: #9e9e9e; }
+      #chb-table td.tag { text-align: left; color: #00ffc2; font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
+      #chb-table tr.ours td { background-color: #11463a; }
+      #chb-table tr.ours td.px { font-weight: 700; }
+      #chb-table tr.acct td { background-color: #262626; }
+      #chb-table tr.acct td.tag { color: #fbbf24; }
+      #chb-mid td { color: #b3b3b3; text-align: center; border-top: 1px solid #333333;
+                    border-bottom: 1px solid #333333; padding: 2px 4px; }
+      #chf-p1 { flex: 60 1 0; }
+      #chf-p2 { flex: 40 1 0; }
+      .chf-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: #b3b3b3; padding: 0 2px 4px; flex: none; }
+      .chf-legend i { display: inline-block; width: 10px; height: 2px; margin-right: 5px; vertical-align: 3px; }
+      .chf-legend i.bub { width: 8px; height: 8px; border: 1.5px solid; border-radius: 50%; vertical-align: -1px; background: none; }
+      .chf-legend .faint { color: #6b6b6b; }
+      .chf-legend i.dash { width: 12px; height: 0; background: none; border-top: 2px dashed; vertical-align: 3px; }
+      .chf-pane canvas { flex: 1 1 0; min-height: 0; width: 100%; display: block; }
+      #chf-tip { position: fixed; z-index: 20; pointer-events: none; background: #262626; border: 1px solid #555555;
+                 border-radius: 4px; padding: 6px 9px; line-height: 1.5; white-space: nowrap; color: #ededed;
+                 font-variant-numeric: tabular-nums; }
+      #chf-tip[hidden] { display: none; }
+      #chf-tip .k { color: #9e9e9e; display: inline-block; min-width: 10ch; }
+      #ch-pos .pos { color: #00ffc2; }
+      #ch-pos .neg { color: #ff6b6b; }
     </style>
     <script defer src="panel-static/lightweight-charts/lightweight-charts.standalone.production.js"></script>
-    <script defer src="panel-static/panel_chart.js"></script>
+    <script defer src="panel-static/panel_chart.js?v={{ chart_v }}"></script>
+    <script defer src="panel-static/panel_feed.js?v={{ chart_v }}"></script>
+    <script defer src="panel-static/panel_book.js?v={{ chart_v }}"></script>
     <script>
       // keys that belong to the BROWSER, not the TUI: the terminal (xterm.js)
       // takes every key and cancels its default, so F11 never reached the
       // browser's full screen. Stopped here, in the capture phase on the
       // window, before the terminal sees them; their default still runs.
       const BROWSER_KEYS = new Set(["F11"]);
+      // PASTE belongs to the browser too: the terminal turned Ctrl+V into a
+      // ^V keystroke and cancelled the browser's paste, so nothing (an API
+      // key, a secret) could be pasted into a field. Let through, the
+      // browser pastes into the terminal's own input box, and the terminal
+      // hands the text to the app as one bracketed paste.
+      const isPaste = (e) =>
+        ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "v" || e.key === "V")) ||
+        (e.shiftKey && !e.ctrlKey && !e.metaKey && e.key === "Insert");
       window.addEventListener("keydown", (e) => {
-        if (BROWSER_KEYS.has(e.key)) e.stopImmediatePropagation();
+        if (BROWSER_KEYS.has(e.key) || isPaste(e)) e.stopImmediatePropagation();
       }, true);
       // a right click belongs to the TUI (a strategy's menu on Main): the
       // terminal gets it as a mouse button, the browser's own menu stays shut
@@ -168,10 +316,46 @@
         <span id="ch-tools"></span>
         <span id="ch-status"></span>
       </div>
+      <div id="ch-feed">
+        <div id="chf-head">
+          <span><span class="chf-lbl">Range</span><select class="ch-select" id="chf-window" title="the time shown"></select></span>
+          <span><span class="chf-lbl">Timeframe</span><select class="ch-select" id="chf-tf" title="one point per bar, its last sample (raw: every sample, 0.2 s; past 15 min: 1m only)"></select></span>
+          <label><input type="checkbox" id="chf-trades"> show trades</label>
+          <span id="chf-status"></span>
+        </div>
+        <div id="chf-body">
+          <div id="chf-charts">
+            <div class="chf-pane" id="chf-p1"><span class="t">market vs fair value</span>
+              <div class="chf-legend" id="chf-legend"></div><canvas id="chf-price"></canvas></div>
+            <div class="chf-pane" id="chf-p2"><span class="t" id="chf-p2-title">premium vs fair value (bps): market / fair − 1</span>
+              <div class="chf-legend" id="chf-legend2"></div><canvas id="chf-prem"></canvas></div>
+          </div>
+          <div class="chf-pane" id="chf-book"><span class="t">market</span>
+            <div id="chb-head"><span class="ch-seg" id="chb-tabs"><span class="ch-tool on" data-tab="book">Order book</span><span
+              class="ch-tool" data-tab="trades">Time &amp; sales</span></span></div>
+            <div id="chb-status"></div>
+            <table id="chb-table"><thead><tr><th>Price</th><th class="chb-unit">Size</th><th>Total</th><th></th></tr></thead>
+              <tbody id="chb-asks"></tbody><tbody id="chb-mid"></tbody><tbody id="chb-bids"></tbody></table>
+            <div id="chs-wrap" hidden><table id="chs-table"><thead><tr><th class="l">Time</th><th>Price</th><th class="chb-unit">Size</th><th></th></tr></thead>
+              <tbody id="chs-rows"></tbody></table></div>
+          </div>
+        </div>
+      </div>
+      <div id="chf-tip" hidden></div>
       <div id="ch-price"><div id="ch-legend" class="ch-legend"></div></div>
+      <div id="ch-pos"><div id="ch-pos-head"></div><table id="ch-pos-table"></table>
+        <div class="sec-head" id="ch-vwap-head"></div><table id="ch-vwap-table"></table>
+        <div class="sec-head" id="ch-risk-head"></div><table id="ch-risk-table"></table>
+        <div class="sec-head" id="ch-ord-head"></div><table id="ch-ord-table"></table>
+        <div class="sec-head" id="ch-fill-head"></div><table id="ch-fill-table"></table>
+      </div>
       <div id="ch-pnl-box">
         <div id="ch-pnl-legend" class="ch-legend"></div>
-        <div id="ch-pnl"></div>
+        <div id="ch-pnl" class="ch-pnl-plot"></div>
+        <div id="ch-cum-legend" class="ch-legend"></div>
+        <div id="ch-cum" class="ch-pnl-plot"></div>
+        <div id="ch-nav-legend" class="ch-legend"></div>
+        <div id="ch-nav" class="ch-pnl-plot"><div id="ch-nav-empty" class="ch-empty">the gateway keeps no NAV for this account</div></div>
         <div id="ch-pnl-empty">no realized PnL in this window</div>
       </div>
     </div>

@@ -39,8 +39,9 @@ process holds no venue key and opens no venue connection.
 
 from __future__ import annotations
 
+import math
 import time as _time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import ccxt
 
@@ -80,6 +81,21 @@ class Venue:
         self.exchange_id = exchange_id.lower()
         self.symbol = symbol
         self.base_inventory = float(base_inventory or 0.0)
+        #: spot, a 50 / 50 target (INVENTORY_TARGET "balanced"): the mid the
+        #: pair is valued at; set, ``base_inventory`` is re-set with every
+        #: balance read to half the pair's value in base units
+        self.balance_mid: Optional[Callable[[], Optional[float]]] = None
+        #: that target rounded to a multiple of this (0 = not rounded)
+        self.balance_step = 0.0
+        #: the target is HELD for the day this returns (the risk day): taken
+        #: at the first balance read with a mid, and again when the day
+        #: changes (the live arb engine's DYNAMIC_ALLOCATION); None = re-taken
+        #: with every read
+        self.balance_day: Optional[Callable[[], str]] = None
+        self._balance_taken: Optional[str] = None
+        #: the pair's value in base units (base + quote / mid) when the target
+        #: was last taken (the caps' basis)
+        self.balance_value: Optional[float] = None
         #: spot: base coin on the account that belongs to no book here —
         #: excluded from the position on top of ``base_inventory``
         self.position_base = float(position_base or 0.0)
@@ -97,6 +113,7 @@ class Venue:
         self.base = ""
         self.quote = ""
         self.contract_size = 1.0
+        self.expiry_ms: Optional[int] = None
         self.price_tick = 0.01
         self.amount_step = 0.001        # in BASE UNITS, not contracts
         self.amount_min = 0.001         # in BASE UNITS
@@ -133,6 +150,7 @@ class Venue:
         self.account_usd_rate: Optional[float] = None
         self.free_base: Optional[float] = None      # spot only
         self.free_quote: Optional[float] = None     # spot only
+        self.balances_t: Optional[float] = None     # the last balance read (spot)
         self.base_balance: Optional[float] = None   # spot only (total, incl. locked)
         self.quote_balance: Optional[float] = None  # spot only (total, incl. locked)
         #: EVERY asset the spot account holds, not just the traded pair. The
@@ -251,6 +269,12 @@ class Venue:
         self.maker_fee = _fee(m.get("maker"))
         self.taker_fee = _fee(m.get("taker"))
         self.contract_size = float(m.get("contractSize") or 1.0) if self.is_perp else 1.0
+        # a dated contract's expiry (epoch ms; None: none — a perpetual, spot).
+        # OKX's EEA X-Perps are such: ~5-year futures traded as perpetuals
+        try:
+            self.expiry_ms = int(m["expiry"]) if m.get("expiry") else None
+        except (TypeError, ValueError):
+            self.expiry_ms = None
         # CCXT states precision/limits in the venue's own amount unit
         # (contracts on a contract market); the engine works in base units.
         step = float(prec.get("amount") or 0.0) or 0.001
@@ -404,6 +428,9 @@ class Venue:
         self.free_base = float(free.get(self.base) or 0.0)
         self.free_quote = float(free.get(self.quote) or 0.0)
         self.quote_balance = float(total.get(self.quote) or 0.0)
+        #: when a balance read last succeeded (a strategy that needs fresh
+        #: balances stops on an old one)
+        self.balances_t = _time.time()
 
     def value_balances(self, hints: Optional[dict] = None,
                        ttl_s: float = 300.0, now: Optional[float] = None
@@ -494,8 +521,40 @@ class Venue:
         well as buy (spot itself can never go negative, so the short side
         bottoms out at −BASE_INVENTORY_UNITS)."""
         self._keep_balances(self.exchange.fetch_balance())
-        self.position_units = round(self.base_balance - self.base_inventory
-                                    - self.position_base, 8)
+        # the balance FLOORED to 1e-8 (not rounded): a holding of 0.0009999973
+        # read as 0.001 had every exit refused for insufficient funds (Kraken,
+        # 2026-12-12) — never offer more than the account holds
+        held = math.floor(float(self.base_balance) * 1e8 + 1e-6) / 1e8
+        balance_mid = getattr(self, "balance_mid", None)
+        if balance_mid is not None:
+            try:
+                m = balance_mid()
+            except Exception:                                # noqa: BLE001
+                m = None
+            day_fn = getattr(self, "balance_day", None)
+            day = day_fn() if day_fn is not None else None
+            due = day is None or day != getattr(self, "_balance_taken", None)
+            if due and not m:
+                # no live mid yet (a start): one ticker read, so the very first
+                # position already counts against the 50 / 50 target
+                try:
+                    t = self.exchange.fetch_ticker(self.symbol) or {}
+                    bid, ask = t.get("bid"), t.get("ask")
+                    m = (float(bid) + float(ask)) / 2.0 if bid and ask else None
+                except Exception:                            # noqa: BLE001
+                    m = None
+            if due and m and m > 0 and self.quote_balance is not None:
+                # flat at half the pair's value in each coin (the last target
+                # stays while no mid is known, and all day once taken)
+                value = held - self.position_base + float(self.quote_balance) / m
+                target = value / 2.0
+                step = float(getattr(self, "balance_step", 0.0) or 0.0)
+                if step > 0:
+                    target = round(target / step) * step
+                self.base_inventory = round(target, 8)
+                self.balance_value = round(value, 8)
+                self._balance_taken = day
+        self.position_units = round(held - self.base_inventory - self.position_base, 8)
         # a spot holding has no venue-side entry price, unrealized PnL,
         # funding or liquidation level; the engine's own ledgers cover PnL
         self.entry_px = self.upnl = self.ufunding = self.liq_px = None

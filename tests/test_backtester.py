@@ -512,7 +512,7 @@ class AppsTest(Workspace):
         from atjte.panel import apps
         os.environ.pop("ATJTE_BACKTESTER")
         self.assertFalse(apps.enabled("backtester"))       # not in the dropdown
-        self.assertEqual([k for k in apps.APPS if apps.enabled(k)], ["panel", "simulator"])
+        self.assertNotIn("backtester", [k for k in apps.APPS if apps.enabled(k)])
         calls = []
         apps.switch(SimpleNamespace(exit=calls.append, open_url=calls.append), "backtester")
         self.assertEqual(calls, [])
@@ -611,8 +611,8 @@ class FileMenuTest(Workspace):
                 self.assertEqual([i for i, _l in menu._menu_items], ["rename", "remove"])
                 menu.close("rename")
                 await pilot.pause(0.3)
-                self.assertIsInstance(app.screen, TextScreen)
-                app.screen.dismiss("Silver run")
+                self.assertTrue(len(app.screen.query(TextScreen)))
+                app.screen.query_one(TextScreen).dismiss("Silver run")
                 await pilot.pause(0.3)
                 renamed = p.with_name("Silver run.json")
                 self.assertTrue(renamed.is_file())

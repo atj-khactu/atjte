@@ -655,9 +655,10 @@ def parse_quote_source(raw) -> tuple[str, int, dict]:
     if unknown:
         raise ConfigError(f"{CONFIG_NAME}: quote_source: unknown key(s) {', '.join(unknown)}")
     name = str(raw.get("gateway") or "").strip()
-    if not _NAME_RE.match(name):
+    from atjte.gateways import name_problem
+    if name_problem(name):
         raise ConfigError(f"{CONFIG_NAME}: quote_source.gateway names a Databento gateway "
-                          f"(lower-case letters, digits and _)")
+                          f"({name_problem(name)})")
     try:
         port = int(raw.get("port") or 0)
     except (TypeError, ValueError):
@@ -715,11 +716,14 @@ def scaffold(name: str, network: str = "paper") -> Path:
     """``atjte-gateway --new NAME --venue ibkr [--network live]``."""
     if network not in NETWORKS:
         raise ConfigError(f"network must be one of {', '.join(NETWORKS)}")
-    if not _NAME_RE.match(name):
-        raise ConfigError("a gateway name is lower-case letters, digits and _, 2-40 long")
+    from atjte.gateways import name_clash, name_problem
+    problem = name_problem(name)
+    if problem:
+        raise ConfigError(problem)
     d = gateways_dir() / name
-    if d.exists():
-        raise ConfigError(f"{d} already exists")
+    taken = name_clash(d)
+    if taken is not None:
+        raise ConfigError(f"{taken} already exists")
     shutil.copytree(template_dir(), d)
     p = d / CONFIG_NAME
     raw = json.loads(p.read_text(encoding="utf-8"))

@@ -50,6 +50,7 @@ from typing import Optional
 from atjte.gateways import accounts as _A
 
 from atjte.credentials import parse_env_text
+from atjte.gateways.remote import RemoteError, check_listen_host
 
 CONFIG_NAME = "gateway.json"
 ENV_NAME = "gateway.env"
@@ -67,7 +68,7 @@ QUOTES_REQUEST_NAME = "quotes.request"
 DEFAULT_LISTEN_PORT = 5620
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
-_KNOWN = {"name", "venue", "listen_port", "tick_poll_ms", "clients", "books",
+_KNOWN = {"name", "venue", "listen_port", "listen_host", "tick_poll_ms", "clients", "books",
           "icon_letter", "icon_colour", "_comment"}
 _KNOWN |= _A.KEYS       # publish_accounts, accounts_every_s
 _ICON_LETTER_RE = re.compile(r"^[A-Za-z0-9]$")
@@ -83,6 +84,8 @@ class GatewayConfig:
     name: str
     dir: Path
     listen_port: int = DEFAULT_LISTEN_PORT
+    #: 127.0.0.1, or "tailscale" on a gateway host (:mod:`atjte.gateways.remote`)
+    listen_host: str = "127.0.0.1"
     tick_poll_ms: float = 10.0
     clients: list = field(default_factory=list)
     #: "broker" (the terminal's positions) or "ledger" (books per magic)
@@ -113,7 +116,7 @@ class GatewayConfig:
 
     def status(self) -> dict:
         return {"name": self.name, "venue": "mt5", "listen_port": self.listen_port,
-                "tick_poll_ms": self.tick_poll_ms, "books": self.books,
+                "listen_host": self.listen_host, "tick_poll_ms": self.tick_poll_ms, "books": self.books,
                 "complete": self.complete,
                 "missing": self.missing, "token_set": bool(self.token),
                 "login_check": bool(self.login), "logs_in": self.logs_in,
@@ -170,6 +173,10 @@ def load(name_or_path: str, env_file: Optional[Path] = None) -> GatewayConfig:
                         listen_port=int(raw.get("listen_port") or DEFAULT_LISTEN_PORT),
                         tick_poll_ms=float(raw.get("tick_poll_ms") or 10.0),
                         clients=[str(c) for c in (raw.get("clients") or [])])
+    try:
+        cfg.listen_host = check_listen_host(raw.get("listen_host"))
+    except RemoteError as e:
+        raise ConfigError(f"{CONFIG_NAME}: {e}") from None
     cfg.books = str(raw.get("books") or "broker").lower()
     if cfg.books not in BOOKS:
         raise ConfigError(f"{CONFIG_NAME}: books must be one of {', '.join(BOOKS)}")
@@ -192,11 +199,14 @@ def load(name_or_path: str, env_file: Optional[Path] = None) -> GatewayConfig:
 
 
 def scaffold(name: str) -> Path:
-    if not _NAME_RE.match(name):
-        raise ConfigError("a gateway name is lower-case letters, digits and _, 2-40 long")
+    from atjte.gateways import name_clash, name_problem
+    problem = name_problem(name)
+    if problem:
+        raise ConfigError(problem)
     d = gateways_dir() / name
-    if d.exists():
-        raise ConfigError(f"{d} already exists")
+    taken = name_clash(d)
+    if taken is not None:
+        raise ConfigError(f"{taken} already exists")
     shutil.copytree(template_dir(), d)
     p = d / CONFIG_NAME
     raw = json.loads(p.read_text(encoding="utf-8"))

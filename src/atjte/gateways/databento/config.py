@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Optional
 
 from atjte.credentials import parse_env_text
+from atjte.gateways.remote import RemoteError, check_listen_host
 
 CONFIG_NAME = "gateway.json"
 ENV_NAME = "gateway.env"
@@ -61,7 +62,7 @@ _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 #: a continuous-contract symbol: ROOT.c.N (calendar), .n.N (open interest),
 #: .v.N (volume) — Databento's ``continuous`` symbology
 _CONTINUOUS_RE = re.compile(r"^[A-Z0-9]+\.[cnv]\.\d+$", re.IGNORECASE)
-_KNOWN = {"name", "venue", "listen_port", "dataset", "symbols", "live", "quote_schema",
+_KNOWN = {"name", "venue", "listen_port", "listen_host", "dataset", "symbols", "live", "quote_schema",
           "clients", "_comment"}
 #: the live quote schemas: top of book, the 10-level book (a ticker that
 #: also carries the book, ``info["book"]``), or the consolidated top of book
@@ -84,6 +85,8 @@ class GatewayConfig:
     name: str
     dir: Path
     listen_port: int = DEFAULT_LISTEN_PORT
+    #: 127.0.0.1, or "tailscale" on a gateway host (:mod:`atjte.gateways.remote`)
+    listen_host: str = "127.0.0.1"
     dataset: str = DEFAULT_DATASET
     symbols: list = field(default_factory=list)
     live: bool = True
@@ -106,6 +109,7 @@ class GatewayConfig:
     def status(self) -> dict:
         """Names and flags only — never the key or the token."""
         return {"name": self.name, "venue": "databento", "listen_port": self.listen_port,
+                "listen_host": self.listen_host,
                 "dataset": self.dataset, "symbols": list(self.symbols), "live": self.live,
                 "quote_schema": self.quote_schema,
                 "complete": self.complete, "missing": self.missing,
@@ -198,11 +202,15 @@ def load(name_or_path: str, env_file: Optional[Path] = None) -> GatewayConfig:
         port = int(raw.get("listen_port") or DEFAULT_LISTEN_PORT)
     except (TypeError, ValueError):
         raise ConfigError(f"{CONFIG_NAME}: listen_port is a number") from None
+    try:
+        host = check_listen_host(raw.get("listen_host"))
+    except RemoteError as e:
+        raise ConfigError(f"{CONFIG_NAME}: {e}") from None
     schema = str(raw.get("quote_schema") or "mbp-1").strip().lower()
     if schema not in QUOTE_SCHEMAS:
         raise ConfigError(f"{CONFIG_NAME}: quote_schema is one of {', '.join(QUOTE_SCHEMAS)}")
     cfg = GatewayConfig(
-        name=str(raw.get("name") or d.name), dir=d, listen_port=port,
+        name=str(raw.get("name") or d.name), dir=d, listen_port=port, listen_host=host,
         dataset=str(raw.get("dataset") or DEFAULT_DATASET).strip(),
         symbols=parse_symbols(raw.get("symbols")),
         live=raw.get("live", True) is not False,
@@ -220,11 +228,14 @@ def load(name_or_path: str, env_file: Optional[Path] = None) -> GatewayConfig:
 
 def scaffold(name: str) -> Path:
     """``atjte-gateway --new NAME --venue databento``."""
-    if not _NAME_RE.match(name):
-        raise ConfigError("a gateway name is lower-case letters, digits and _, 2-40 long")
+    from atjte.gateways import name_clash, name_problem
+    problem = name_problem(name)
+    if problem:
+        raise ConfigError(problem)
     d = gateways_dir() / name
-    if d.exists():
-        raise ConfigError(f"{d} already exists")
+    taken = name_clash(d)
+    if taken is not None:
+        raise ConfigError(f"{taken} already exists")
     shutil.copytree(template_dir(), d)
     p = d / CONFIG_NAME
     raw = json.loads(p.read_text(encoding="utf-8"))

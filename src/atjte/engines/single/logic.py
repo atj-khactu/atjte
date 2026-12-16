@@ -11,7 +11,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 EPS = 1e-9
@@ -21,13 +21,22 @@ EPS = 1e-9
 class Quote:
     """One order a strategy wants resting: ``price`` an absolute limit price,
     ``size`` in base units. ``purpose`` 'exit' says the strategy means it to
-    reduce the position (it is the order close-only keeps)."""
+    reduce the position (it is the order close-only keeps). ``leg`` names
+    the market: "" the strategy's own (the project's SYMBOL_VENUE), else one
+    of its extra legs (:meth:`SingleExchangeEngine.extra_legs`). ``ioc``: a
+    taker order sent once (see :attr:`ioc`), never rested."""
     key: str
     side: str                  # 'buy' | 'sell'
     price: float
     size: float
     purpose: str = "entry"     # 'entry' | 'exit'
     post_only: bool = True
+    leg: str = ""
+    #: sent ONCE as an immediate-or-cancel limit (a taker order: it takes
+    #: what the book holds at ``price`` or better, the rest is cancelled at
+    #: once) instead of resting; the market then waits for its fill
+    #: (:class:`atjte.engines.single.single_engine.IocTracker`)
+    ioc: bool = False
 
 
 @dataclass
@@ -84,14 +93,16 @@ def clamp(quotes: list[Quote], pos: float, *, max_long: Optional[float],
         if size < max(min_size, EPS):
             continue
         room[q.side] -= size
-        out.append(Quote(q.key, q.side, q.price, size, q.purpose, q.post_only))
+        out.append(replace(q, size=size))
     return out, notes
 
 
 def diff(wanted: list[Quote], live: dict[str, Live], *, price_tol: float = 0.0,
-         size_tol: float = EPS) -> tuple[list[Quote], list[tuple[Live, Quote]], list[Live]]:
+         size_tol: float = EPS, price_tol_bps: float = 0.0,
+         ) -> tuple[list[Quote], list[tuple[Live, Quote]], list[Live]]:
     """``(place, amend, cancel)``. Same key, same side: amended when the
-    price moved more than ``price_tol`` or the size changed; another side:
+    price moved more than ``price_tol`` (price points) and more than
+    ``price_tol_bps`` of the resting price, or the size changed; another side:
     cancelled and placed anew. A live key not wanted is cancelled."""
     place, amend, cancel = [], [], []
     want = {}
@@ -104,7 +115,8 @@ def diff(wanted: list[Quote], live: dict[str, Live], *, price_tol: float = 0.0,
         elif q.side != lv.side:
             cancel.append(lv)
             place.append(q)
-        elif abs(q.price - lv.price) > price_tol + EPS or abs(q.size - lv.size) > size_tol:
+        elif (abs(q.price - lv.price) > max(price_tol, abs(lv.price) * price_tol_bps / 1e4) + EPS
+              or abs(q.size - lv.size) > size_tol):
             amend.append((lv, q))
     for key, q in want.items():
         if key not in live:
@@ -139,6 +151,10 @@ class DayBook:
     fills: int = 0
     halted: Optional[str] = None
     seen: list = field(default_factory=list)
+    #: MAX_DAILY_DRAWDOWN_USD: the day's high PnL (held, not a blip) and the
+    #: day's capital (quote ccy) a '1%' limit is a share of
+    peak: Optional[float] = None
+    capital: Optional[float] = None
 
     def fill(self, side: str, units: float, price: float, fee: float = 0.0) -> None:
         sign = 1.0 if side == "buy" else -1.0
@@ -155,23 +171,51 @@ class DayBook:
     def to_dict(self) -> dict:
         return {"day": self.day, "pos0": self.pos0, "mid0": self.mid0, "cash": self.cash,
                 "fees": self.fees, "notional": self.notional, "fills": self.fills,
-                "halted": self.halted}
+                "halted": self.halted, "peak": self.peak, "capital": self.capital}
 
     @classmethod
     def from_dict(cls, d: dict) -> "DayBook":
         return cls(day=str(d.get("day") or ""), pos0=float(d.get("pos0") or 0.0),
                    mid0=d.get("mid0"), cash=float(d.get("cash") or 0.0),
                    fees=float(d.get("fees") or 0.0), notional=float(d.get("notional") or 0.0),
-                   fills=int(d.get("fills") or 0), halted=d.get("halted"))
+                   fills=int(d.get("fills") or 0), halted=d.get("halted"),
+                   peak=d.get("peak"), capital=d.get("capital"))
+
+
+def day_totals(books: list[tuple[DayBook, float, Optional[float]]]) -> tuple[Optional[float], float]:
+    """``(pnl, notional)`` of several markets' risk days together, from
+    ``(book, position, mid)`` each: the PnL is None while any market's is."""
+    pnl: Optional[float] = 0.0
+    notional = 0.0
+    for book, pos, mid in books:
+        p = book.pnl(pos, mid)
+        pnl = None if (pnl is None or p is None) else pnl + p
+        notional += book.notional
+    return pnl, notional
+
+
+def drawdown_limit(setting, capital: Optional[float]) -> Optional[float]:
+    """MAX_DAILY_DRAWDOWN_USD in the quote currency: a number as it is, or
+    ``'1%'`` of the day's *capital* (None while that is unknown, or off)."""
+    if setting is None or setting == "" or setting is False:
+        return None
+    text = str(setting).strip()
+    if text.endswith("%"):
+        pct = float(text[:-1])
+        return None if not capital or pct <= 0 else capital * pct / 100.0
+    v = float(text)
+    return v if v > 0 else None
 
 
 def limit_reasons(book: DayBook, pnl: Optional[float], *, max_loss: Optional[float],
-                  max_volume: Optional[float]) -> list[str]:
-    """Why the day's limits stop new entries (empty = they do not)."""
+                  max_volume: Optional[float], volume: Optional[float] = None) -> list[str]:
+    """Why the day's limits stop new entries (empty = they do not).
+    *volume*: the traded notional to check (default the book's own)."""
     out = []
     if max_loss is not None and pnl is not None and pnl <= -abs(float(max_loss)):
         out.append(f"daily loss {pnl:,.2f} reached MAX_DAILY_LOSS_USD {max_loss:,.2f}")
-    if max_volume is not None and book.notional >= float(max_volume):
-        out.append(f"daily volume {book.notional:,.0f} reached MAX_DAILY_VOLUME_USD "
+    notional = book.notional if volume is None else volume
+    if max_volume is not None and notional >= float(max_volume):
+        out.append(f"daily volume {notional:,.0f} reached MAX_DAILY_VOLUME_USD "
                    f"{max_volume:,.0f}")
     return out

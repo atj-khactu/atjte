@@ -1,0 +1,22 @@
+[Unit]
+Description=ATJTE: gateways and bots back after a reboot (and stopped cleanly before one)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/atjte/workspace
+Environment=PYTHONUNBUFFERED=1 ATJTE_HOME=/opt/atjte/workspace
+# at boot: the gateways that were running, then the bots that were running
+ExecStart=/opt/atjte/venv/bin/python -m atjte.panel.resume resume
+# at shutdown, while the network is still up: save what runs, then stop the
+# bots and the gateways the clean way (their orders cancelled)
+ExecStop=/opt/atjte/venv/bin/python -m atjte.panel.resume shutdown
+# the processes it starts outlive it: never kill them past ExecStop
+KillMode=process
+TimeoutStartSec=300
+TimeoutStopSec=300
+
+[Install]
+WantedBy=multi-user.target

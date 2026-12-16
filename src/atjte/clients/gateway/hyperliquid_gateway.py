@@ -126,6 +126,9 @@ class HyperliquidGatewayClient(GatewayConnector):
             return gw.read("fetch_ohlcv", symbol=symbol, timeframe=timeframe,
                            since=since, limit=limit)
 
+        def fetch_order_book(symbol, limit=None, params=None):
+            return gw.read("fetch_order_book", symbol=symbol, limit=limit)
+
         def fetch_funding_history(symbol=None, since=None, limit=None, params=None):
             rows = gw.read("fetch_funding_history", symbol=symbol, since=since,
                            limit=limit, params=dict(params or {}))
@@ -133,5 +136,5 @@ class HyperliquidGatewayClient(GatewayConnector):
 
         for fn in (fetch_balance, fetch_positions, fetch_open_orders, fetch_order,
                    fetch_my_trades, fetch_closed_orders, fetch_ohlcv,
-                   fetch_funding_history):
+                   fetch_order_book, fetch_funding_history):
             setattr(x, fn.__name__, fn)

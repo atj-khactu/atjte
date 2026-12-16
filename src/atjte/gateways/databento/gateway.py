@@ -80,7 +80,12 @@ class DatabentoGateway:
     def __init__(self, upstream, *, port: int = DEFAULT_PORT, host: str = "127.0.0.1",
                  token: str = "", allowed_clients: Optional[set] = None,
                  log: Optional[Callable[[str], None]] = None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time, label: str = LABEL,
+                 source: str = "Databento") -> None:
+        #: how the logs and refusals name this gateway (the ATJ Feed gateway
+        #: serves its quotes with this same class)
+        self.label = label
+        self.source = source
         self.up = upstream
         self.host = host
         self.port = int(port)
@@ -102,21 +107,36 @@ class DatabentoGateway:
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     def start(self) -> None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.host, self.port))
-        srv.listen(16)
-        srv.settimeout(0.5)
-        self.port = srv.getsockname()[1]
-        self._srv = srv
-        threading.Thread(target=self._accept_loop, name="db-gw-accept", daemon=True).start()
-        self._log(f"{LABEL}: listening on {self.host}:{self.port}")
+        """Listen on ``host`` — and, when that is the tailnet address of a
+        gateway host, on 127.0.0.1 as well (the same port): its own
+        machine's bots keep connecting on loopback."""
+        hosts = [self.host] + (["127.0.0.1"] if self.host not in ("127.0.0.1", "localhost")
+                               else [])
+        self._srvs = []
+        for h in hosts:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                srv.bind((h, self.port))
+            except OSError:
+                srv.close()
+                for s in self._srvs:
+                    s.close()
+                raise
+            srv.listen(16)
+            srv.settimeout(0.5)
+            self.port = srv.getsockname()[1]          # port 0: the first one's, for both
+            self._srvs.append(srv)
+            threading.Thread(target=self._accept_loop, args=(srv,), name="db-gw-accept",
+                             daemon=True).start()
+        self._srv = self._srvs[0]
+        self._log(f"{self.label}: listening on {' and '.join(hosts)}, port {self.port}")
 
     def stop(self) -> None:
         self._stop.set()
-        if self._srv is not None:
+        for srv in getattr(self, "_srvs", None) or ([self._srv] if self._srv else []):
             try:
-                self._srv.close()
+                srv.close()
             except OSError:
                 pass
         with self._lock:
@@ -131,7 +151,8 @@ class DatabentoGateway:
     def session(self) -> dict:
         s = self.up.status()
         ready = bool(s.get("connected"))
-        reason = "" if ready else (s.get("last_error") or "the Databento key is not checked yet")
+        reason = "" if ready else (s.get("last_error") or s.get("not_ready")
+                                   or "the Databento key is not checked yet")
         if ready and s.get("live") and not s.get("live_ok"):
             reason = "historical OK; the live session is down"
         quotes_ok = bool(s.get("live_alive"))
@@ -155,10 +176,11 @@ class DatabentoGateway:
                 "upstream": self.up.status(), "session": self.session()}
 
     # ── connections ──────────────────────────────────────────────────────────
-    def _accept_loop(self) -> None:
+    def _accept_loop(self, srv: Optional[socket.socket] = None) -> None:
+        srv = srv or self._srv
         while not self._stop.is_set():
             try:
-                sock, _addr = self._srv.accept()
+                sock, _addr = srv.accept()
                 from atjte.net import no_delay
                 no_delay(sock)
             except (socket.timeout, TimeoutError):
@@ -204,14 +226,14 @@ class DatabentoGateway:
                     if not self.handle(client, msg):
                         return
         except (OSError, P.ProtocolError) as e:
-            self._log(f"{LABEL}: connection error: {e}")
+            self._log(f"{self.label}: connection error: {e}")
         finally:
             if client is not None:
                 with self._lock:
                     if self._clients.get(client.name) is client:
                         del self._clients[client.name]
                 self._close_sender(client)
-                self._log(f"{LABEL}: {client.name} detached ({client.reads} read(s))")
+                self._log(f"{self.label}: {client.name} detached ({client.reads} read(s))")
             try:
                 sock.close()
             except OSError:
@@ -220,7 +242,7 @@ class DatabentoGateway:
     def _hello(self, sock: socket.socket, msg: dict) -> Optional[_Client]:
         def refuse(why: str) -> None:
             self.counters["refused"] += 1
-            self._log(f"{LABEL}: refused a client: {why}")
+            self._log(f"{self.label}: refused a client: {why}")
             self._raw(sock, P.error(why))
 
         if msg.get("op") != P.HELLO:
@@ -237,8 +259,8 @@ class DatabentoGateway:
             refuse(f"client {name!r} is not on this gateway's list")
             return None
         if not msg.get("readonly"):
-            refuse("this is a DATA gateway (Databento): attach read-only — it trades "
-                   "nothing")
+            refuse(f"this is a DATA gateway ({self.source}): attach read-only — it "
+                   f"trades nothing")
             return None
         with self._lock:
             if name in self._clients:
@@ -248,7 +270,7 @@ class DatabentoGateway:
             self._clients[name] = c
             self.counters["clients"] += 1
         self._send(c, P.welcome(self.session(), client=name))
-        self._log(f"{LABEL}: {name} attached (read-only)")
+        self._log(f"{self.label}: {name} attached (read-only)")
         return c
 
     def handle(self, c: _Client, msg: dict) -> bool:
@@ -277,7 +299,7 @@ class DatabentoGateway:
                              name="db-gw-read", daemon=True).start()
             return True
         if req is not None:
-            self._send(c, P.reply_err(int(req), f"{LABEL}: {op!r} — this gateway serves data "
+            self._send(c, P.reply_err(int(req), f"{self.label}: {op!r} — this gateway serves data "
                                                 f"only", "not_supported"))
             return True
         self._send(c, P.error(f"unknown op {op!r}"))
@@ -309,12 +331,12 @@ class DatabentoGateway:
         except Exception as e:                              # noqa: BLE001
             with self._lock:
                 self._quote_errors[symbol] = f"{type(e).__name__}: {e}"[:300]
-            self._log(f"{LABEL}: quotes for {symbol} refused: {e}")
+            self._log(f"{self.label}: quotes for {symbol} refused: {e}")
             self._wake(c)                   # the session (and its error) goes out
             return
         with self._lock:
             self._quote_errors.pop(symbol, None)
-        self._log(f"{LABEL}: {c.name} streams {symbol}")
+        self._log(f"{self.label}: {c.name} streams {symbol}")
         last = getattr(self.up, "last_quote", lambda _s: None)(symbol)
         if last:
             self._queue(c, symbol, last)

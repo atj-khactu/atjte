@@ -15,6 +15,7 @@ Every reader is safe on a missing or half-written file.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -40,7 +41,7 @@ VENUE_KINDS = ("hyperliquid", "lighter", "ibkr", "exante", "ccxt", "mt5")
 MT5_SYMBOLS_NAME = "symbols.json"
 #: gateway folders under <workspace>/gateways/ (every kind atjte runs)
 GATEWAY_KINDS = ("hyperliquid", "lighter", "ibkr", "exante", "ccxt", "fix", "mt5",
-                 "ctrader", "databento", "sim")
+                 "ctrader", "databento", "sim", "atjfeed")
 #: gateway kinds whose network is a setting the bot's connector passes on
 NETWORK_KINDS = {"hyperliquid": "mainnet", "lighter": "mainnet", "ibkr": "live",
                  "exante": "live"}
@@ -81,6 +82,14 @@ class Strategy:
     live_setting: bool                # LIVE_TRADING as the file says
     #: the loopback port of the gateway its project leases (None: no gateway)
     gateway_port: Optional[int] = None
+    #: ... and its address: 127.0.0.1, or a remote gateway's Tailscale address
+    gateway_host: str = "127.0.0.1"
+    #: the other markets it trades (its type's "market_inputs" values, the
+    #: perp of a carry, say): shown beside its symbol
+    extra_symbols: tuple = ()
+    #: the name the user gave it on Main (:func:`set_display_name`); "" = its
+    #: template's label
+    display_name: str = ""
 
     @property
     def assigned(self) -> bool:
@@ -90,6 +99,12 @@ class Strategy:
 
     @property
     def label(self) -> str:
+        if self.display_name:
+            return self.display_name
+        return self.manifest.label if self.manifest else self.dir.name
+
+    @property
+    def type_label(self) -> str:
         return self.manifest.label if self.manifest else self.dir.name
 
     @property
@@ -103,7 +118,8 @@ class Strategy:
     def market(self) -> str:
         if not self.symbol:
             return "—"
-        return f"{self.symbol} · {venue_label(self.exchange)}"
+        syms = " + ".join((self.symbol,) + tuple(self.extra_symbols))
+        return f"{syms} · {venue_label(self.exchange)}"
 
 
 def venue_label(exchange_id: str) -> str:
@@ -125,6 +141,19 @@ def _gateway_port(lit: dict) -> Optional[int]:
     if not lit.get("VENUE_CLIENT") or not isinstance(port, int) or isinstance(port, bool):
         return None
     return port
+
+
+def _gateway_host(lit: dict) -> str:
+    opts = lit.get("VENUE_CLIENT_OPTIONS")
+    h = opts.get("gateway_host") if isinstance(opts, dict) else None
+    return str(h).strip() if isinstance(h, str) and h.strip() else "127.0.0.1"
+
+
+def same_host(a: str, b: str) -> bool:
+    """One gateway address: equal, or both loopback."""
+    from ..gateways.remote import is_loopback
+    a, b = str(a or "").strip(), str(b or "").strip()
+    return a == b or (is_loopback(a) and is_loopback(b))
 
 
 def strategies(ws) -> dict[str, Strategy]:
@@ -166,6 +195,14 @@ def strategies(ws) -> dict[str, Strategy]:
                 inst = installed.get(ct.name_of(ref))
                 manifest = inst.manifest if inst else None
             key = f"{proj.name}/{d.name}"
+            extra: list[str] = []
+            for name in market_inputs(manifest):
+                inp = manifest.input(name)
+                v = literals.read_literals(sf, names={name}).get(name)
+                if v is None and inp is not None and inp.has_default:
+                    v = inp.default
+                if v:
+                    extra.append(str(v))
             out[key] = Strategy(
                 key=key, project=proj.name, dir=d, project_dir=proj, type_ref=ref,
                 manifest=manifest,
@@ -174,8 +211,73 @@ def strategies(ws) -> dict[str, Strategy]:
                 account=str(lit.get("ACCOUNT") or ""),
                 unit_label=str(lit.get("UNIT_LABEL") or "units"),
                 live_setting=bool(vals.get("LIVE_TRADING")),
-                gateway_port=_gateway_port(lit))
+                gateway_port=_gateway_port(lit), gateway_host=_gateway_host(lit),
+                extra_symbols=tuple(extra),
+                display_name=display_name(proj))
     return out
+
+
+#: the panel's own notes on a project (its display name): in the project
+#: folder, so a rename, duplicate or archive carries them
+PANEL_FILE = "panel.json"
+MAX_NAME = 60
+
+
+def display_name(project_dir: Path) -> str:
+    doc = _read_json(Path(project_dir) / PANEL_FILE) or {}
+    v = doc.get("name") if isinstance(doc, dict) else None
+    return v.strip()[:MAX_NAME] if isinstance(v, str) else ""
+
+
+def set_display_name(project_dir: Path, name: str) -> None:
+    """The name Main shows for the project's strategy ("" = its template's
+    label again)."""
+    name = " ".join(str(name or "").split())[:MAX_NAME]
+    f = Path(project_dir) / PANEL_FILE
+    doc = _read_json(f) or {}
+    doc = doc if isinstance(doc, dict) else {}
+    if name:
+        doc["name"] = name
+    else:
+        doc.pop("name", None)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, f)
+
+
+_REPORTS: dict = {}
+
+
+def period_pnl(s: Strategy, now: Optional[float] = None) -> dict:
+    """Realized PnL month to date and year to date (the workspace's days),
+    over the strategy's market and every extra leg it trades."""
+    from .. import clock
+    today = clock.day_key(now)
+    month, year = today[:7], today[:4]
+    folders = [s.dir]
+    legs = s.dir / "legs"
+    if legs.is_dir():
+        folders += [d for d in sorted(legs.iterdir()) if d.is_dir()]
+    mtd = ytd = 0.0
+    seen = False
+    for folder in folders:
+        rep = _REPORTS.get(folder)
+        if rep is None:
+            rep = _REPORTS[folder] = reporting.Report(folder)
+        try:
+            rows = rep.daily_pnl().get("days") or []
+        except Exception:                                    # noqa: BLE001
+            continue
+        for r in rows:
+            d = str(r.get("date") or "")
+            net = _num(r.get("net"))
+            if not d.startswith(year) or net is None:
+                continue
+            seen = True
+            ytd += net
+            if d.startswith(month):
+                mtd += net
+    return {"mtd": mtd if seen else 0.0, "ytd": ytd if seen else 0.0}
 
 
 def heartbeat(s: Strategy) -> tuple[Optional[float], dict]:
@@ -199,8 +301,29 @@ def status(s: Strategy) -> dict:
             "live": bool(hb.get("live_trading")) if running else s.live_setting,
             "position": _num(hb.get("pos_units")),
             "day_pnl": _num(risk.get("pnl")), "day": risk.get("day"),
-            "quoting": hb.get("quoting"), "message": hb.get("message") or "",
+            **period_pnl(s),
+            # the strategy's own warnings (its state()'s "warnings": a perp
+            # near expiry, say): shown over every tab while it runs
+            "warnings": [str(w) for w in ((hb.get("custom") or {}).get("warnings") or [])
+                         if w][:3] if running else [],
+            **dict(zip(("quoting", "message"), quoting_state(hb))),
             "halted": risk.get("halted")}
+
+
+def quoting_state(hb: dict) -> tuple[Optional[bool], str]:
+    """``(quoting, message)`` from a heartbeat. The engine's ``quoting`` is
+    its gate only (feed, venue, ...): a bot CLOSE-ONLY (``CLOSE_ONLY``, a
+    daily loss or volume limit reached) still says True. Close-only with no
+    order wanted is not quoting; with one (an exit) it quotes, the reason
+    said."""
+    quoting, message = hb.get("quoting"), str(hb.get("message") or "")
+    reasons = [str(r) for r in (hb.get("close_only_reasons") or []) if r]
+    if quoting and reasons:
+        why = "; ".join(reasons)
+        if not hb.get("intended"):
+            return False, f"close-only, nothing to close ({why})"
+        return True, f"close-only, exits only ({why})"
+    return quoting, message
 
 
 def log_tail(s: Strategy, lines: int = 14) -> str:
@@ -271,7 +394,7 @@ class Setting:
 
     @property
     def editable(self) -> bool:
-        return self.kind in ("live", "input", "engine", "other", "gateway", "symbol")
+        return self.kind in ("live", "input", "engine", "other", "gateway", "symbol", "name")
 
     @property
     def missing(self) -> bool:
@@ -303,22 +426,81 @@ ENGINE_SPECS: tuple[ct.Input, ...] = (
     ct.Input("MAX_DAILY_VOLUME_USD", "number", "Daily volume limit (quote currency)",
              optional=True, has_default=True, minimum=0,
              help="The risk day's traded notional that stops entries. None = no limit."),
+    ct.Input("DAILY_VOLUME_ACTION", "choice", "Past the daily volume limit",
+             choices=("close_only", "stop"), default="close_only", has_default=True,
+             help="close_only: exits only until the next risk day; stop: every order "
+                  "pulled, no trading until the bot restarts."),
     ct.Input("BASE_INVENTORY_UNITS", "number", "Base inventory (spot, base units)",
              default=0.0, has_default=True, minimum=0,
              help="Base coin held on a spot account that is not this bot's position."),
     ct.Input("REQUOTE_MIN_MOVE", "number", "Re-quote threshold (price points)", default=0.0,
              has_default=True, minimum=0),
+    ct.Input("MAX_ORDER_ERRORS_IN_A_ROW", "number", "Stop after order errors in a row",
+             default=10, has_default=True, minimum=0, maximum=1000,
+             help="Failed order operations in a row (place, amend, IOC, market) that stop "
+                  "the bot, pulling its orders. An order the venue takes resets the count. "
+                  "0 = never."),
+    ct.Input("AMEND_NONBLOCKING", "boolean", "Amend without waiting for the reply",
+             default=False, has_default=True,
+             help="Send an amend and go on: both sides re-price at once, and a price "
+                  "that moves meanwhile goes out once the reply is in (one amend per "
+                  "order in flight)."),
+    ct.Input("RATE_LIMIT_PAUSE_S", "number", "Pause after a venue rate limit (s)",
+             default=15.0, has_default=True, minimum=0, maximum=3600,
+             help="When the venue refuses an order for its rate limit: every order is "
+                  "pulled and nothing is quoted for this long. Not counted as an order "
+                  "error. 0 = off (the refusal counts as an error)."),
+    ct.Input("RATE_COUNTER_MAX", "number", "Venue rate counter limit (points)",
+             default=0.0, has_default=True, minimum=0, maximum=10000,
+             help="The venue's order-rate counter for this pair, tracked by the bot: an "
+                  "order or amend adds 1, a cancel of a young order more. Amends and new "
+                  "orders wait while it is full; cancels always go. Kraken: Starter 60, "
+                  "Intermediate 125, Pro 180. 0 = not tracked."),
+    ct.Input("RATE_COUNTER_DECAY_PER_S", "number", "Venue rate counter drain (points/s)",
+             default=2.34, has_default=True, minimum=0.01, maximum=1000,
+             help="Kraken: Starter 1, Intermediate 2.34, Pro 3.75."),
+    ct.Input("RATE_COUNTER_RESERVE", "number", "Venue rate counter reserve (points)",
+             default=10.0, has_default=True, minimum=0, maximum=1000,
+             help="Points kept free below the limit, for the cancels that pull orders."),
     ct.Input("ORDER_OPS_PER_S", "number", "Order operations per second", default=2.0,
              has_default=True, minimum=0.1, maximum=50),
-    ct.Input("QUOTE_INTERVAL_S", "number", "Loop interval (s)", default=1.0, has_default=True,
+    ct.Input("POLL_INTERVAL_S", "number", "Poll interval (s): cancels only", default=1.0,
+             has_default=True,
              minimum=0.05, maximum=60),
     ct.Input("VENUE_TICKER_STALE_S", "number", "Ticker stale after (s)", default=30.0,
              has_default=True, minimum=1, maximum=3600),
-    ct.Input("POSITION_READ_S", "number", "Position read-back every (s)", default=30.0,
+    ct.Input("POSITION_READ_S", "number", "Position read-back every (s)", default=15.0,
              has_default=True, minimum=1, maximum=3600),
 )
 ENGINE_SECTION = "Engine settings"
+#: section names shown under another (older types' manifest categories)
+SECTION_ALIASES = {"Maximum Loss Settings": "Risk Limits"}
+#: engine settings shown in the Strategy section (beside LIVE_TRADING)
+STRATEGY_SECTION_ENGINE = ("CLOSE_ONLY",)
 _BASE_SETTINGS = Path(ct.__file__).resolve().parent / "engines" / "single" / "base_settings.py"
+
+
+def hidden_engine_settings(m) -> frozenset:
+    """The engine settings a strategy type leaves off its form: its
+    manifest's ``hide_engine_settings`` (names of :data:`ENGINE_SPECS`)."""
+    raw = getattr(m, "raw", None) or {}
+    names = raw.get("hide_engine_settings") if isinstance(raw, dict) else None
+    if not isinstance(names, list):
+        return frozenset()
+    return frozenset(str(n) for n in names) & {sp.name for sp in ENGINE_SPECS}
+
+
+def engine_setting_sections(m) -> dict:
+    """Engine settings a strategy type shows in one of its own sections
+    rather than under Engine settings: its manifest's
+    ``engine_settings_sections`` (``{name of ENGINE_SPECS: section}``)."""
+    raw = getattr(m, "raw", None) or {}
+    where = raw.get("engine_settings_sections") if isinstance(raw, dict) else None
+    if not isinstance(where, dict):
+        return {}
+    names = {sp.name for sp in ENGINE_SPECS}
+    return {str(k): SECTION_ALIASES.get(str(v), str(v)) for k, v in where.items()
+            if str(k) in names and isinstance(v, str) and v.strip()}
 
 
 def engine_defaults() -> dict:
@@ -339,6 +521,95 @@ def resolved(s: Strategy) -> dict:
                 out[inp.name] = inp.default
     out.update(own)
     return out
+
+
+def market_inputs(m) -> tuple[str, ...]:
+    """The type's inputs that name another market it trades (manifest
+    ``market_inputs``): shown in the Market section under its symbol, and
+    beside the symbol in the strategies list."""
+    if m is None:
+        return ()
+    raw = (getattr(m, "raw", None) or {}).get("market_inputs") or []
+    return tuple(n for n in raw if isinstance(n, str) and m.input(n) is not None)
+
+
+def market_input_choices(ws, s: Strategy, name: str) -> Optional[list[str]]:
+    """The markets the project's gateway lists for the market input *name*:
+    of the kinds its manifest entry gives (``"market_kind": "swap"`` or a
+    list, e.g. ``["swap", "future"]``; any kind without one). None when the
+    gateway lists none (its symbol is then typed)."""
+    from .importer import _kind_of, project_gateway
+    g = project_gateway(ws, s.project_dir)
+    rows = g.markets() if g is not None else None
+    if rows is None:
+        return None
+    spec = next((i for i in (s.manifest.raw.get("inputs") or [])
+                 if isinstance(i, dict) and i.get("name") == name), {})
+    kinds = spec.get("market_kind")
+    kinds = {kinds} if isinstance(kinds, str) else set(kinds or [])
+    kinds.discard("auto")
+    return sorted({str(r["symbol"]) for r in rows
+                   if not kinds or _kind_of(r) in kinds or not _kind_of(r)})
+
+
+def symbol_name(m) -> str:
+    """What the Market section calls the strategy's symbol (manifest
+    ``symbol_name``, e.g. SPOT_SYMBOL beside a PERP_SYMBOL): SYMBOL."""
+    v = (getattr(m, "raw", None) or {}).get("symbol_name") if m is not None else None
+    return v if isinstance(v, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*", v) else "SYMBOL"
+
+
+#: a strategy type's own documentation, in its folder (Markdown): the Docs tab
+DOCS_FILE = "DOCS.md"
+
+
+def _md_cell(v: Any) -> str:
+    return str(v).replace("|", "\\|").replace("\n", " ")
+
+
+def strategy_docs(s: Strategy, ws=None) -> str:
+    """The Docs tab (Markdown): the type's DOCS.md (else its description),
+    then every input setting — its name, label, THIS strategy's value and
+    what it does (the manifest's help)."""
+    m = s.manifest
+    out = []
+    text = ""
+    if m is not None:
+        try:
+            f = ct.type_dir(m.name, ws) / DOCS_FILE
+            text = f.read_text(encoding="utf-8") if f.is_file() else ""
+        except (OSError, ValueError):
+            text = ""
+    if text.strip():
+        out.append(text.rstrip())
+    else:
+        out.append(f"# {m.label if m else s.label}")
+        out.append((m.description if m and m.description else
+                    "No documentation ships with this strategy type."))
+    if m is None or not m.inputs:
+        return "\n\n".join(out) + "\n"
+    own = literals.read_literals(s.settings_file)
+    out.append("## Settings: this strategy's values")
+    out.append("The value is the one in this strategy's settings file; *default* marks an "
+               "input it does not set. Change them on the Settings tab.")
+    by_cat: dict[str, list] = {}
+    for inp in m.inputs:
+        by_cat.setdefault(inp.category or "Settings", []).append(inp)
+    for cat, inps in by_cat.items():
+        rows = ["| Setting | Value | What it does |", "|---|---|---|"]
+        for inp in inps:
+            if inp.name in own:
+                val = repr(own[inp.name])
+            elif inp.has_default:
+                val = f"{inp.default!r} *(default)*"
+            else:
+                val = "*not set*"
+            name = f"**{inp.name}**" + ("" if inp.exposed else " *(not on the form)*")
+            what = (inp.text_label + (": " + inp.help if inp.help else "")
+                    + (" Required." if inp.required else ""))
+            rows.append(f"| {_md_cell(name)} | {_md_cell(val)} | {_md_cell(what)} |")
+        out.append(f"### {cat}\n\n" + "\n".join(rows))
+    return "\n\n".join(out) + "\n"
 
 
 def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
@@ -364,11 +635,18 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
                                             help="the gateway the bot trades through"),
                               source="project"))
         sym = str(proj.get("SYMBOL_VENUE") or "") or None
-        market.append(Setting("SYMBOL", sym, False, "Symbol", kind="symbol",
-                              spec=ct.Input("SYMBOL", "text", label="Symbol", optional=True,
+        sname = symbol_name(s.manifest)
+        market.append(Setting(sname, sym, False, "Symbol", kind="symbol",
+                              spec=ct.Input(sname, "text", label="Symbol", optional=True,
                                             help="the market the bot trades"),
                               source="project", options=symbol_choices(ws, s.project_dir)))
         shown_identity = tuple(n for n in IDENTITY if n != "SYMBOL_VENUE")
+    moved = market_inputs(s.manifest)
+    for name in moved:                    # the type's other markets, under the symbol
+        st = _input_setting(s.manifest.input(name), own)
+        if ws is not None:
+            st.options = {"markets": market_input_choices(ws, s, name)}
+        market.append(st)
     market += [Setting(n, proj[n], False, kind="identity", source="project")
                for n in shown_identity if n in proj]
     if proj.get("SAVED_STRATEGY"):
@@ -382,9 +660,15 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
         if opts.get("network"):
             market.append(Setting("network", opts.get("network"), False,
                                   kind="identity", source="project"))
-    out.append(("Market", market))
     seen = set(IDENTITY) | {"STRATEGY_TYPE"}
     head = []
+    # the name Main shows (the panel's, not the bot's: panel.json)
+    head.append(Setting("NAME", s.label, not s.display_name, "Name", kind="name",
+                        spec=ct.Input("NAME", "text", label="Name", optional=True,
+                                      help="the name shown on Main; empty: the "
+                                           "template's label"),
+                        source="project" if s.display_name else "default"))
+    seen.add("NAME")
     if "STRATEGY_TYPE" in own:
         head.append(Setting("STRATEGY_TYPE", own["STRATEGY_TYPE"], False, kind="type"))
     live_src = "file" if "LIVE_TRADING" in own else "project" if "LIVE_TRADING" in proj \
@@ -395,27 +679,31 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
                         spec=ct.Input("LIVE_TRADING", "boolean", default=False,
                                       has_default=True), source=live_src))
     seen.add("LIVE_TRADING")
-    if head:
-        out.append(("Strategy", head))
+    # ONE section on top: the strategy (name, type, live, close-only), then
+    # its market — appended last, below what the engine adds to it
+    out.append(("Strategy", head))
+    groups: dict[str, list[Setting]] = {}
     if s.manifest is not None:
-        groups: dict[str, list[Setting]] = {}
         for inp in s.manifest.inputs:
-            cat = inp.category or "Inputs"
-            if inp.name in own:
-                st = Setting(inp.name, own[inp.name], False, inp.label, inp.required,
-                             kind="input", spec=inp)
-            else:
-                st = Setting(inp.name, inp.default if inp.has_default else None, True,
-                             inp.label, inp.required, kind="input", spec=inp,
-                             source="default")
-            groups.setdefault(cat, []).append(st)
+            if not inp.exposed:              # the type fixes it: not on the form
+                seen.add(inp.name)
+                continue
+            if inp.name in moved:            # shown in the Market section
+                seen.add(inp.name)
+                continue
+            cat = SECTION_ALIASES.get(inp.category, inp.category) or "Inputs"
+            groups.setdefault(cat, []).append(_input_setting(inp, own))
             seen.add(inp.name)
         out.extend(groups.items())
-    # the engine's own limits the type does not already declare as inputs
+    # the engine's own limits the type does not already declare as inputs,
+    # less those it hides (manifest "hide_engine_settings": they keep the
+    # engine's default; one the file sets shows under the file's other settings)
     base = engine_defaults()
+    hidden = hidden_engine_settings(s.manifest)
+    placed = engine_setting_sections(s.manifest)
     engine = []
     for spec in ENGINE_SPECS:
-        if spec.name in seen:
+        if spec.name in seen or spec.name in hidden:
             continue
         if spec.name in own:
             v, src = own[spec.name], "file"
@@ -423,9 +711,16 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
             v, src = proj[spec.name], "project"
         else:
             v, src = base.get(spec.name, spec.default), "default"
-        engine.append(Setting(spec.name, v, src != "file", spec.label, kind="engine",
-                              spec=spec, source=src))
+        st = Setting(spec.name, v, src != "file", spec.label, kind="engine", spec=spec,
+                     source=src)
+        if spec.name in STRATEGY_SECTION_ENGINE and head:
+            head.append(st)               # the "Strategy" section (the list is in out)
+        elif placed.get(spec.name) in groups:
+            groups[placed[spec.name]].append(st)   # one of the type's sections (in out)
+        else:
+            engine.append(st)
         seen.add(spec.name)
+    head.extend(market)
     if engine:
         out.append((ENGINE_SECTION, engine))
     rest = [Setting(n, v, False, kind="secret" if SECRET.search(n) else "other")
@@ -433,6 +728,14 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
     if rest:
         out.append(("Other settings in the file", rest))
     return out
+
+
+def _input_setting(inp, own: dict) -> Setting:
+    if inp.name in own:
+        return Setting(inp.name, own[inp.name], False, inp.label, inp.required,
+                       kind="input", spec=inp)
+    return Setting(inp.name, inp.default if inp.has_default else None, True,
+                   inp.label, inp.required, kind="input", spec=inp, source="default")
 
 
 # ── gateways ─────────────────────────────────────────────────────────────────
@@ -450,6 +753,33 @@ class Gateway:
     @property
     def running(self) -> bool:
         return self.state_age_s is not None and self.state_age_s < GATEWAY_FRESH_S
+
+    @property
+    def remote(self) -> Optional[dict]:
+        """A REMOTE gateway's ``{host, status_port, source, error}`` (it runs
+        on a gateway host: :mod:`atjte.panel.remote_mirror`), else None."""
+        r = self.config.get("_remote")
+        return r if isinstance(r, dict) else None
+
+    @property
+    def host(self) -> str:
+        """The address its clients connect to: a remote gateway's Tailscale
+        address, a local one's own (127.0.0.1 unless it listens on the
+        tailnet)."""
+        if self.remote is not None:
+            return str(self.remote["host"])
+        h = self.state.get("listen_host") if self.running else None
+        if h:
+            return str(h)
+        v = str(self.config.get("listen_host") or "127.0.0.1")
+        if v == "tailscale":
+            from ..gateways.remote import tailscale_ipv4
+            return tailscale_ipv4() or "127.0.0.1"
+        return v
+
+    def serves(self, host: str, port: Optional[int]) -> bool:
+        """Is it the gateway at *host*:*port*?"""
+        return port is not None and self.port == port and same_host(self.host, host)
 
     @property
     def exchange(self) -> str:
@@ -542,6 +872,30 @@ def gateways(ws) -> list[Gateway]:
                         _read_json(d / ACCOUNTS_NAME),
                         "" if cfg is not None else "gateway.json does not parse")
             out.append(g)
+    out += remote_gateways(ws)
+    return out
+
+
+def remote_gateways(ws) -> list[Gateway]:
+    """The workspace's REMOTE gateways, from their mirrored folders
+    (:mod:`atjte.panel.remote_mirror`, whose poller this starts)."""
+    from ..gateways import remote
+    from . import remote_mirror
+    entries = remote.entries(ws)
+    if not entries:
+        return []
+    remote_mirror.ensure(ws)
+    out = []
+    for r in entries:
+        cfg = {**(_read_json(r.dir / remote_mirror.CONFIG) or {}),
+               "name": r.name, "listen_port": r.port, "listen_host": r.host,
+               "_remote": {"host": r.host, "status_port": r.status_port, "source": r.source,
+                           "error": remote_mirror.error_of(r.dir)}}
+        st = _read_json(r.dir / GATEWAY_STATE) or {}
+        t = st.get("t")
+        age = (time.time() - float(t)) if isinstance(t, (int, float)) else None
+        out.append(Gateway(r.kind, r.name, r.dir, cfg, age, st,
+                           _read_json(r.dir / ACCOUNTS_NAME)))
     return out
 
 
@@ -553,10 +907,39 @@ def strategy_gateways(strats: dict, gws: list[Gateway]) -> dict[str, str]:
         port = s.gateway_port
         if port is None or not s.exchange:
             continue
-        g = next((g for g in for_venue(gws, s.exchange) if g.port == port), None)
+        g = next((g for g in for_venue(gws, s.exchange) if g.serves(s.gateway_host, port)),
+                 None)
         if g is not None:
             out[key] = g.name
     return out
+
+
+def nav_today(s: Strategy, g: Optional[Gateway], now: Optional[float] = None) -> Optional[dict]:
+    """The strategy's ACCOUNT's NAV change today, net of transfers, as its
+    gateway publishes it (``nav_day``, :mod:`atjte.gateways.nav_day`):
+    ``{"pnl", "currency", "since", "midnight"}``, or None where the gateway
+    keeps none, or it is another day's (in the timezone the gateway keeps
+    its day in, UTC when it names none)."""
+    doc = (g.accounts_doc if g is not None else None) or {}
+    name = s.account or "main"
+    acc = next((a for a in doc.get("accounts") or [] if (a.get("account") or "main") == name),
+               None)
+    d = (acc or {}).get("nav_day")
+    if not isinstance(d, dict) or _num(d.get("pnl")) is None:
+        return None
+    now = time.time() if now is None else now
+    today = time.strftime("%Y-%m-%d", time.gmtime(now))
+    if d.get("tz"):
+        try:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            today = datetime.fromtimestamp(now, ZoneInfo(str(d["tz"]))).strftime("%Y-%m-%d")
+        except Exception:                                    # noqa: BLE001
+            pass
+    if d.get("day") != today:
+        return None
+    return {"pnl": _num(d["pnl"]), "currency": str(d.get("currency") or "USD"),
+            "since": _num(d.get("since")), "midnight": bool(d.get("midnight"))}
 
 
 def for_venue(gws: list[Gateway], exchange_id: str) -> list[Gateway]:
@@ -568,22 +951,78 @@ def for_venue(gws: list[Gateway], exchange_id: str) -> list[Gateway]:
             and (g.kind != "ccxt" or g.exchange == ex)]
 
 
-def account_rows(gws: list[Gateway]) -> list[dict]:
+def spot_marks(strats: dict, status: dict, strategy_gateway: dict) -> dict:
+    """Per gateway name: ``{coin: (mid, quote)}`` from its running bots'
+    heartbeats (a spot account's coins valued at the market its bot trades)."""
+    out: dict = {}
+    for key, s in strats.items():
+        gname = strategy_gateway.get(key)
+        hb = ((status.get(key) or {}).get("hb") or {}) if (status.get(key) or {}).get("running") else {}
+        v = hb.get("venue") or {}
+        bid, ask = _num(v.get("bid")), _num(v.get("ask"))
+        sym = str(s.symbol or "")
+        if not gname or not bid or not ask or "/" not in sym:
+            continue
+        base, quote = sym.split(":")[0].split("/", 1)
+        out.setdefault(gname, {})[base.upper()] = ((bid + ask) / 2.0, quote.upper())
+    return out
+
+
+def _same_money(a: str, b: str) -> bool:
+    a, b = a.upper(), b.upper()
+    return a == b or (a in USD_LIKE and b in USD_LIKE)
+
+
+def spot_value(balances: list, ccy: str, marks: dict) -> dict:
+    """A spot account's balances in *ccy*: ``{"equity", "in_orders",
+    "unpriced": [coins held with no price]}`` (USD stable coins 1:1, other
+    coins at a mark of a bot on this account)."""
+    eq = held = 0.0
+    unpriced = []
+    for b in balances or []:
+        cur = str(b.get("currency") or "").upper()
+        total, used = _num(b.get("total")) or 0.0, _num(b.get("used")) or 0.0
+        if not cur or total <= 0:
+            continue
+        if _same_money(cur, ccy):
+            px = 1.0
+        elif cur in marks and _same_money(marks[cur][1], ccy):
+            px = marks[cur][0]
+        else:
+            unpriced.append(cur)
+            continue
+        eq += total * px
+        held += used * px
+    return {"equity": eq, "in_orders": held, "unpriced": unpriced}
+
+
+def account_rows(gws: list[Gateway], marks: Optional[dict] = None) -> list[dict]:
     """One row per (gateway, account) a gateway publishes, then a TOTAL per
     currency (the USD stable coins counted as USD). A stopped gateway removes
-    its file, so a row is always a running gateway's."""
+    its file, so a row is always a running gateway's. A SPOT account (no
+    equity from the venue, no positions) is valued from its balances
+    (:func:`spot_value`, *marks* from :func:`spot_marks`)."""
     rows = []
     for g in gws:
         doc = g.accounts_doc or {}
         for a in doc.get("accounts") or []:
             bal = a.get("balances") or []
-            ccy = str((bal[0] or {}).get("currency") or "") if bal else ""
             margin = a.get("margin") or {}
+            # the currency the figures are in: the venue's equity's, else the
+            # margin row's, else the first balance's
+            ccy = str(a.get("equity_ccy") or margin.get("currency")
+                      or ((bal[0] or {}).get("currency") if bal else "") or "")
             summ = a.get("summary") or {}
+            equity = _num(a.get("equity"))
+            spot = (equity is None and bool(bal) and not (a.get("positions") or [])
+                    and not summ.get("positions"))
+            sv = spot_value(bal, ccy, (marks or {}).get(g.name) or {}) if spot else None
             rows.append({"name": f"{g.name} · {a.get('account') or '—'}", "ccy": ccy,
                          "key": f"{g.name}/{a.get('account') or ''}", "gateway": g.name,
                          "kind": g.kind, "t": _num(doc.get("t")), "raw": a,
-                         "equity": _num(a.get("equity")),
+                         "equity": sv["equity"] if sv else equity,
+                         "spot": spot, "in_orders": sv["in_orders"] if sv else None,
+                         "unpriced": sv["unpriced"] if sv else [],
                          "used": _num(margin.get("used")), "free": _num(margin.get("free")),
                          "upnl": _num(summ.get("upnl")),
                          "positions": summ.get("positions"), "orders": summ.get("orders"),
@@ -598,7 +1037,8 @@ def account_rows(gws: list[Gateway]) -> list[dict]:
         eq = [r["equity"] for r in rs if r["equity"] is not None]
         up = [r["upnl"] for r in rs if r["upnl"] is not None]
         totals.append({"name": f"TOTAL {ccy}", "total": True, "ccy": ccy,
-                       "equity": sum(eq) if eq else None, "upnl": sum(up) if up else None})
+                       "equity": sum(eq) if eq else None, "upnl": sum(up) if up else None,
+                       "unpriced": sorted({c for r in rs for c in (r.get("unpriced") or [])})})
     return rows + totals
 
 

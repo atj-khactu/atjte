@@ -1,0 +1,11 @@
+[Unit]
+Description=ATJTE: note which gateways and bots run (for a crash or power cut)
+# never before the boot resume has run: it would note them all as stopped
+Requisite=atjte-resume.service
+After=atjte-resume.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/atjte/workspace
+Environment=ATJTE_HOME=/opt/atjte/workspace
+ExecStart=/opt/atjte/venv/bin/python -m atjte.panel.resume snapshot

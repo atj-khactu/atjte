@@ -30,6 +30,11 @@ from atjte.gateways.mt5.gateway import DEFAULT_PORT
 TOKEN_NAME = "mt5_gateway_token"
 
 
+def _token_for(host: str, port, name: str) -> str:
+    from atjte.gateways.remote import token_for
+    return token_for(host, int(port or 0), name)
+
+
 def gateway_token_from_env(name: str = TOKEN_NAME) -> str:
     """The gateway's loopback token (``mt5_gateway_token`` unless ``name``
     says otherwise) from the workspace's env/.env, by name."""
@@ -107,7 +112,9 @@ class MT5GatewayClient:
         self.wire = wire or _Wire(client_name or f"magic_{magic}", self.magic,
                                   on_tick=self._tick_in, host=gateway_host,
                                   port=int(gateway_port or self.DEFAULT_GATEWAY_PORT),
-                                  token=gateway_token or gateway_token_from_env(self.TOKEN_NAME),
+                                  token=gateway_token or _token_for(
+                                      gateway_host, gateway_port or self.DEFAULT_GATEWAY_PORT,
+                                      self.TOKEN_NAME),
                                   dms_s=float(dms_s), log=self._log,
                                   request_timeout_s=float(request_timeout_s),
                                   readonly=readonly)

@@ -1,0 +1,425 @@
+{
+  "format": "atjte-strategy-type",
+  "version": 1,
+  "name": "cme_maker",
+  "label": "CME maker",
+  "description": "The live OKX USDC/EUR market maker's logic on the Single-Exchange engine, priced off a CME future (Databento) re-anchored to the ATJ Feed: the reference is CME's mid plus the median of (feed − CME) over a rolling window, ∓ the feed's half spread. The spread (venue mid − reference, price points) is sampled once a second; entries rest at its 60-min mean ∓ σ (a ladder of the cap, the zero rule), exits at the mean, one buy and one sell, as limits that may take. Caps are the account's 50/50 split. Quotes only in the sessions. No hedge leg.",
+  "base": "single_exchange",
+  "entry": "cme_maker.py",
+  "class": "CmeMakerBot",
+  "panel": {
+    "holdings": "assets",
+    "book_sizes": "k",
+    "even_charts": true,
+    "band": "bollinger"
+  },
+  "hide_engine_settings": [
+    "REQUOTE_MIN_MOVE"
+  ],
+  "engine_settings_sections": {
+    "MAX_DAILY_VOLUME_USD": "Risk Limits",
+    "DAILY_VOLUME_ACTION": "Risk Limits",
+    "MAX_ORDER_ERRORS_IN_A_ROW": "Risk Limits",
+    "RATE_LIMIT_PAUSE_S": "Risk Limits",
+    "RATE_COUNTER_MAX": "Risk Limits",
+    "RATE_COUNTER_DECAY_PER_S": "Risk Limits",
+    "RATE_COUNTER_RESERVE": "Risk Limits",
+    "ORDER_OPS_PER_S": "Order specifications",
+    "AMEND_NONBLOCKING": "Order specifications",
+    "MAX_SHORT_UNITS": "Exposure Settings"
+  },
+  "legs": {
+    "venue": {
+      "exchange": "okx",
+      "symbol": "USDC/EUR",
+      "market_kind": "spot",
+      "unit_label": "USDC"
+    }
+  },
+  "inputs": [
+    {
+      "name": "REF_GATEWAY_HOST",
+      "label": "Databento gateway address",
+      "type": "text",
+      "default": "127.0.0.1",
+      "category": "CME Settings",
+      "help": "127.0.0.1 for a Databento gateway on this machine, or the Tailscale address (100.x) of a gateway host that runs it; a remote gateway's token comes from the workspace's remote-gateway registry (atjte remote-gateway add)."
+    },
+    {
+      "name": "REF_GATEWAY_PORT",
+      "label": "Databento gateway port",
+      "type": "integer",
+      "default": 5670,
+      "min": 1024,
+      "max": 65535,
+      "category": "CME Settings",
+      "help": "The listen port of the Databento gateway that streams the future (its token is db_gateway_token in the workspace's env/.env)."
+    },
+    {
+      "name": "REF_SYMBOL",
+      "label": "CME future",
+      "type": "text",
+      "default": "6EH7",
+      "category": "CME Settings",
+      "help": "The raw CME symbol, priced in USD per unit of the feed's base: 6EH7 = Euro FX, March 2027. Roll it before expiry (the offset is measured again)."
+    },
+    {
+      "name": "REF_STALE_S",
+      "label": "CME quote stale after (s)",
+      "type": "number",
+      "default": 30.0,
+      "min": 1,
+      "category": "CME Settings",
+      "help": "Every order is pulled while the future's bid/ask has not changed for this long: CME's daily break (22:00–23:00 UTC), the weekend, or a dead gateway."
+    },
+    {
+      "name": "FEED_GATEWAY_HOST",
+      "label": "ATJ Feed gateway address",
+      "type": "text",
+      "default": "127.0.0.1",
+      "category": "Feed Settings",
+      "help": "127.0.0.1 for an ATJ Feed gateway on this machine, or the Tailscale address (100.x) of a gateway host that runs it; a remote gateway's token comes from the workspace's remote-gateway registry."
+    },
+    {
+      "name": "FEED_GATEWAY_PORT",
+      "label": "ATJ Feed gateway port",
+      "type": "integer",
+      "default": 5680,
+      "min": 1024,
+      "max": 65535,
+      "category": "Feed Settings",
+      "help": "The listen port of the ATJ Feed gateway whose spot fair value the CME price is measured against (its bases must include EUR)."
+    },
+    {
+      "name": "FEED_SYMBOL",
+      "label": "Spot fair value symbol",
+      "type": "text",
+      "default": "EUR/USDC",
+      "category": "Feed Settings",
+      "help": "The feed's symbol the future is matched to: EUR/USDC (the euro aggregate in USDC), EUR/USD or EUR/USDT. Use the dollar the venue market trades against."
+    },
+    {
+      "name": "FEED_MAX_AGE_S",
+      "label": "Spot fair value stale after (s)",
+      "type": "number",
+      "default": 2.0,
+      "min": 0.2,
+      "category": "Feed Settings",
+      "help": "A feed quote older than this is not sampled (the feed sends at least one a second). The CME price keeps quoting on the offset already measured."
+    },
+    {
+      "name": "OFFSET_WINDOW_S",
+      "label": "Offset window (s)",
+      "type": "number",
+      "default": 300.0,
+      "min": 5,
+      "category": "Offset Settings",
+      "help": "The offset (the median of ATJ Feed mid - CME mid, in the venue's terms) is taken over this window, one sample a second."
+    },
+    {
+      "name": "OFFSET_MIN_S",
+      "label": "Offset warm-up (s)",
+      "type": "number",
+      "default": 60.0,
+      "min": 0,
+      "category": "Offset Settings",
+      "help": "Nothing is quoted until the samples span this long. Samples saved within the window are reloaded at a restart."
+    },
+    {
+      "name": "MAX_BASIS_BPS",
+      "label": "Max CME vs spot gap (bps)",
+      "type": "number",
+      "default": 10.0,
+      "min": 0.5,
+      "category": "Offset Settings",
+      "help": "Every order is pulled while the CME-implied fair value is further than this from the live spot fair value: a jump the offset has not caught up with, or a feed gone wrong."
+    },
+    {
+      "name": "QUOTE_INVERTED",
+      "label": "Venue market inverted",
+      "type": "choice",
+      "choices": [
+        "auto",
+        "yes",
+        "no"
+      ],
+      "default": "auto",
+      "category": "Offset Settings",
+      "help": "yes: the venue market is the feed's pair the other way round (USDC/EUR against EUR/USDC), priced at 1 / the fair value. auto: yes when the venue market's quote currency is the feed symbol's base."
+    },
+    {
+      "name": "BB_PERIOD_MIN",
+      "label": "Band window (min)",
+      "type": "number",
+      "default": 60.0,
+      "min": 1,
+      "category": "Signal Settings",
+      "help": "The band's window: the mean and population σ of this many minutes of 1 s spread samples (1-min closes until a full window of them exists)."
+    },
+    {
+      "name": "BB_STD_MULT",
+      "label": "Entry band (σ)",
+      "type": "number",
+      "default": 1.0,
+      "required": true,
+      "min": 0,
+      "category": "Signal Settings",
+      "help": "Entries rest at the mean - / + this many σ of the spread (a buy below, a sell above)."
+    },
+    {
+      "name": "MAX_FAIR_GAP_BPS",
+      "label": "Max gap to the venue's mid (bps)",
+      "type": "number",
+      "default": 25.0,
+      "min": 1,
+      "category": "Signal Settings",
+      "help": "Every order is pulled while the fair value is further than this from the venue's own mid: a reference or a venue gone wrong."
+    },
+    {
+      "name": "BB_EXIT_STD_MULT",
+      "label": "Exit band (σ)",
+      "type": "number",
+      "default": 0.0,
+      "category": "Signal Settings",
+      "help": "Exits rest at the mean + / - this many σ (0 = at the mean).",
+      "min": 0
+    },
+    {
+      "name": "BB_MIN_STD",
+      "label": "σ floor (price)",
+      "type": "number",
+      "default": 5e-05,
+      "category": "Signal Settings",
+      "help": "σ never under this (price points): a quiet window's bands sit at least this far from the mean.",
+      "min": 0
+    },
+    {
+      "name": "BB_SHORT",
+      "label": "Short side",
+      "type": "boolean",
+      "default": true,
+      "category": "Signal Settings",
+      "help": "Also sell below the 50/50 inventory (spot: selling base held) and buy it back."
+    },
+    {
+      "name": "BB_ZERO_RULE",
+      "label": "Zero rule",
+      "type": "boolean",
+      "default": true,
+      "category": "Signal Settings",
+      "help": "A buy entry only while its level is below zero, a sell entry only above (widened by the zero band)."
+    },
+    {
+      "name": "BB_ZERO_BAND",
+      "label": "Zero band (price)",
+      "type": "number",
+      "default": 0.0003,
+      "category": "Signal Settings",
+      "help": "Within this distance of zero both sides may enter (price points).",
+      "min": 0
+    },
+    {
+      "name": "BB_EXIT_ZERO_LIMIT",
+      "label": "Exit limit (price)",
+      "type": "number",
+      "default": 0.001,
+      "category": "Signal Settings",
+      "help": "A sell exit never below - this, a buy exit never above + this (quoted at the limit instead). Empty = off.",
+      "min": 0
+    },
+    {
+      "name": "REQUOTE_MIN_MOVE_BPS",
+      "label": "Re-quote threshold (bps)",
+      "type": "number",
+      "default": 0.0,
+      "min": 0,
+      "category": "Order specifications",
+      "help": "An order is amended only once its wanted price moved this many bps of its price."
+    },
+    {
+      "name": "BASE_INVENTORY_UNITS",
+      "label": "Base amount (base units)",
+      "type": "number",
+      "default": 0.0,
+      "min": 0,
+      "category": "Exposure Settings",
+      "help": "Coin held that is not the bot's exposure: the position is the balance minus this, and the caps, the skew and the PnL use that position."
+    },
+    {
+      "name": "ORDER_SIZE_UNITS",
+      "label": "Order size (base units)",
+      "type": "number",
+      "default": 25000.0,
+      "required": true,
+      "min": 0,
+      "size": true,
+      "category": "Exposure Settings"
+    },
+    {
+      "name": "MAX_POSITION_UNITS",
+      "label": "Max long (base units)",
+      "type": "number",
+      "default": 5000.0,
+      "required": true,
+      "min": 0,
+      "size": true,
+      "category": "Exposure Settings",
+      "help": "Both sides' cap when Allocation is empty."
+    },
+    {
+      "name": "MAX_DAILY_LOSS_USD",
+      "label": "Daily loss limit (quote currency)",
+      "type": "number",
+      "default": 100.0,
+      "min": 0,
+      "category": "Risk Limits",
+      "optional": true,
+      "help": "Stops entries (close-only) at this loss on the risk day. Empty = off: the trailing daily loss (MAX_DAILY_DRAWDOWN_USD) is the day's loss limit then."
+    },
+    {
+      "name": "ALLOW_TAKER_ENTRY",
+      "label": "Entries may take",
+      "type": "boolean",
+      "default": true,
+      "category": "Order specifications",
+      "help": "On: an entry is a plain limit at its level that takes when the market is through it. Off: post-only, inside the book."
+    },
+    {
+      "name": "ALLOW_TAKER_EXIT",
+      "label": "Exits may take",
+      "type": "boolean",
+      "default": true,
+      "category": "Order specifications",
+      "help": "On: an exit is a plain limit at its level that takes when the market is through it. Off: post-only, inside the book."
+    },
+    {
+      "name": "MIN_ORDER_UNITS",
+      "label": "Min order (base units)",
+      "type": "number",
+      "default": 100.0,
+      "category": "Order specifications",
+      "help": "No order under this (an exit closing the whole position still goes).",
+      "min": 0
+    },
+    {
+      "name": "SPOT_FUNDS_SAFETY",
+      "label": "Funds safety factor",
+      "type": "number",
+      "default": 1.05,
+      "category": "Order specifications",
+      "help": "A buy is sized to the free quote / (price × this), a sell to the free base.",
+      "min": 1
+    },
+    {
+      "name": "ALLOCATION_PCT",
+      "label": "Allocation (%)",
+      "type": "number",
+      "default": 100.0,
+      "category": "Exposure Settings",
+      "help": "Each side's cap = this % of the day's 50/50 split (short: the base inventory, long: the rest). Empty = Max long on both sides.",
+      "min": 0
+    },
+    {
+      "name": "SESSION_TZ",
+      "label": "Session timezone",
+      "type": "text",
+      "default": "America/New_York",
+      "category": "Sessions",
+      "help": "IANA timezone the session hours are read in."
+    },
+    {
+      "name": "SESSION_MON",
+      "label": "Session Mon",
+      "type": "text",
+      "default": "00:00-16:55, 17:05-24:00",
+      "category": "Sessions",
+      "help": "'HH:MM-HH:MM, ...' (24:00 allowed as an end), 'closed', or empty = all day."
+    },
+    {
+      "name": "SESSION_TUE",
+      "label": "Session Tue",
+      "type": "text",
+      "default": "00:00-16:55, 17:05-24:00",
+      "category": "Sessions",
+      "help": "'HH:MM-HH:MM, ...' (24:00 allowed as an end), 'closed', or empty = all day."
+    },
+    {
+      "name": "SESSION_WED",
+      "label": "Session Wed",
+      "type": "text",
+      "default": "00:00-16:55, 17:05-24:00",
+      "category": "Sessions",
+      "help": "'HH:MM-HH:MM, ...' (24:00 allowed as an end), 'closed', or empty = all day."
+    },
+    {
+      "name": "SESSION_THU",
+      "label": "Session Thu",
+      "type": "text",
+      "default": "00:00-16:55, 17:05-24:00",
+      "category": "Sessions",
+      "help": "'HH:MM-HH:MM, ...' (24:00 allowed as an end), 'closed', or empty = all day."
+    },
+    {
+      "name": "SESSION_FRI",
+      "label": "Session Fri",
+      "type": "text",
+      "default": "00:00-16:55",
+      "category": "Sessions",
+      "help": "'HH:MM-HH:MM, ...' (24:00 allowed as an end), 'closed', or empty = all day."
+    },
+    {
+      "name": "SESSION_SAT",
+      "label": "Session Sat",
+      "type": "text",
+      "default": "closed",
+      "category": "Sessions",
+      "help": "'HH:MM-HH:MM, ...' (24:00 allowed as an end), 'closed', or empty = all day."
+    },
+    {
+      "name": "SESSION_SUN",
+      "label": "Session Sun",
+      "type": "text",
+      "default": "17:05-24:00",
+      "category": "Sessions",
+      "help": "'HH:MM-HH:MM, ...' (24:00 allowed as an end), 'closed', or empty = all day."
+    },
+    {
+      "name": "SESSION_REOPEN_BLACKOUT_MIN",
+      "label": "Reopen blackout (min)",
+      "type": "number",
+      "default": 2.0,
+      "category": "Sessions",
+      "help": "No quotes off CME for this long after a session opens or CME starts ticking again (the ATJ Feed backup quotes meanwhile, when on).",
+      "min": 0
+    },
+    {
+      "name": "FEED_BACKUP",
+      "label": "ATJ Feed backup",
+      "type": "boolean",
+      "default": false,
+      "category": "Sessions",
+      "help": "On: while CME cannot be used (the daily break, the weekend, CME stale, the reopen blackout) quote off the ATJ Feed's own mid. Off: no quotes then."
+    },
+    {
+      "name": "FEED_BACKUP_ORDER_SIZE_UNITS",
+      "label": "Backup order size (base units)",
+      "type": "number",
+      "default": null,
+      "min": 0,
+      "size": true,
+      "category": "Sessions",
+      "help": "The order size while on the feed backup. Empty = Order size.",
+      "optional": true
+    },
+    {
+      "name": "FEED_BACKUP_MIN_STD",
+      "label": "Backup min sigma (price)",
+      "type": "number",
+      "default": null,
+      "min": 0,
+      "category": "Sessions",
+      "help": "Sigma is never under this while on the feed backup. Empty = the band's min sigma.",
+      "optional": true
+    }
+  ]
+}
