@@ -625,8 +625,9 @@
       ? rows.map((r) => { const p = premAt(r.t); return [r.t, p == null ? null : p + (r[k] / r.m - 1) * 1e4]; })
       : prows.map((r) => [r.t, (r[k] / r.f - 1) * 1e4]);
     const drawPrem = () => lineChart(el("chf-prem"), [
-      { color: C.faint, pts: side("b"), width: 1, tag: bandOn, tagLabel: "bid", tagColor: C.muted },
-      { color: C.faint, pts: side("a"), width: 1, tag: bandOn, tagLabel: "ask", tagColor: C.muted },
+      // the bid and ask: lines only, no tag on the scale (the mid's is the one read)
+      { color: C.faint, pts: side("b"), width: 1 },
+      { color: C.faint, pts: side("a"), width: 1 },
       { color: C.amber, pts: PR ? PR.t.map((t, j) => [t, PR.v[j]]) : prows.map((r) => [r.t, (r.m / r.f - 1) * 1e4]),
         width: 1.4, tag: true },
       ...bandBps,
