@@ -149,6 +149,18 @@ class Input:
     choices: tuple = ()
     category: str = ""
     help: str = ""
+    #: shown in the settings form only while each named input holds one of
+    #: its listed values, e.g. ``{"QUOTE_MODE": ["fixed"]}`` (the bot still
+    #: reads it: a field that does not apply is only hidden)
+    when: Optional[dict] = None
+
+    def shown_for(self, values: dict) -> bool:
+        """Whether the form shows this input, given the others' *values*
+        (by name; one not given counts as matching)."""
+        for k, allowed in (self.when or {}).items():
+            if k in values and values[k] not in allowed:
+                return False
+        return True
 
     @property
     def text_label(self) -> str:
@@ -293,6 +305,12 @@ def parse_input(raw: Any, where: str) -> Input:
             if not _num(raw[key]) or typ not in ("number", "integer", "number_list"):
                 raise ManifestError(f"{where} {name}: {key} is a number, on a numeric input")
             setattr(inp, attr, float(raw[key]))
+    when = raw.get("when")
+    if when is not None:
+        if not isinstance(when, dict) or not all(
+                isinstance(k, str) and isinstance(v, list) and v for k, v in when.items()):
+            raise ManifestError(f"{where} {name}: when is {{\"INPUT\": [values]}}")
+        inp.when = {k: tuple(v) for k, v in when.items()}
     if typ == "choice":
         ch = raw.get("choices")
         if not isinstance(ch, list) or not ch:

@@ -225,3 +225,31 @@ class RunCheckTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class WhenTests(unittest.TestCase):
+    """An input's ``when``: shown in the settings form only while another
+    input holds one of the listed values."""
+
+    def test_parsed_and_applied(self):
+        i = C.parse_input({"name": "ENTRY_BPS", "type": "number", "default": 1.0,
+                           "when": {"QUOTE_MODE": ["fixed"]}}, "t")
+        self.assertTrue(i.shown_for({"QUOTE_MODE": "fixed"}))
+        self.assertFalse(i.shown_for({"QUOTE_MODE": "bollinger"}))
+        self.assertTrue(i.shown_for({}))                      # not given: shown
+        self.assertTrue(C.parse_input({"name": "X", "type": "number", "default": 1}, "t").shown_for({}))
+
+    def test_a_malformed_rule_is_refused(self):
+        for bad in ("fixed", {"QUOTE_MODE": "fixed"}, {"QUOTE_MODE": []}):
+            with self.assertRaises(C.ManifestError):
+                C.parse_input({"name": "X", "type": "number", "default": 1, "when": bad}, "t")
+
+    def test_the_oracle_makers_fields_follow_its_quote_mode(self):
+        m = C.load_manifest(Path(C.__file__).resolve().parent / "samples" / "strategy_types"
+                            / "oracle_maker")
+        by = {i.name: i for i in m.inputs}
+        band = {"QUOTE_MODE": "bollinger"}
+        self.assertFalse(by["ENTRY_BPS"].shown_for(band))
+        self.assertTrue(by["BB_STD_MULT"].shown_for(band))
+        self.assertFalse(by["BB_STD_MULT"].shown_for({"QUOTE_MODE": "fixed"}))
+        self.assertTrue(by["MAX_FAIR_GAP_BPS"].shown_for(band))

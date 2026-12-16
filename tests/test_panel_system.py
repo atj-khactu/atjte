@@ -88,3 +88,28 @@ class SystemTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegionTests(unittest.TestCase):
+    """The page shows where the machine runs, never its host name."""
+
+    def setUp(self):
+        from atjte.panel import system as S
+        self.S = S
+        S._REGION.clear()
+        self.addCleanup(S._REGION.clear)
+
+    def test_the_zone_from_the_host_name_without_the_name(self):
+        from unittest import mock
+        fqdn = "trading-bot-tokyo.asia-northeast1-c.c.some-project.internal"
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("no metadata")), \
+                mock.patch.object(self.S.socket, "getfqdn", return_value=fqdn):
+            r = self.S.region()
+        self.assertEqual(r, "asia-northeast1, zone c")
+        self.assertNotIn("trading", r)
+
+    def test_nothing_known_is_a_dash(self):
+        from unittest import mock
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("no metadata")), \
+                mock.patch.object(self.S.socket, "getfqdn", return_value="laptop"):
+            self.assertEqual(self.S.region(), "—")

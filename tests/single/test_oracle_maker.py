@@ -80,6 +80,18 @@ class FakeIndex:
         pass
 
 
+class OracleUpdateCountTests(unittest.TestCase):
+    def test_hyperliquid_counts_a_new_oracle_price_only(self):
+        o = OM.HyperliquidOracle("xyz:SP500")
+        msg = lambda px, mark: {"channel": "activeAssetCtx", "data": {           # noqa: E731
+            "coin": "xyz:SP500", "ctx": {"oraclePx": str(px), "markPx": str(mark)}}}
+        o.take(msg(6930.0, 6929.0))
+        o.take(msg(6930.0, 6929.5))                          # only the mark moved
+        self.assertEqual(o.seq, 1)
+        o.take(msg(6931.2, 6929.5))
+        self.assertEqual(o.seq, 2)
+
+
 class RollingMedianTests(unittest.TestCase):
     def test_median_after_the_warm_up_and_reload(self):
         r = OM.RollingMedian(window_s=300, min_s=60)
@@ -165,6 +177,86 @@ class GapRowsTests(unittest.TestCase):
         ts = [500.0, 560.0, 620.0, 900.0]            # a stop from 620 to 900
         self.assertEqual(OM.history_holes(ts, 0.0, 950.0), [(0.0, 500.0), (620.0, 900.0)])
         self.assertEqual(OM.history_holes([0.0, 60.0, 120.0], 0.0, 150.0), [])
+
+
+class BandTests(unittest.TestCase):
+    def test_the_band_of_the_last_closes_floored(self):
+        closes = {m * 60: x for m, x in enumerate([1.0, 3.0, 1.0, 3.0])}
+        lo, mean, up, sd = OM.band_of(closes, 180, 60, 1.0, 0.0, 2)
+        self.assertEqual((lo, mean, up, sd), (1.0, 2.0, 3.0, 1.0))
+        self.assertEqual(OM.band_of(closes, 180, 60, 2.0, 1.5, 2)[3], 1.5)   # sigma floored
+        self.assertIsNone(OM.band_of(closes, 180, 60, 1.0, 0.0, 5))           # too few
+        self.assertEqual(OM.band_of(closes, 180, 2, 1.0, 0.0, 2)[1], 2.0)     # the last 2 only
+
+    def test_one_close_a_minute_the_last_sample(self):
+        b = OM.BandStats(window_min=60, mult=1.0, min_std=0.0, min_minutes=2)
+        for t, x in ((0, 5.0), (30, 1.0), (61, 3.0)):
+            b.add(float(t), x)
+        self.assertEqual(b.closes, {0: 1.0, 60: 3.0})
+        self.assertEqual(b.band(61.0)[1], 2.0)
+        self.assertEqual(b.seed({0: 9.0, 120: 4.0}), 1)          # a minute it had is kept
+        again = OM.BandStats(window_min=60, mult=1.0, min_std=0.0, min_minutes=2)
+        self.assertEqual(again.load(b.dump(), 130.0), 3)
+
+    def test_one_level_out_at_the_mean(self):
+        """One level (1 sigma), capture 0: the old rules."""
+        band = (-2.0, 0.0, 2.0, 2.0)
+        bo = lambda bid, ask, pos: OM.band_orders(bid, ask, band, pos, 0.001, size=0.1,  # noqa: E731
+                                                  levels=[1.0], capture=0.0, zero_rule=False)
+        self.assertEqual(bo(-3.0, -1.0, 0.0), [])                                 # inside
+        self.assertEqual(bo(-5.0, -2.5, 0.0), [("buy-entry-1", "buy", -2.0, 0.1, "entry")])
+        self.assertEqual(bo(2.5, 3.0, 0.0), [("sell-entry-1", "sell", 2.0, 0.1, "entry")])
+        self.assertEqual(bo(0.5, 1.0, 0.1), [("sell-exit-1", "sell", 0.0, 0.1, "exit")])
+        self.assertEqual(bo(0.5, 1.0, -0.04), [("buy-exit-1", "buy", 0.0, 0.04, "exit")])
+        self.assertEqual(OM.band_orders(-5.0, -2.5, None, 0.0, 0.001), [])     # no band yet
+
+    def test_two_levels_each_capturing_two_sigma(self):
+        """Levels 1 and 2 sigma (sigma 1 bp, mean 0), capture 2: lot 1 in at
+        -1, out at +1; lot 2 in at -2 (only once lot 1 is full), out at 0."""
+        band = (-1.0, 0.0, 1.0, 1.0)
+        bo = lambda bid, ask, pos: OM.band_orders(bid, ask, band, pos, 0.001, size=0.1,  # noqa: E731
+                                                  levels=[1.0, 2.0], capture=2.0,
+                                                  zero_rule=False)
+        # flat, the ask under -1 but over -2: level 1 only
+        self.assertEqual(bo(-1.6, -1.5, 0.0), [("buy-entry-1", "buy", -1.0, 0.1, "entry")])
+        # lot 1 held: its exit at +1, and level 2 once the ask is under -2
+        self.assertEqual(bo(-1.6, -1.5, 0.1), [("sell-exit-1", "sell", 1.0, 0.1, "exit")])
+        self.assertEqual(bo(-2.6, -2.5, 0.1), [("sell-exit-1", "sell", 1.0, 0.1, "exit"),
+                                               ("buy-entry-2", "buy", -2.0, 0.1, "entry")])
+        # both held: lot 2 out at the mean, lot 1 at +1; no third entry
+        self.assertEqual(bo(-3.1, -3.0, 0.2), [("sell-exit-1", "sell", 1.0, 0.1, "exit"),
+                                               ("sell-exit-2", "sell", 0.0, 0.1, "exit")])
+        # lot 1 part-filled: the rest of level 1 first
+        got = bo(-1.6, -1.5, 0.04)
+        self.assertEqual([g[0] for g in got], ["sell-exit-1", "buy-entry-1"])
+        self.assertAlmostEqual(got[1][3], 0.06)
+        # short: the mirror
+        self.assertEqual(bo(2.5, 2.6, -0.1), [("buy-exit-1", "buy", -1.0, 0.1, "exit"),
+                                              ("sell-entry-2", "sell", 2.0, 0.1, "entry")])
+
+    def test_the_zero_filter(self):
+        """Mean -3, sigma 0.5: every level is below 0, so buys only; the
+        sells' levels (-2.5, -2) are below 0 too: none. Exits pass."""
+        band = (-3.5, -3.0, -2.5, 0.5)
+        bo = lambda bid, ask, pos: OM.band_orders(bid, ask, band, pos, 0.001, size=0.1,  # noqa: E731
+                                                  levels=[1.0, 2.0], capture=2.0,
+                                                  zero_rule=True)
+        self.assertEqual(bo(-3.7, -3.6, 0.0), [("buy-entry-1", "buy", -3.5, 0.1, "entry")])
+        self.assertEqual(bo(-1.9, -1.8, 0.0), [])                    # a sell entry: filtered
+        self.assertEqual(bo(-1.9, -1.8, -0.1), [("buy-exit-1", "buy", -3.5, 0.1, "exit")])
+
+    def test_the_band_written_into_the_history_rows(self):
+        def row(m, mid):            # fair = reference 100 (no premium), mid as given
+            return {"ts": m * 60 + 30.0, "v": {"fair": 100.0, "reference": 100.0,
+                                                "centre_vs_venue_bps": (100.0 / mid - 1) * 1e4}}
+        rows = [row(m, 100.0 + (0.01 if m % 2 else -0.01)) for m in range(4)]
+        rows[0]["v"]["bb_mean_bps"] = 9.0                       # one it has: left alone
+        n = OM.annotate_band(rows, window_min=60, mult=1.0, min_std=0.0, min_minutes=2)
+        self.assertEqual(n, 3)
+        v = rows[3]["v"]
+        self.assertAlmostEqual(OM.history_spread(v), 1.0)
+        self.assertAlmostEqual(v["bb_mean_bps"], 0.0, places=6)
+        self.assertAlmostEqual(v["bb_upper_bps"], 1.0, places=6)
 
 
 class OracleMakerTests(unittest.TestCase):
@@ -294,6 +386,94 @@ class OracleMakerTests(unittest.TestCase):
         self.bot.oracle.ref.price.return_value = 99.98
         self.run_for(122)
         self.assertEqual(self.bot.centre()[0]["source"], "future")
+
+    def test_bollinger_mode_buys_at_the_band_held_at_the_touch(self):
+        """The ask (+102 bps over the 99.98 reference) under a lower band at
+        ~+120: a maker buy at the band, which is through the book, so held
+        at the best bid. Flat: no sell (the bid is not over the upper)."""
+        with mock.patch.multiple(OM, BB=True, BB_MIN_MINUTES=2, BB_WINDOW_MIN=60,
+                                 BB_STD_MULT=1.0, BB_MIN_STD_BPS=0.5):
+            self.run_for(70)                                  # the offset measured
+            self.bot.bstats = OM.BandStats()
+            m0 = int(self.clk.t // 60 * 60)
+            self.bot.bstats.seed({m0 - 60 * k: 150.0 + (k % 2) for k in range(1, 30)})
+            qs = self.bot.quotes()
+            self.assertEqual([(q.side, q.price, q.purpose) for q in qs], [("buy", 99.0, "entry")])
+            self.assertEqual(qs[0].key, "buy-entry-1")
+            st = self.bot.state()
+            self.assertGreater(st["bb_lower_bps"], st["ask_vs_ref_bps"])
+            self.assertIsNone(st["entry_bps"])
+            self.assertEqual(st["fair"], st["reference"])
+
+    def test_bollinger_mode_exits_what_is_held_at_the_mean(self):
+        """Long 0.04 (a part fill): one sell of 0.04 at the band's mean, held
+        at the best ask; no entry buy (the ask is inside the band)."""
+        with mock.patch.multiple(OM, BB=True, BB_MIN_MINUTES=2, BB_WINDOW_MIN=60,
+                                 BB_STD_MULT=1.0, BB_MIN_STD_BPS=0.5):
+            self.run_for(70)
+            self.bot.bstats = OM.BandStats()
+            m0 = int(self.clk.t // 60 * 60)
+            self.bot.bstats.seed({m0 - 60 * k: 2.0 for k in range(1, 30)})
+            with mock.patch.object(self.bot, "position", return_value=0.04):
+                qs = self.bot.quotes()
+            self.assertEqual([(q.side, q.size, q.price, q.purpose) for q in qs],
+                             [("sell", 0.04, 101.0, "exit")])
+
+    def test_one_offset_sample_per_oracle_update(self):
+        """An oracle that counts its updates: the offset takes a sample only
+        when the count moves (Hyperliquid's ~3 s prints), however often the
+        bot looks; each against the future's mid of that moment."""
+        self.bot.oracle.seq = 1
+        for _ in range(10):                                  # 10 s, one print
+            self.bot.model()
+            self.clk.t += 1.0
+        self.assertEqual(len(self.bot.offset.samples), 1)
+        for k in range(2, 6):                                # a print every 3 s
+            self.bot.oracle.seq = k
+            for _ in range(3):
+                self.bot.model()
+                self.clk.t += 1.0
+        self.assertEqual(len(self.bot.offset.samples), 5)
+        self.assertEqual(self.bot.state()["offset_sampling"], "each oracle update")
+        del self.bot.oracle.seq                              # no count: each second
+        for _ in range(3):
+            self.bot.model()
+            self.clk.t += 1.0
+        self.assertEqual(len(self.bot.offset.samples), 8)
+
+    def test_the_offset_pairs_each_print_with_the_future_of_lag_before(self):
+        """ORACLE_LAG_S 3: the future moves 120 -> 121 at t0; an oracle print
+        1 s later is paired with 120 (the future 3 s before), one 4 s
+        later with 121. A stale future clears the tape: no pairing."""
+        with mock.patch.object(OM, "ORACLE_LAG_S", 3.0):
+            self.bot.ftape = OM.FutureTape(13.0)
+            self.bot.oracle.seq = 0
+            for _ in range(5):                               # the tape: 120.00
+                self.bot.model()
+                self.clk.t += 1.0
+            self.bot.cme.mid = 121.0
+            self.bot.cme.bid, self.bot.cme.ask = 120.99, 121.01
+            self.bot.model()
+            self.clk.t += 1.0
+            self.bot.oracle.seq = 1
+            self.bot.model()
+            self.assertAlmostEqual(self.bot.offset.samples[-1][1], 99.98 - 120.0)
+            self.clk.t += 3.0
+            self.bot.oracle.seq = 2
+            self.bot.model()
+            self.assertAlmostEqual(self.bot.offset.samples[-1][1], 99.98 - 121.0)
+
+    def test_the_future_tape(self):
+        t = OM.FutureTape(10.0)
+        self.assertIsNone(t.at(5.0))
+        t.add(10.0, 1.0)
+        t.add(11.0, 1.0)                                     # unchanged: no row
+        t.add(12.0, 2.0)
+        self.assertEqual((t.at(9.0), t.at(11.5), t.at(12.0)), (None, 1.0, 2.0))
+        t.add(30.0, 3.0)                                     # older than keep_s dropped
+        self.assertEqual(t.at(25.0), 2.0)
+        t.clear()
+        self.assertIsNone(t.at(30.0))
 
     def test_samples_saved_for_a_restart(self):
         self.run_for(122)

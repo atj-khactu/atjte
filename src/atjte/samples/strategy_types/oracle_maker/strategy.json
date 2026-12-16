@@ -3,7 +3,7 @@
   "version": 1,
   "name": "oracle_maker",
   "label": "Oracle maker",
-  "description": "A Single-Exchange market maker template for a perp (an OKX X-Perp or swap): a bid and an ask around a reference held to an oracle (an OKX index or the ATJ Feed) and moved by a CME future, centred on the perp's premium over it and skewed against the position. E.g. gold: XAU-USD_UM_XPERP, the XAU-USD index and GC; silver, the S&P, BTC or EUR by settings. Nothing rests while the future is closed. No hedge leg.",
+  "description": "A Single-Exchange market maker template for a perp (an OKX X-Perp or swap): a bid and an ask around a reference held to an oracle (an OKX index or the ATJ Feed) and moved by a CME future, centred on the perp's premium over it and skewed against the position. E.g. gold: XAU-USD_UM_XPERP, the XAU-USD index and GC; silver, the S&P, BTC or EUR by settings. Nothing rests while the future is closed. Or (QUOTE_MODE bollinger) a Bollinger band of the perp's spread over the reference: a maker order at the band when the book crosses it, out at the mean. No hedge leg.",
   "panel": {
     "even_charts": true,
     "band": "fair"
@@ -136,6 +136,16 @@
       "help": "No quotes while the oracle's last price is older than this."
     },
     {
+      "name": "ORACLE_LAG_S",
+      "label": "Oracle lag (s)",
+      "type": "number",
+      "default": 0.0,
+      "min": 0,
+      "max": 30,
+      "category": "Reference",
+      "help": "How far the oracle trails the future: each oracle print is paired with the future's mid this long before it arrived when the offset is measured (the reference itself uses the future now). Hyperliquid's xyz:SP500 oracle follows ES about 2.9 s late. 0 = paired at arrival."
+    },
+    {
       "name": "ORACLE_BACKUP",
       "label": "Oracle backup",
       "type": "boolean",
@@ -171,12 +181,132 @@
       "help": "No quotes while the future's reference is further than this from the oracle: one of them gone wrong."
     },
     {
+      "name": "QUOTE_MODE",
+      "label": "Quote mode",
+      "type": "choice",
+      "choices": [
+        "fixed",
+        "bollinger"
+      ],
+      "default": "fixed",
+      "category": "Signal Settings",
+      "help": "fixed: a bid and an ask always rest ENTRY / EXIT bps around the centre. bollinger: a Bollinger band of the perp's spread over the reference (mid / reference - 1, 1-min closes); a maker buy at the lower band while the ask is below it, a maker sell at the upper band while the bid is above it (held at the touch, never crossing), and the position closed at the band's mean. The entry, exit, skew and premium settings are not used then."
+    },
+    {
+      "name": "BB_WINDOW_MIN",
+      "label": "Band period (min)",
+      "type": "integer",
+      "default": 60,
+      "min": 5,
+      "max": 1440,
+      "category": "Signal Settings",
+      "help": "bollinger only: the band is the mean and sigma of this many 1-min closes of the spread.",
+      "when": {
+        "QUOTE_MODE": [
+          "bollinger"
+        ]
+      }
+    },
+    {
+      "name": "BB_STD_MULT",
+      "label": "Band width (sigma)",
+      "type": "number",
+      "default": 1.0,
+      "min": 0.1,
+      "max": 10,
+      "category": "Signal Settings",
+      "help": "bollinger only: the band the chart draws (and the entry level when BB_LEVELS is not set), this many sigma from the mean.",
+      "when": {
+        "QUOTE_MODE": [
+          "bollinger"
+        ]
+      }
+    },
+    {
+      "name": "BB_LEVELS",
+      "label": "Entry levels (sigma)",
+      "type": "number_list",
+      "default": [
+        1.0
+      ],
+      "category": "Signal Settings",
+      "when": {
+        "QUOTE_MODE": [
+          "bollinger"
+        ]
+      },
+      "help": "bollinger only: the entry levels in sigma from the mean, nearest first, e.g. [1, 2]. Each is one order of ORDER_SIZE_UNITS, entered once the levels before it are filled: set MAX_POSITION_UNITS to cover them all."
+    },
+    {
+      "name": "BB_CAPTURE_STD",
+      "label": "Capture per level (sigma)",
+      "type": "number",
+      "default": 0.0,
+      "min": 0,
+      "max": 20,
+      "category": "Signal Settings",
+      "when": {
+        "QUOTE_MODE": [
+          "bollinger"
+        ]
+      },
+      "help": "bollinger only: each level's lot exits this many sigma back from where it entered (levels 1 and 2 with 2: the first exits at +1 sigma, the second at the mean). 0 = every lot at the mean."
+    },
+    {
+      "name": "BB_ZERO_RULE",
+      "label": "Zero filter",
+      "type": "boolean",
+      "default": false,
+      "category": "Signal Settings",
+      "when": {
+        "QUOTE_MODE": [
+          "bollinger"
+        ]
+      },
+      "help": "bollinger only: on, a buy entry only at a level below 0 bps (the perp cheap to the reference) and a sell entry only above 0. Exits are never filtered."
+    },
+    {
+      "name": "BB_MIN_STD_BPS",
+      "label": "Min sigma (bps)",
+      "type": "number",
+      "default": 0.5,
+      "min": 0,
+      "max": 100,
+      "category": "Signal Settings",
+      "help": "bollinger only: sigma is never taken under this, so a quiet hour does not put the bands on the mean.",
+      "when": {
+        "QUOTE_MODE": [
+          "bollinger"
+        ]
+      }
+    },
+    {
+      "name": "BB_MIN_MINUTES",
+      "label": "Band warm-up (closes)",
+      "type": "integer",
+      "default": 20,
+      "min": 2,
+      "max": 1440,
+      "category": "Signal Settings",
+      "help": "bollinger only: no orders until the band has this many 1-min closes (the bot's history counts: a restart keeps its band).",
+      "when": {
+        "QUOTE_MODE": [
+          "bollinger"
+        ]
+      }
+    },
+    {
       "name": "CENTER_ON_PREMIUM",
       "label": "Centre on the perp's premium",
       "type": "boolean",
       "default": true,
       "category": "Signal Settings",
-      "help": "On: the quotes are centred on the reference + the perp's median premium over it (a perp trades away from its index). Off: on the reference."
+      "help": "On: the quotes are centred on the reference + the perp's median premium over it (a perp trades away from its index). Off: on the reference.",
+      "when": {
+        "QUOTE_MODE": [
+          "fixed"
+        ]
+      }
     },
     {
       "name": "PREMIUM_WINDOW_S",
@@ -185,7 +315,12 @@
       "default": 900.0,
       "min": 60,
       "category": "Signal Settings",
-      "help": "The premium is the median of (perp mid / reference - 1), one sample a second, over this long."
+      "help": "The premium is the median of (perp mid / reference - 1), one sample a second, over this long.",
+      "when": {
+        "QUOTE_MODE": [
+          "fixed"
+        ]
+      }
     },
     {
       "name": "PREMIUM_MIN_S",
@@ -194,7 +329,12 @@
       "default": 60.0,
       "min": 5,
       "category": "Signal Settings",
-      "help": "No quotes until its samples span this long. They start once the offset is measured, so a first start waits offset warm-up + this; the samples are kept over a restart."
+      "help": "No quotes until its samples span this long. They start once the offset is measured, so a first start waits offset warm-up + this; the samples are kept over a restart.",
+      "when": {
+        "QUOTE_MODE": [
+          "fixed"
+        ]
+      }
     },
     {
       "name": "ENTRY_BPS",
@@ -204,7 +344,12 @@
       "required": true,
       "min": 0,
       "category": "Signal Settings",
-      "help": "An order that opens or adds to the position rests this far from the centre (both sides while flat)."
+      "help": "An order that opens or adds to the position rests this far from the centre (both sides while flat).",
+      "when": {
+        "QUOTE_MODE": [
+          "fixed"
+        ]
+      }
     },
     {
       "name": "EXIT_BPS",
@@ -214,7 +359,12 @@
       "required": true,
       "min": 0,
       "category": "Signal Settings",
-      "help": "The order that reduces the position rests this far from the centre."
+      "help": "The order that reduces the position rests this far from the centre.",
+      "when": {
+        "QUOTE_MODE": [
+          "fixed"
+        ]
+      }
     },
     {
       "name": "SKEW_BPS_PER_UNIT",
@@ -223,7 +373,12 @@
       "default": 1.0,
       "min": 0,
       "category": "Signal Settings",
-      "help": "Both quotes move this far against the position per base unit held, so fills lean back to flat. 0 = none."
+      "help": "Both quotes move this far against the position per base unit held, so fills lean back to flat. 0 = none.",
+      "when": {
+        "QUOTE_MODE": [
+          "fixed"
+        ]
+      }
     },
     {
       "name": "MAX_FAIR_GAP_BPS",

@@ -118,6 +118,34 @@ class FeedOfTests(unittest.TestCase):
                          {"even_charts": True, "band": "fair"})
 
 
+class BbLevelsTests(unittest.TestCase):
+    def test_the_bots_entry_levels_from_its_state(self):
+        s = NS(dir=Path("."))
+        with mock.patch.object(feed.data, "heartbeat",
+                               return_value=(1.0, {"custom": {"bb_levels": [1.0, 2.0, "x", -1]}})):
+            self.assertEqual(feed.bb_levels(s), [1.0, 2.0])
+        with mock.patch.object(feed.data, "heartbeat", return_value=(None, {})):
+            self.assertEqual(feed.bb_levels(s), [])
+        self.assertIn("bb_std_bps", feed.MODEL_KEYS)
+
+
+class MergeOwnTests(unittest.TestCase):
+    def test_the_history_fills_every_stretch_no_page_polled(self):
+        """Live samples at 0-2 min and 90-91 min (the page closed between):
+        the history's minutes go before, into the gap, and nowhere near a
+        live sample."""
+        live = [(t * 1000, 1.0, 1.0, 1.0) for t in (0, 60, 120, 5400, 5460)]
+        hist = [(m * 60_000 + 30_000, 2.0, 2.0, 2.0) for m in range(-3, 92)]
+        out = feed.merge_own(live, hist)
+        ts = [r[0] for r in out]
+        self.assertEqual(ts, sorted(ts))
+        filled = [r[0] // 60_000 for r in out if r[1] == 2.0]
+        self.assertIn(-2, filled)                        # before the first
+        self.assertIn(45, filled)                        # in the gap
+        self.assertNotIn(1, filled)                      # among live samples
+        self.assertEqual(feed.merge_own(live, []), live)
+
+
 class OwnOracleTests(unittest.TestCase):
     """A bot priced off its own oracle (no ATJ Feed): the fair value charts
     from its heartbeat and its minute history."""

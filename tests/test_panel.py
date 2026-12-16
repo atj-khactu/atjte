@@ -2507,3 +2507,12 @@ class AppTests(PanelBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuoteCcyTests(unittest.TestCase):
+    def test_the_quote_currency_of_a_symbol(self):
+        from atjte.panel import app as A
+        self.assertEqual(A.quote_ccy("XYZ-SP500/USDC:USDC"), "USDC")
+        self.assertEqual(A.quote_ccy("XAU/USD:USD-310502"), "USD")
+        self.assertEqual(A.quote_ccy("USDC/EUR"), "EUR")
+        self.assertEqual((A.quote_ccy(""), A.quote_ccy(None)), ("", ""))

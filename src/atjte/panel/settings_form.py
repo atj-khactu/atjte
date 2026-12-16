@@ -249,7 +249,9 @@ class SettingsForm(Vertical):
                 if usd_note(st.name, 1, 1.0, "") is not None and st.editable:
                     row.append(Static("", classes="sf-usd", id=self._wid(rk) + "-usd"))
                 made.update({w.id: w for w in row if w.id})
-                rows.append(Horizontal(*row, classes="sf-row"))
+                box = Horizontal(*row, classes="sf-row", id=self._wid(rk) + "-row")
+                made[box.id] = box
+                rows.append(box)
         # every box of the form one width: what its widest value needs
         width = self._width = field_width(editors)
         for ed in editors:
@@ -271,6 +273,7 @@ class SettingsForm(Vertical):
     def _loaded(self, pending: dict) -> None:
         self._loading = False
         self._usd_notes()
+        self._when()
         for rk in pending:
             self._mark(rk, "pending")
 
@@ -315,6 +318,30 @@ class SettingsForm(Vertical):
         except Exception:                                    # noqa: BLE001
             return None
         return w.value if isinstance(w, Input) else self.settings[rk].value
+
+    def _when(self) -> None:
+        """Rows an input's ``when`` rule hides, by the boxes as they read
+        now (a choice just picked included). Nothing to do (and nothing
+        touched) for a strategy whose inputs have no rule."""
+        ruled = [(rk, st) for rk, st in self.settings.items()
+                 if st.spec is not None and getattr(st.spec, "when", None)]
+        if not ruled:
+            return
+        names = {k for _rk, st in ruled for k in st.spec.when}
+        values = {}
+        for rk, st in self.settings.items():
+            if st.name not in names:
+                continue
+            for w in self._find(self._wid(rk)):
+                v = getattr(w, "value", st.value)
+                blank = v is getattr(Select, "BLANK", object()) or \
+                    v is getattr(Select, "NULL", object()) or v == NONE
+                values[st.name] = st.value if blank else v
+        for rk, st in ruled:
+            show = st.spec.shown_for(values)
+            for row in self._find(self._wid(rk) + "-row"):
+                if row.display != show:
+                    row.display = show
 
     def _usd_notes(self) -> None:
         """Every row's rough USD figure, from the boxes as they read now."""
@@ -550,6 +577,7 @@ class SettingsForm(Vertical):
         if not self._loading:
             self._check(event.control)
             self._usd_notes()
+            self._when()
 
     @on(Input.Submitted)
     def _submitted(self, event: Input.Submitted) -> None:

@@ -425,7 +425,9 @@
     const L0 = d.levels || { t: [] }, M = (L0.model || {});
     // band "fair": the bot's own fair value with no band (an oracle maker);
     // "bollinger": that and its Bollinger band
-    const boll = P.band === "bollinger";
+    // (a band of the type's own, or one the bot reports: an oracle maker in
+    // its bollinger mode)
+    const boll = P.band === "bollinger" || (M.bb_upper_bps || []).some((x) => x != null);
     const bandOn = (boll || P.band === "fair") && (M.fair || []).some((x) => x != null);
     // the purple line: the ATJ Feed's fair value, or the oracle a bot priced
     // off itself reads (d.own: its own state, no feed)
@@ -554,6 +556,26 @@
         bandBps.push({ color: C.blue, pts: prem("bb_upper_bps"), width: 1, dash: [1.5, 2.5], alpha: 0.6 },
                      { color: C.blue, pts: prem("bb_mean_bps"), width: 1.2, dash: [6, 4], alpha: 0.85 },
                      { color: C.blue, pts: prem("bb_lower_bps"), width: 1, dash: [1.5, 2.5], alpha: 0.6 });
+        // the bot's further entry levels (bb_levels past the drawn band, e.g.
+        // 2 σ): mean ± k·σ, thinner, on both charts
+        const sd = M.bb_std_bps || [], mean = M.bb_mean_bps || [];
+        const width1 = L0.t.map((t, j) => (M.bb_upper_bps[j] != null && mean[j] != null && sd[j]
+          ? (M.bb_upper_bps[j] - mean[j]) / sd[j] : null)).find((x) => x != null);
+        for (const k of (d.bb_levels || [])) {
+          if (width1 != null && Math.abs(k - width1) < 1e-6) continue;    // the band itself
+          for (const sign of [1, -1]) {
+            const ptsBps = [], ptsPx = [];
+            L0.t.forEach((t, j) => {
+              if (t < t0lv) return;
+              const v = mean[j] != null && sd[j] != null ? mean[j] + sign * k * sd[j] : null;
+              ptsBps.push([t, v]);
+              ptsPx.push([t, v != null && M.fair[j] != null ? M.fair[j] * (1 + v / 1e4) : null]);
+            });
+            bandBps.push({ color: C.blue, pts: ptsBps, width: 1, dash: [3, 3], alpha: 0.45,
+                           tag: true, tagLabel: (sign > 0 ? "+" : "−") + k + "σ", tagColor: C.blue });
+            band.push({ color: C.blue, pts: ptsPx, width: 1, dash: [3, 3], alpha: 0.4 });
+          }
+        }
       }
       // the bot's resting orders now: flat across, each over the fair value
       // it reported with them (where they sit in its band), tagged on the scale
@@ -591,7 +613,8 @@
       : "premium vs fair value (bps): market / fair − 1";
     el("chf-legend2").innerHTML = "<span>" + i(C.amber) + (PR ? "mid (the bot's 1 s samples, mean per bar)" : "mid") +
       "</span><span>" + i(C.faint) + "bid, ask</span>" +
-      (bandOn && boll ? '<span><i class="dash" style="border-color:' + C.blue + '"></i>Bollinger band (mean, ±σ)</span>' : "") +
+      (bandOn && boll ? '<span><i class="dash" style="border-color:' + C.blue + '"></i>Bollinger band (mean, ±σ' +
+        (d.bb_levels || []).filter((k) => k !== 1).map((k) => ", ±" + k + "σ").join("") + ")</span>" : "") +
       (lvBps.length ? '<span><i class="dash" style="border-color:' + C.green + '"></i>our bid</span>' +
         '<span><i class="dash" style="border-color:' + C.red + '"></i>our ask</span>' : "") +
       (premMarks.length ? '<span class="faint">▲▼ our fills, ' + (PR

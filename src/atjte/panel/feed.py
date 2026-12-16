@@ -390,12 +390,12 @@ class FeedReader:
                "fair_label": own.get("label"), "venue": s.exchange, "symbol": s.symbol,
                "window": window_s, "tf": tf_s, "panel": bars.panel_options(s)}
         out["levels"] = self.levels(s, since, fine=fine, tf_ms=tf_s * 1000)
+        out["bb_levels"] = bb_levels(s)
         with self._lock:
             src = list(self._own.get(s.key, ()) if fine else self._own_min.get(s.key, ()))
         rows = [r for r in src if r[0] >= since]
         hist = [r for r in own_rows(self._history_docs(s)) if r[0] >= since]
-        first = rows[0][0] if rows else now * 1000 + 1
-        rows = sorted([r for r in hist if r[0] < first - 60_000] + rows, key=lambda r: r[0])
+        rows = merge_own(rows, hist)
         if tf_s > 0 and rows:
             rows = [rows[i] for i in _bars([r[0] for r in rows], tf_s * 1000)]
         step = max(1, -(-len(rows) // MAX_POINTS))
@@ -464,7 +464,7 @@ class FeedReader:
 #: what a bot with its own fair value model reports in its state (``custom``),
 #: kept beside its levels: its fair value in the market's terms and its
 #: Bollinger band (premium of the market over that fair value, bps)
-MODEL_KEYS = ("fair", "bb_lower_bps", "bb_mean_bps", "bb_upper_bps")
+MODEL_KEYS = ("fair", "bb_lower_bps", "bb_mean_bps", "bb_upper_bps", "bb_std_bps")
 
 
 #: a stretch longer than this with no row is a gap (the history is a row a
@@ -557,6 +557,38 @@ def own_sample(hb: dict, t_ms: int) -> Optional[tuple]:
     if not ora or not bid or not ask:
         return None
     return (int(t_ms), ora, bid, ask)
+
+
+def merge_own(live: list, hist: list, gap_ms: int = GAP_MS) -> list:
+    """The panel's own samples (*live*) with the bot's minute history put in
+    every stretch they miss: before the first, and wherever no page polled
+    for over *gap_ms* (the lines were drawn flat across it)."""
+    import bisect
+    ts = sorted(r[0] for r in live)
+    out = list(live)
+    for r in hist:
+        i = bisect.bisect_left(ts, r[0])
+        before = ts[i - 1] if i > 0 else None
+        after = ts[i] if i < len(ts) else None
+        if (before is None or r[0] - before > 60_000) and \
+                (after is None or after - r[0] > 60_000) and \
+                (before is None or after is None or after - before > gap_ms):
+            out.append(r)
+    out.sort(key=lambda r: r[0])
+    return out
+
+
+def bb_levels(s: data.Strategy) -> list:
+    """The sigma multiples a band bot enters at (its state's ``bb_levels``,
+    e.g. ``[1, 2]``): the page draws mean +/- each, beside its band."""
+    _age, hb = data.heartbeat(s)
+    c = hb.get("custom") if isinstance(hb, dict) and isinstance(hb.get("custom"), dict) else {}
+    out = []
+    for x in c.get("bb_levels") or []:
+        v = bars._num(x)
+        if v and v > 0:
+            out.append(v)
+    return out
 
 
 def own_rows(docs) -> list:

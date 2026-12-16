@@ -37,8 +37,36 @@ class Proc:
     age_s: Optional[float]
 
 
+#: a cloud zone in a host name or the metadata server: asia-northeast1-c
+_ZONE_RE = __import__("re").compile(r"\b([a-z]+-[a-z]+\d+)-([a-z])\b")
+_REGION: list = []
+
+
+def region() -> str:
+    """Where the machine runs, for the page: the cloud region and zone
+    (``asia-northeast1, zone c``), never the host name (it carries the
+    project's). Asked once: Google Cloud's metadata server, else a zone in
+    the host's own name; "—" when neither says."""
+    if _REGION:
+        return _REGION[0]
+    zone = ""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            "http://metadata.google.internal/computeMetadata/v1/instance/zone",
+            headers={"Metadata-Flavor": "Google"})
+        with urllib.request.urlopen(req, timeout=1.0) as r:
+            zone = r.read().decode("utf-8", "replace").rsplit("/", 1)[-1]
+    except Exception:                                        # noqa: BLE001
+        zone = ""
+    m = _ZONE_RE.search(zone) or _ZONE_RE.search(socket.getfqdn())
+    _REGION.append(f"{m.group(1)}, zone {m.group(2)}" if m else "—")
+    return _REGION[0]
+
+
 @dataclass
 class Snapshot:
+    #: the cloud region (:func:`region`), never the host name
     host: str
     os: str
     cores: int
@@ -125,7 +153,7 @@ class Sampler:
 
     def sample(self) -> Snapshot:
         now = time.time()
-        snap = Snapshot(host=socket.gethostname(),
+        snap = Snapshot(host=region(),
                         os=f"{platform.system()} {platform.release()}",
                         cores=os.cpu_count() or 1, t=now)
         linux = (PROC / "stat").exists()

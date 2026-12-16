@@ -539,7 +539,7 @@ def system_text(snap: "system.Snapshot") -> Table:
     mach = Table.grid(padding=(0, 3))
     mach.add_column(style="#9e9e9e")
     mach.add_column(style="#d4d4d4")
-    mach.add_row("Host", snap.host)
+    mach.add_row("Region", snap.host)
     mach.add_row("System", snap.os)
     mach.add_row("Cores", str(snap.cores))
     mach.add_row("Up", age(snap.uptime_s))
@@ -1354,11 +1354,15 @@ class StrategyPanelApp(App):
         # in its NAV currency); else the bot's
         # risk day figure, only while that day is today (a bot stopped
         # yesterday still has yesterday's in its last heartbeat)
+        # every row ends in its currency, padded to one width, so the
+        # figures line up (USD beside USDC, a bot's beside an account's)
         nav = st.get("nav_today")
         if nav is not None:
-            today = signed(nav["pnl"]).append(" " + nav["currency"], style=DIM)
+            today, cur = signed(nav["pnl"]), str(nav["currency"] or "")
         else:
             today = signed(st.get("day_pnl") if st.get("day") == _clock.day_key(tz=self.tz) else None)
+            cur = quote_ccy(s.symbol)
+        today.append(" " + cur.ljust(CCY_W)[:CCY_W], style=DIM)
         name = Text("  " + s.label, style="bold")
         if not st.get("running"):                  # a stopped bot's row: all grey
             name.style = DIM
@@ -2582,5 +2586,19 @@ def main(ws=None) -> None:
         os._exit(0)
 
 
+#: the TODAY column's currency width (USDC, USDT; USD padded)
+CCY_W = 4
+
+
+def quote_ccy(symbol) -> str:
+    """A market's quote currency: ``XYZ-SP500/USDC:USDC`` -> USDC,
+    ``XAU/USD:USD-310502`` -> USD; "" when the symbol says none."""
+    sym = str(symbol or "")
+    if "/" not in sym:
+        return ""
+    return sym.split("/", 1)[1].split(":", 1)[0].split("-", 1)[0]
+
+
 if __name__ == "__main__":
     main()
+
