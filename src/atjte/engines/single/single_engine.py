@@ -48,6 +48,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 import traceback
 from dataclasses import dataclass
 from dataclasses import replace as _replace
@@ -69,8 +70,8 @@ from atjte.clients.base import OrderSide
 from atjte.instance_lock import InstanceLock as _InstanceLock
 
 from . import base_settings as _base
-from .logic import (DayBook, Live, Quote, check_quote, clamp, day_totals, diff, limit_reasons,
-                    marketable)
+from .logic import (DayBook, Live, Quote, check_quote, clamp, day_totals, diff,
+                    drawdown_limit, limit_reasons, marketable)
 
 STRATEGY_DIR = Path(_settings.__file__).resolve().parent
 PROJECT_DIR = STRATEGY_DIR.parent.parent
@@ -120,6 +121,14 @@ ACCOUNT = str(_cfg("ACCOUNT") or "")
 VENUE_CLIENT = str(_cfg("VENUE_CLIENT") or "")
 VENUE_CLIENT_OPTIONS = dict(_cfg("VENUE_CLIENT_OPTIONS") or {})
 BASE_INVENTORY_UNITS = float(_cfg("BASE_INVENTORY_UNITS") or 0.0)
+#: spot: "balanced" = the position is the base held minus HALF the pair's
+#: value ((base + quote / mid) / 2, re-read with every balance): flat at a
+#: 50 / 50 split; "fixed" = minus BASE_INVENTORY_UNITS
+INVENTORY_TARGET = str(_cfg("INVENTORY_TARGET") or "fixed").strip().lower()
+if INVENTORY_TARGET not in ("fixed", "balanced"):
+    raise SystemExit(f"INVENTORY_TARGET = {INVENTORY_TARGET!r}: 'fixed' or 'balanced'")
+BALANCED = INVENTORY_TARGET == "balanced"
+INVENTORY_TARGET_STEP = float(_cfg("INVENTORY_TARGET_STEP") or 0.0)
 MAX_POSITION_UNITS = _cfg("MAX_POSITION_UNITS")
 MAX_SHORT_UNITS = _cfg("MAX_SHORT_UNITS")
 if MAX_SHORT_UNITS is None:
@@ -129,6 +138,18 @@ REQUIRE_DAILY_LOSS_LIMIT = bool(_cfg("REQUIRE_DAILY_LOSS_LIMIT"))
 REQUIRE_POSITION_CAP = bool(_cfg("REQUIRE_POSITION_CAP"))
 MAX_DAILY_VOLUME_USD = _cfg("MAX_DAILY_VOLUME_USD")
 DAILY_VOLUME_ACTION = str(_cfg("DAILY_VOLUME_ACTION") or "close_only").lower()
+#: a fill that pays a commission stops all trading until a restart
+HALT_ON_FEE = bool(_cfg("HALT_ON_FEE"))
+MAX_DAILY_DRAWDOWN_USD = _cfg("MAX_DAILY_DRAWDOWN_USD")
+_UNSET = object()
+
+
+def _raw_fee(tr) -> Optional[float]:
+    """A fill's fee as the venue charged it, in its own coin (None: not told)."""
+    try:
+        return None if tr.fee is None else float(tr.fee)
+    except (TypeError, ValueError):
+        return None
 if DAILY_VOLUME_ACTION not in ("close_only", "stop"):
     raise RuntimeError(f"DAILY_VOLUME_ACTION {DAILY_VOLUME_ACTION!r}: 'close_only' or 'stop'")
 # the longest wait for a websocket event; a pass the clock starts only polls
@@ -272,6 +293,23 @@ def order_gone(e: BaseException) -> bool:
     """The venue says it has no such order (CCXT OrderNotFound, or its text)."""
     names = {c.__name__ for c in type(e).__mro__}
     return "OrderNotFound" in names or "unknown order" in str(e).lower()
+
+
+def short_of_funds(e) -> bool:
+    """The venue refused an order op for the BALANCE (CCXT InsufficientFunds,
+    OKX 51008 / 51502 "Insufficient ... balance"): that side is full, which is
+    no error — the balances are read again and the side waits."""
+    if isinstance(e, BaseException) and any(c.__name__ == "InsufficientFunds"
+                                             for c in type(e).__mro__):
+        return True
+    t = str(e).lower()
+    return ("insufficientfunds" in t or "insufficient funds" in t
+            or "insufficient" in t and "balance" in t)
+
+
+#: a side the venue refused for funds: no new order of it for this long, and
+#: the balances are read again at once (at most once per this long)
+FUNDS_HOLD_S = 3.0
 #: market-order venues: a refused order's key is not fired again for this long
 MARKET_REFUSED_HOLD_S = 30.0
 #: an IOC order's fill awaited this long at most; then the position is read
@@ -384,6 +422,14 @@ MARKET_SETTLE_S = 10.0
 
 
 def _risk_zone():
+    """The risk day's timezone: RISK_TZ (an IANA name, e.g. 'Europe/Prague')
+    when set, else the workspace's (else the machine's local)."""
+    name = str(_cfg("RISK_TZ") or "").strip()
+    if name:
+        if name.upper() == "UTC":
+            return "UTC", timezone.utc
+        from zoneinfo import ZoneInfo
+        return name, ZoneInfo(name)                 # a bad name fails the start
     try:
         w = _ws.current(STRATEGY_DIR)
         return _clock.zone_name(w), _clock.zone(w)
@@ -721,7 +767,8 @@ class _Leg:
                 return False
             self.amend(lv, q)
         for q in place:
-            if self.eng.gone_held(f"{self.name}:{q.key}"):
+            if (self.eng.gone_held(f"{self.name}:{q.key}")
+                    or self.eng.funds_held(f"{self.name}:{q.side}")):
                 continue
             if not self.eng._op_ok():
                 return False
@@ -741,6 +788,9 @@ class _Leg:
                                                        f"refused: {e}")
             eng._event("place", leg=self.name, key=q.key, side=q.side, price=q.price,
                        amount=q.size, result="failed", msg=str(e)[:300])
+            if short_of_funds(e):
+                eng.funds_short(f"{self.name}:{q.side}", f"leg {self.name}: place {q.key}: {e}")
+                return
             eng.order_error(f"leg {self.name}: place {q.key}: {e}")
             return
         eng.order_ok()
@@ -797,6 +847,10 @@ class _Leg:
                            amount=q.size, order_id=lv.order_id, result="gone",
                            msg=str(e)[:300])
                 return
+            if short_of_funds(e):
+                self.cancel(lv, "amend refused for the balance")
+                eng.funds_short(f"{self.name}:{q.side}", f"leg {self.name}: amend {lv.key}: {e}")
+                return
             eng.counters["errors"] += 1
             eng.log_once(f"amend:{self.name}:{lv.key}", f"leg {self.name}: amend {lv.key} "
                                                         f"failed ({e}) — cancel + place")
@@ -844,6 +898,8 @@ class _Leg:
         self.pos_units += units if side == "buy" else -units
         self.book.fill(side, units, price, fee or 0.0)
         eng._save_book()
+        eng._halt_on_fee(_raw_fee(tr), getattr(tr, "taker_or_maker", "") or "", tid, side,
+                         units, price, self.symbol, ccy=str(tr.fee_currency or ""))
         if lv is not None:
             lv.size -= units
             lv.filled += units
@@ -1000,6 +1056,10 @@ class SingleExchangeEngine:
                                            "client_name": f"{PROJECT_DIR.name}_{STRATEGY_DIR.name}",
                                            "symbol": SYMBOL_VENUE, "log": _log},
                            base_inventory=BASE_INVENTORY_UNITS)
+        if BALANCED:                # the target re-valued at the bot's own mid
+            self.venue.balance_mid = self.mid
+            self.venue.balance_step = max(INVENTORY_TARGET_STEP, 0.0)
+            self.venue.balance_day = _day      # held for the risk day, re-taken at its roll
         self.feed = None
         self.reporter: Optional[_reporting.Reporter] = None
         self.fill_q: "queue.Queue" = queue.Queue()
@@ -1017,6 +1077,10 @@ class SingleExchangeEngine:
         self._touched: dict[str, float] = {}
         #: key -> until when it is not placed again (an order found gone)
         self._gone_until: dict[str, float] = {}
+        #: side (or "leg:side") -> until when no new order of it goes: the
+        #: venue refused one for funds (FUNDS_HOLD_S)
+        self._funds_until: dict[str, float] = {}
+        self._funds_read_t = 0.0
         #: RATE_LIMIT_PAUSE_S: no quoting until then (the venue's rate limit)
         self._rate_pause_until = 0.0
         #: the venue's order-rate counter (RATE_COUNTER_MAX; 0 = not tracked)
@@ -1211,6 +1275,24 @@ class SingleExchangeEngine:
     def gone_held(self, key: str) -> bool:
         return self._gone_until.get(key, 0.0) > time.time()
 
+    def funds_short(self, side: str, what: str) -> None:
+        """The venue refused a *side* order for the balance: no error (it does
+        not count towards MAX_ORDER_ERRORS_IN_A_ROW). The side gets no new
+        order for FUNDS_HOLD_S and the balances are read again now, so the
+        strategy sizes the next one to what is really free."""
+        now = time.time()
+        self.counters["funds_short"] = self.counters.get("funds_short", 0) + 1
+        self._funds_until[side] = now + FUNDS_HOLD_S
+        self.log_once(f"funds:{side}", f"{side}: refused for the balance — no new {side} "
+                                       f"for {FUNDS_HOLD_S:g} s, balances read again "
+                                       f"({str(what)[:200]})")
+        if now - self._funds_read_t >= FUNDS_HOLD_S:
+            self._funds_read_t = now
+            self._read_position(force=True)
+
+    def funds_held(self, side: str) -> bool:
+        return self._funds_until.get(side, 0.0) > time.time()
+
     def _touch(self, *ids) -> None:
         now = time.time()
         for i in ids:
@@ -1243,7 +1325,10 @@ class SingleExchangeEngine:
             return
         needs = [("MAX_POSITION_UNITS", MAX_POSITION_UNITS)] if REQUIRE_POSITION_CAP else []
         if REQUIRE_DAILY_LOSS_LIMIT:
-            needs.append(("MAX_DAILY_LOSS_USD", MAX_DAILY_LOSS_USD))
+            # the trailing drawdown (MAX_DAILY_DRAWDOWN_USD) is a daily loss limit too
+            needs.append(("MAX_DAILY_LOSS_USD or MAX_DAILY_DRAWDOWN_USD",
+                          MAX_DAILY_LOSS_USD if MAX_DAILY_LOSS_USD is not None
+                          else (MAX_DAILY_DRAWDOWN_USD or None)))
         missing = [n for n, v in needs if v is None]
         for name, lg in (getattr(self, "legs", None) or {}).items():
             if not REQUIRE_POSITION_CAP:
@@ -1415,7 +1500,7 @@ class SingleExchangeEngine:
 
     def _day_totals(self) -> tuple[Optional[float], float]:
         """The risk day's PnL and traded notional over every market."""
-        return day_totals([(self.book, self.pos_units, self.mid())]
+        return day_totals([(self.book, self._book_pos(), self.mid())]
                           + [(lg.book, lg.pos_units, lg.mid()) for lg in self._legs()])
 
     def _quote(self, now: float) -> None:
@@ -1441,6 +1526,8 @@ class SingleExchangeEngine:
             return
         pnl, volume = self._day_totals()
         volume -= getattr(self, "volume_base", 0.0)
+        if self._check_drawdown(pnl, time.time()):
+            return
         if DAILY_VOLUME_ACTION == "stop":
             hit = limit_reasons(self.book, None, max_loss=None,
                                 max_volume=MAX_DAILY_VOLUME_USD, volume=volume)
@@ -1518,7 +1605,7 @@ class SingleExchangeEngine:
                 return
             self._amend(lv, q)
         for q in place:
-            if self.gone_held(q.key):
+            if self.gone_held(q.key) or self.funds_held(q.side):
                 continue
             if not self._op_ok():
                 return
@@ -1562,6 +1649,9 @@ class SingleExchangeEngine:
                                             f"refused: {e}")
             self._event("place", key=q.key, side=q.side, price=q.price, amount=q.size,
                         result="failed", msg=str(e)[:300])
+            if short_of_funds(e):
+                self.funds_short(q.side, f"place {q.key}: {e}")
+                return
             self.order_error(f"place {q.key}: {e}")
             return
         self.order_ok()
@@ -1687,6 +1777,10 @@ class SingleExchangeEngine:
                 self._event("amend", key=q.key, side=q.side, price=q.price, amount=q.size,
                             order_id=lv.order_id, result="gone", msg=str(e)[:300])
                 return
+            if short_of_funds(e):        # the side is full: cancel, re-read, wait
+                self._cancel(lv, "amend refused for the balance")
+                self.funds_short(q.side, f"amend {lv.key}: {e}")
+                return
             self.counters["errors"] += 1
             self.log_once(f"amend:{lv.key}", f"amend {lv.key} failed ({e}) — cancel + place")
             self.order_error(f"amend {lv.key}: {e}")
@@ -1766,11 +1860,16 @@ class SingleExchangeEngine:
                 self._event("amend", key=q.key, side=q.side, price=q.price, amount=q.size,
                             order_id=p["order_id"], result="gone", msg=str(err)[:300], **timing)
                 return
+            self._event("amend", key=q.key, side=q.side, price=q.price, amount=q.size,
+                        order_id=p["order_id"], result="failed", msg=str(err)[:300], **timing)
+            if short_of_funds(err):      # the side is full: cancel, re-read, wait
+                if same:
+                    self._cancel(lv, "amend refused for the balance")
+                self.funds_short(q.side, f"amend {q.key}: {err}")
+                return
             self.counters["errors"] += 1
             self.log_once(f"amend:{q.key}", f"amend {q.key} failed ({err}) — cancel; the "
                                             f"next pass places it anew")
-            self._event("amend", key=q.key, side=q.side, price=q.price, amount=q.size,
-                        order_id=p["order_id"], result="failed", msg=str(err)[:300], **timing)
             self.order_error(f"amend {q.key}: {err}")
             if same:
                 self._cancel(lv, "amend failed")
@@ -1865,10 +1964,34 @@ class SingleExchangeEngine:
         self._keep_position(pos, False)
 
     def _keep_position(self, pos: float, force: bool) -> None:
-        if abs(pos - self.pos_units) > 1e-9 and not force:
+        diff = pos - self.pos_units
+        if abs(diff) > 1e-9 and not force:
             _log(f"position read {pos:g} {UNIT_LABEL} (booked {self.pos_units:g}) — the "
                  f"venue's figure kept")
+        if abs(diff) > 1e-9 and getattr(self, "book", None) is not None:
+            self._unseen_pos = getattr(self, "_unseen_pos", 0.0) + diff
         self.pos_units = pos
+
+    def _book_unseen(self, mid: Optional[float]) -> None:
+        """A position change no fill was booked for (fills missed while the
+        bot was down, or a read ahead of its fill): booked as a trade at the
+        mid, so the day's PnL is not moved by it — without this the change
+        counted its whole notional as profit or loss. Applied once a mid is
+        known; dropped while the day book has no start yet (its start takes
+        the position as it is)."""
+        pend = getattr(self, "_unseen_pos", 0.0)
+        if not pend or self.book.mid0 is None:
+            if pend and self.book.mid0 is None:
+                self._unseen_pos = 0.0
+            return
+        if mid is None:
+            return
+        self.book.cash -= pend * mid
+        self._unseen_pos = 0.0
+        if abs(pend) * mid >= 1.0:
+            _log(f"day book: {pend:+g} {UNIT_LABEL} of position no fill was booked for, "
+                 f"booked at the mid {mid:g} (no PnL)")
+        self._save_book()
 
     def _read_orders(self, now: float) -> None:
         """Drop tracked orders the venue no longer lists (filled or
@@ -1936,11 +2059,13 @@ class SingleExchangeEngine:
         self._book(side=side, units=units, price=price, fee=self._fee_quote(tr, price),
                    trade_id=str(tr.trade_id), order_id=tr.order_id, ts=ts,
                    key=lv.key if lv else "", purpose=lv.purpose if lv else "",
-                   taker_or_maker=getattr(tr, "taker_or_maker", "") or "", source="ws", lv=lv)
+                   taker_or_maker=getattr(tr, "taker_or_maker", "") or "", source="ws", lv=lv,
+                   raw_fee=_raw_fee(tr), fee_ccy=str(tr.fee_currency or ""))
 
     def _book(self, *, side: str, units: float, price: float, fee: Optional[float],
               trade_id: str, order_id, ts: float, key: str, purpose: str,
-              taker_or_maker: str, source: str, lv: Optional[Live] = None) -> None:
+              taker_or_maker: str, source: str, lv: Optional[Live] = None,
+              raw_fee=_UNSET, fee_ccy: str = "") -> None:
         """One of this bot's fills: on file, in the position and the risk day."""
         rec = _reporting.fill_record(EXCHANGE_ID, trade_id=trade_id, ts=ts, side=side,
                                      amount=units, price=price, symbol=SYMBOL_VENUE,
@@ -1967,6 +2092,8 @@ class SingleExchangeEngine:
                 self.live.pop(lv.key, None)
         _log(f"FILL {side} {units:g} {UNIT_LABEL} @ {price:g} ({key or 'order ' + str(order_id)})"
              f" — position {self.pos_units:g}")
+        self._halt_on_fee(fee if raw_fee is _UNSET else raw_fee, taker_or_maker, tid, side,
+                          units, price, SYMBOL_VENUE, ccy=fee_ccy)
         try:
             self.on_fill(side, units, price, key)
         except Exception as e:                               # noqa: BLE001
@@ -1994,8 +2121,88 @@ class SingleExchangeEngine:
             self.book = DayBook.from_dict(d)
             if self.book.halted:
                 _log(f"daily limit already reached today: {self.book.halted} — close-only")
+            # what changed while the bot was down (fills it never saw):
+            # booked at the mid once one is known (_book_unseen)
+            try:
+                saved = float(json.loads(BOOK_FILE.read_text(encoding="utf-8"))
+                              .get("position_units"))
+            except (OSError, ValueError, TypeError):
+                saved = None
+            self._unseen_pos = 0.0 if saved is None else self.pos_units - saved
+            if abs(self._unseen_pos) > 1e-9:
+                _log(f"day book: the position moved {self._unseen_pos:+g} {UNIT_LABEL} while "
+                     f"the bot was down — booked at the mid, no PnL")
         else:
-            self.book = DayBook(day=_day(), pos0=self.pos_units, mid0=None)
+            self.book = DayBook(day=_day(), pos0=self._book_pos(), mid0=None)
+            self._unseen_pos = 0.0
+
+    def _halt_on_fee(self, fee: Optional[float], taker_or_maker: str, tid: str, side: str,
+                     units: float, price: float, symbol: str, ccy: str = "") -> None:
+        """HALT_ON_FEE: a fill that paid a commission stops all trading.
+        ``fee``: the fill's own fee, in whatever coin it was charged (> 0:
+        paid; 0 or less: none, or a rebate). A fill whose fee is not known
+        counts as paid when it was a taker (a market order's own fill)."""
+        if not HALT_ON_FEE:
+            return
+        if fee is not None:
+            if fee <= 1e-12:
+                return
+            what = f"paid a commission of {fee:.6g}{(' ' + ccy) if ccy else ''}"
+        elif str(taker_or_maker).lower() == "taker":
+            what = "was a taker fill (fee not reported: counted as paid)"
+        else:
+            return
+        self.disable_trading(f"fill {tid} ({side} {units:g} {symbol} @ {price:g}) {what} "
+                             f"(HALT_ON_FEE)")
+
+    def _check_drawdown(self, pnl: Optional[float], now: float) -> bool:
+        """MAX_DAILY_DRAWDOWN_USD: today's PnL this far below the day's high
+        halts trading (disable_trading; the book keeps it, so a restart the
+        same day halts again). The high counts only a PnL HELD for
+        LOSS_CONFIRM_S (the lowest of that window), and the breach must hold
+        as long (the highest of it): one bad position read neither raises the
+        high nor trips the limit. True = halted."""
+        if not MAX_DAILY_DRAWDOWN_USD:
+            return False
+        b = self.book
+        if b.halted and str(b.halted).startswith("daily drawdown"):
+            self.disable_trading(b.halted)
+            return True
+        if pnl is None:
+            return False
+        if b.capital is None:
+            value, mid = getattr(self.venue, "balance_value", None), self.mid()
+            if value and mid:                     # base units -> quote ccy
+                b.capital = float(value) * float(mid)
+                self._save_book()
+        limit = drawdown_limit(MAX_DAILY_DRAWDOWN_USD, b.capital)
+        if limit is None:
+            self.log_once("dd_off", f"MAX_DAILY_DRAWDOWN_USD {MAX_DAILY_DRAWDOWN_USD}: "
+                                    f"the day's capital is not known yet - not checked")
+            return False
+        self._last_msgs.pop("dd_off", None)
+        w = self.__dict__.setdefault("_dd_win", deque())
+        w.append((now, pnl))
+        while w and w[0][0] < now - LOSS_CONFIRM_S:
+            w.popleft()
+        if b.peak is None:
+            b.peak = 0.0                          # the day's start
+        if now - w[0][0] < LOSS_CONFIRM_S * 0.8:
+            return False                          # not a whole window yet
+        held_low, held_high = min(p for _, p in w), max(p for _, p in w)
+        if held_low > b.peak:
+            b.peak = held_low
+            if now - getattr(self, "_dd_saved", 0.0) >= 30.0:
+                self._dd_saved = now
+                self._save_book()
+        dd = b.peak - held_high
+        if dd < limit:
+            return False
+        b.halted = (f"daily drawdown {dd:,.2f} from the day's high {b.peak:,.2f} reached "
+                    f"MAX_DAILY_DRAWDOWN_USD {MAX_DAILY_DRAWDOWN_USD} ({limit:,.2f})")
+        self._save_book()
+        self.disable_trading(b.halted)
+        return True
 
     def disable_trading(self, why: str) -> None:
         """The strategy stops itself: every order of every market pulled and
@@ -2186,22 +2393,43 @@ class SingleExchangeEngine:
         except OSError as e:
             self.log_once("book_io", f"cannot write {BOOK_FILE.name}: {e}")
 
+    def _book_pos(self) -> float:
+        """What the day book values: the position (BALANCED: against the
+        day's held 50 / 50 target, so the idle inventory's own move is not
+        the bot's PnL, as in the live arb engine)."""
+        return self.pos_units
+
     def _roll_day(self, now: float) -> None:
         mid = self.mid()
         if self.book.day != _day(now):
             pnl, volume = self._day_totals()
+            if BALANCED:
+                # the new day's 50 / 50 target first: the book starts from
+                # the position against it
+                try:
+                    self._read_position(force=True)
+                except Exception as e:                       # noqa: BLE001
+                    _log(f"risk day roll: position not re-read ({e})")
             _log(f"risk day {self.book.day} closed: PnL {pnl if pnl is None else round(pnl, 2)}, "
                  f"volume {volume:,.0f}" + (" — limits reset" if self.book.halted else ""))
-            self.book = DayBook(day=_day(now), pos0=self.pos_units, mid0=mid)
+            self.book = DayBook(day=_day(now), pos0=self._book_pos(), mid0=mid)
+            self._unseen_pos = 0.0                   # the new day starts from it
             self.volume_base = 0.0
             for lg in self._legs():
                 lg.book = DayBook(day=_day(now), pos0=lg.pos_units, mid0=lg.mid())
             self._save_book()
             return
         changed = False
-        if self.book.mid0 is None and mid is not None:
-            self.book.mid0, self.book.pos0 = mid, self.pos_units
+        # BALANCED: the position means nothing until the day's 50 / 50 target
+        # is taken (it needs a mid: at start the first read counts the whole
+        # holding), so the day starts from the first position against it
+        ready = not BALANCED or getattr(self.venue, "_balance_taken", None) is not None
+        if self.book.mid0 is None and mid is not None and ready:
+            self.book.mid0, self.book.pos0 = mid, self._book_pos()
+            self._unseen_pos = 0.0
             changed = True
+        if ready:
+            self._book_unseen(mid)
         for lg in self._legs():
             m = lg.mid()
             if lg.book.mid0 is None and m is not None:
@@ -2249,6 +2477,17 @@ class SingleExchangeEngine:
                      "halted": self.book.halted,
                      "max_daily_loss": MAX_DAILY_LOSS_USD,
                      "max_daily_volume": MAX_DAILY_VOLUME_USD,
+                     # what the volume cap counts (since a re-arm, if any)
+                     "cap_volume": tot_volume - getattr(self, "volume_base", 0.0),
+                     # MAX_DAILY_DRAWDOWN_USD: the day's held high, the capital a
+                     # '1%' is a share of, the limit in the quote ccy
+                     "max_daily_drawdown": MAX_DAILY_DRAWDOWN_USD,
+                     "drawdown_peak": self.book.peak,
+                     "drawdown_capital": self.book.capital,
+                     "drawdown_limit": (drawdown_limit(MAX_DAILY_DRAWDOWN_USD, self.book.capital)
+                                        if MAX_DAILY_DRAWDOWN_USD else None),
+                     "quote_ccy": SYMBOL_VENUE.split("/")[1].split(":")[0]
+                                  if "/" in SYMBOL_VENUE else "",
                      "daily_volume_action": DAILY_VOLUME_ACTION,
                      "volume_stop": self.volume_stop,
                      "trading_disabled": self.trading_disabled,

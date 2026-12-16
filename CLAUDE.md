@@ -3,12 +3,12 @@
 ## UI style: the Strategy Panel look
 
 Every page, dashboard, viewer or tool UI built for this repo, including throwaway apps under
-`research/`, follows the Strategy Panel's look. Its source of truth is:
+`private/research/`, follows the Strategy Panel's look. Its source of truth is:
 - `src/atjte/panel/theme.py`: GREEN / RED / AMBER / DIM and the number helpers
 - `src/atjte/panel/app.py` (`CSS`): the Textual screens
 - `src/atjte/panel/web_templates/app_index.html` and `web_static/panel_chart.js`: the browser side and the charts
 
-For browser pages, link the shared stylesheet `research/_shared/atj.css` rather than writing a new
+For browser pages, link the shared stylesheet `private/research/_shared/atj.css` rather than writing a new
 palette. It mirrors the panel. If the panel's colours change, update it to match.
 
 **Palette**

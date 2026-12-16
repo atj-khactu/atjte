@@ -22,6 +22,21 @@ IDLE_CLOSE_S = 90.0         # a lease nobody asked through for this long is clos
 HB_FRESH_S = 15.0           # a heartbeat older than this: no orders shown
 
 
+#: venues with no public trades to read over REST: why, as the page says it
+NO_PUBLIC_TRADES = {
+    "hyperliquid": "Hyperliquid has no public trades over REST (its websocket only)",
+}
+#: CCXT errors that are the VENUE's answer to a read: the connection is fine
+ANSWERED = ("ArgumentsRequired", "NotSupported", "BadSymbol", "BadRequest")
+
+
+def answered(e: BaseException) -> bool:
+    """*e* is the venue's (or the gateway's) answer to a read, not a broken
+    connection: by CCXT class, or the gateway's "unknown read"."""
+    names = {c.__name__ for c in type(e).__mro__}
+    return bool(names & set(ANSWERED)) or "unknown read" in str(e)
+
+
 def _num(x) -> Optional[float]:
     try:
         v = float(x)
@@ -46,16 +61,59 @@ def our_orders(s: data.Strategy) -> list:
     return out
 
 
-def trades_rows(raw, limit: int = TRADES) -> list:
+#: the account's open orders are read from its gateway's snapshot this often
+ACCOUNT_ORDERS_S = 3.0
+_ACCT: dict = {}
+
+
+def account_orders(s: data.Strategy) -> list:
+    """The OTHER open orders on the strategy's account and market (another
+    program's, manual ones), from its gateway's account snapshot
+    (``account_state.json``, every ~15 s); the bot's own come from its
+    heartbeat (:func:`our_orders`)."""
+    now = time.time()
+    key = getattr(s, "key", None)
+    hit = _ACCT.get(key) if key else None
+    if hit is not None and now - hit[0] < ACCOUNT_ORDERS_S:
+        return hit[1]
+    out: list = []
+    try:
+        from .. import workspace
+        ws = workspace.from_root(s.project_dir.parent.parent)
+        g = next((g for g in data.for_venue(data.gateways(ws), s.exchange)
+                  if g.serves(getattr(s, "gateway_host", "127.0.0.1"), s.gateway_port)), None)
+        doc = (g.accounts_doc if g is not None else None) or {}
+        name = s.account or "main"
+        acc = next((a for a in doc.get("accounts") or []
+                    if (a.get("account") or "main") == name), None) or {}
+        for o in acc.get("orders") or []:
+            price = _num(o.get("price"))
+            side = str(o.get("side") or "")
+            if o.get("symbol") != s.symbol or price is None or side not in ("buy", "sell"):
+                continue
+            if o.get("owner") == "bot":                    # a bot's own: from its heartbeat
+                continue
+            out.append({"side": side, "price": price,
+                        "size": _num(o.get("remaining")) or _num(o.get("amount")),
+                        "owner": str(o.get("owner") or "foreign")})
+    except Exception:                                        # noqa: BLE001
+        out = []
+    if key:
+        _ACCT[key] = (now, out)
+    return out
+
+
+def trades_rows(raw, limit: int = TRADES, unit: float = 1.0) -> list:
     """``[[t_ms, price, amount, side], ...]`` newest first (side: the
-    taker's, "buy" lifting the ask, "sell" hitting the bid; "" unknown)."""
+    taker's, "buy" lifting the ask, "sell" hitting the bid; "" unknown); the
+    amount in base units (*unit*: base units a contract)."""
     out = []
     for t in raw or []:
         ts, px, amt = _num(t.get("timestamp")), _num(t.get("price")), _num(t.get("amount"))
         if ts is None or px is None or amt is None:
             continue
         side = str(t.get("side") or "").lower()
-        out.append([int(ts), px, amt, side if side in ("buy", "sell") else ""])
+        out.append([int(ts), px, amt * unit, side if side in ("buy", "sell") else ""])
     out.sort(key=lambda r: r[0], reverse=True)
     return out[:limit]
 
@@ -68,14 +126,25 @@ def our_fills(s: data.Strategy, since_ts: float) -> list:
             for f in feed.fills_since(s, since_ts)]
 
 
-def shape(raw: dict, depth: int = DEPTH) -> dict:
-    """``{"bids": [[price, size], ...] best first, "asks": ...}``."""
+def contract_unit(venue) -> float:
+    """Base units in one of the venue's amounts: a contract's size (OKX's
+    XAU X-Perp: 0.001 oz a contract), 1 for spot."""
+    try:
+        c = float(getattr(venue, "contract_size", None) or 1.0)
+    except (TypeError, ValueError):
+        return 1.0
+    return c if c > 0 else 1.0
+
+
+def shape(raw: dict, depth: int = DEPTH, unit: float = 1.0) -> dict:
+    """``{"bids": [[price, size], ...] best first, "asks": ...}``, the size in
+    base units (*unit*: base units a contract)."""
     def side(levels) -> list:
         out = []
         for lv in levels or []:
             p, q = _num(lv[0] if len(lv) > 0 else None), _num(lv[1] if len(lv) > 1 else None)
             if p is not None and q is not None and q > 0:
-                out.append([p, q])
+                out.append([p, q * unit])
         return out[:depth]
     return {"bids": side((raw or {}).get("bids")), "asks": side((raw or {}).get("asks"))}
 
@@ -135,8 +204,13 @@ class BookReader:
                     lease[0] = self._connect(s, gw)
                 doc = {**read(lease[0]), "t": time.time(), "error": None}
             except Exception as e:                           # noqa: BLE001
-                self._close(lease[0])
-                lease[0] = None
+                # the lease is dropped only when the CONNECTION failed: a read
+                # the venue does not answer (an argument it wants, one it does
+                # not support) left it fine — dropping it reconnected at every
+                # poll (Hyperliquid's trades, 2026-12-16)
+                if not answered(e):
+                    self._close(lease[0])
+                    lease[0] = None
                 doc = {**empty, "t": time.time(), "error": f"{type(e).__name__}: {e}"[:200]}
             self._cache[ck] = (self._clock(), doc)
             return dict(doc)
@@ -149,17 +223,23 @@ class BookReader:
 
     def book(self, s: data.Strategy, depth: int = DEPTH) -> dict:
         doc = self._read(s, "book", lambda v: shape(v.exchange.fetch_order_book(s.symbol, depth),
-                                                     depth),
+                                                     depth, contract_unit(v)),
                          {"bids": [], "asks": []})
         doc["ours"] = our_orders(s)
+        doc["account"] = account_orders(s)
         return self._meta(s, doc)
 
     def trades(self, s: data.Strategy, limit: int = TRADES) -> dict:
         """The venue's latest public trades (time & sales), newest first,
         with the strategy's own fills of the same span."""
+        if s.exchange in NO_PUBLIC_TRADES:
+            since = time.time() - 300
+            return self._meta(s, {"trades": [], "t": time.time(),
+                                  "error": NO_PUBLIC_TRADES[s.exchange],
+                                  "ours": our_fills(s, since)})
         doc = self._read(s, "trades",
                          lambda v: {"trades": trades_rows(v.exchange.fetch_trades(
-                             s.symbol, None, limit), limit)},
+                             s.symbol, None, limit), limit, contract_unit(v))},
                          {"trades": []})
         tr = doc.get("trades") or []
         since = (tr[-1][0] / 1000.0 - 5) if tr else time.time() - 300

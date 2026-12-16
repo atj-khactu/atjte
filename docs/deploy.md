@@ -7,11 +7,14 @@ How the engine, the gateways and the Strategy Panel run on a remote Linux server
 - **Tailscale**: the panel gets its own HTTPS address on your private network (tailnet),
   open from any of your devices, with no tunnel to keep running.
 
+For a new server on Google Cloud, start with [deploy-gcp.md](deploy-gcp.md): creating the VM
+and installing everything below, step by step.
+
 In both cases the panel listens **only on the server's loopback** (`127.0.0.1`). It is
 never exposed to the internet.
 
 The values for a real server (address, SSH key, `ssh_config`, systemd units) live in
-`deployments/<name>/`, which is git-ignored. Below, `<server>` is the SSH host alias
+`private/deployments/<name>/`, which is git-ignored. Below, `<server>` is the SSH host alias
 from that `ssh_config`, for example `atj-london`.
 
 ## Layout on the server
@@ -36,10 +39,10 @@ every bot and gateway (that is what it does at shutdown).
 ## Connecting with SSH
 
 ```
-ssh -F deployments/<name>/ssh_config <server>
+ssh -F private/deployments/<name>/ssh_config <server>
 ```
 
-The `ssh_config` names the server's address, the key (`deployments/<name>/id_ed25519`) and
+The `ssh_config` names the server's address, the key (`private/deployments/<name>/id_ed25519`) and
 its own `known_hosts`, so nothing in your `~/.ssh` is needed or changed.
 
 ### Updating the code
@@ -47,7 +50,7 @@ its own `known_hosts`, so nothing in your `~/.ssh` is needed or changed.
 From the repo, copy the changed files and keep their paths:
 
 ```
-tar -cf - src/atjte/panel/app.py src/atjte/panel/data.py | ssh -F deployments/<name>/ssh_config <server> "cd /opt/atjte/app && tar -xf -"
+tar -cf - src/atjte/panel/app.py src/atjte/panel/data.py | ssh -F private/deployments/<name>/ssh_config <server> "cd /opt/atjte/app && tar -xf -"
 ```
 
 - **Page files** (`web_templates/*.html`, `web_static/*.js`) are read on every page load:
@@ -65,7 +68,7 @@ installed on either side, and the panel is only reachable while the tunnel is op
 1. Open the tunnel (leave this window open):
 
    ```
-   ssh -F deployments/<name>/ssh_config -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18069:127.0.0.1:8069 <server>
+   ssh -F private/deployments/<name>/ssh_config -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18069:127.0.0.1:8069 <server>
    ```
 
    - `-L 127.0.0.1:18069:127.0.0.1:8069`: your port 18069 goes to the server's 8069.

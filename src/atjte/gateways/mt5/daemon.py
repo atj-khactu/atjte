@@ -98,7 +98,16 @@ def main(argv=None) -> int:
         from atjte.gateways.ledger import HedgeLedger
         ledger = HedgeLedger(cfg.dir / C.LEDGER_NAME, log=log)
         log(f"{cfg.name}: hedge books kept in {C.LEDGER_NAME} (several bots per symbol)")
-    gw = MT5Gateway(backend, port=cfg.listen_port, token=cfg.token,
+    from atjte.gateways.remote import RemoteError, resolve_listen_host
+    try:
+        host = resolve_listen_host(cfg.listen_host)
+    except RemoteError as e:
+        log(f"{cfg.name}: cannot start — {e}")
+        backend.disconnect()
+        return 2
+    if host != "127.0.0.1":
+        log(f"{cfg.name}: serving the TAILNET on {host}:{cfg.listen_port} (not loopback)")
+    gw = MT5Gateway(backend, host=host, port=cfg.listen_port, token=cfg.token,
                     allowed_clients=set(cfg.clients),
                     tick_poll_s=cfg.tick_poll_ms / 1000.0, log=log, ledger=ledger)
     gw._backend("get_account")
@@ -133,6 +142,7 @@ def main(argv=None) -> int:
             s = gw.status()
             write_state(state, {"name": cfg.name, "pid": os.getpid(), "t": time.time(),
                                 "dialect": "mt5", "venue": "mt5", "listen_port": gw.port,
+                                "listen_host": host,
                                 "clients_allowed": list(cfg.clients),
                                 "token_set": bool(cfg.token),
                                 "publish_accounts": cfg.publish_accounts, **s})

@@ -13,7 +13,9 @@ import shutil
 import sys
 import tempfile
 import time
+import json
 import unittest
+from unittest import mock
 from dataclasses import replace as _replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -275,11 +277,48 @@ class LoopTests(unittest.TestCase):
         bot2 = Maker(); bot2.venue = FakeVenue(); bot2.feed = FakeFeed()
         bot2.book = DayBook(day=se._day(), pos0=0.0, mid0=100.0)
         def refuse(*a, **k):
-            raise RuntimeError("EOrder:Insufficient funds")
+            raise RuntimeError("EOrder:Invalid price")
         bot2.venue.place_limit = refuse
         for _ in range(5):
             bot2._loop_once()                           # two refusals a turn (bid, ask)
         self.assertIn("in a row", bot2._stop_reason() or "")
+
+    def test_a_refusal_for_funds_is_no_error_it_holds_the_side_and_reads_balances(self):
+        """OKX 51008 "Insufficient EUR balance": the side is full — no error
+        towards the stop, no new order of that side for FUNDS_HOLD_S, the
+        balances read again at once (the bot stopped on them, 2026-12-16)."""
+        if type(self) is not LoopTests:
+            self.skipTest("limit orders")
+        old = se.MAX_ORDER_ERRORS_IN_A_ROW
+        se.MAX_ORDER_ERRORS_IN_A_ROW = 10
+        self.addCleanup(setattr, se, "MAX_ORDER_ERRORS_IN_A_ROW", old)
+        self.assertTrue(se.short_of_funds(RuntimeError(
+            'InsufficientFunds: okx {"sCode":"51008","sMsg":"Order failed. Insufficient '
+            'EUR balance in account"}')))
+        self.assertTrue(se.short_of_funds(RuntimeError("EOrder:Insufficient funds")))
+        self.assertFalse(se.short_of_funds(RuntimeError("EOrder:Invalid price")))
+        bot = Maker(); bot.venue = FakeVenue(); bot.feed = FakeFeed()
+        bot.book = DayBook(day=se._day(), pos0=0.0, mid0=100.0)
+        real, reads = bot.venue.place_limit, []
+        def place(side, *a, **k):
+            if side == "buy":
+                raise RuntimeError("InsufficientFunds: okx 51008 Insufficient EUR balance")
+            return real(side, *a, **k)
+        bot.venue.place_limit = place
+        orig = bot._read_position
+        bot._read_position = lambda force=False: (reads.append(force), orig(force))
+        for _ in range(30):
+            bot._loop_once()
+        self.assertIsNone(bot._stop_reason())                 # never an error stop
+        self.assertEqual(getattr(bot, "errors_in_a_row", 0), 0)
+        self.assertEqual(bot.counters["funds_short"], 1)       # the buy side held after one
+        self.assertTrue(bot.funds_held("buy"))
+        self.assertFalse(bot.funds_held("sell"))
+        self.assertIn(True, reads)                             # balances read again now
+        self.assertTrue(any(p[0] == "sell" for p in bot.venue.placed))
+        bot._funds_until["buy"] = 0.0                          # the hold over: tried again
+        bot._loop_once()
+        self.assertEqual(bot.counters["funds_short"], 2)
 
     def test_dry_run_quotes_with_the_fills_stream_down_live_does_not(self):
         if type(self) is not LoopTests:
@@ -532,11 +571,15 @@ class LegTests(unittest.TestCase):
         self.assertIn("daily volume", self.bot.book.halted)
 
     def test_live_without_a_loss_limit_when_the_type_says_so(self):
-        for name, v in (("MAX_DAILY_LOSS_USD", None), ("REQUIRE_DAILY_LOSS_LIMIT", True)):
+        for name, v in (("MAX_DAILY_LOSS_USD", None), ("REQUIRE_DAILY_LOSS_LIMIT", True),
+                        ("MAX_DAILY_DRAWDOWN_USD", None)):
             self.addCleanup(setattr, se, name, getattr(se, name))
             setattr(se, name, v)
         with self.assertRaisesRegex(RuntimeError, "MAX_DAILY_LOSS_USD"):
             self.bot._assert_limits()
+        se.MAX_DAILY_DRAWDOWN_USD = "1%"                          # the trailing one counts
+        self.bot._assert_limits()
+        se.MAX_DAILY_DRAWDOWN_USD = None
         se.REQUIRE_DAILY_LOSS_LIMIT = False
         self.bot._assert_limits()                                 # no refusal
 
@@ -1381,3 +1424,145 @@ class SpotBalanceFloorTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class HaltOnFeeTest(unittest.TestCase):
+    """HALT_ON_FEE: a fill that paid a commission stops all trading; a
+    rebate, a zero fee, or the setting off do not."""
+
+    def fill(self, tid, fee, ccy="EUR", liq="maker"):
+        return SimpleNamespace(symbol=se.SYMBOL_VENUE, trade_id=tid, side=OrderSide.BUY,
+                               amount=1.0, price=100.0, order_id="x", fee=fee, fee_currency=ccy,
+                               taker_or_maker=liq, timestamp=datetime.now(timezone.utc))
+
+    setUp_loop = LoopTests.setUp
+    turn = LoopTests.turn
+
+    def setUp(self):
+        self.setUp_loop()
+        self.bot.start_ts = time.time() - 5
+        self.addCleanup(setattr, se, "HALT_ON_FEE", se.HALT_ON_FEE)
+        se.HALT_ON_FEE = True
+
+    def test_a_commission_halts_everything(self):
+        self.turn()
+        self.assertTrue(self.bot.live)
+        self.bot._book_fill(self.fill("t0", 0.0))           # no commission
+        self.bot._book_fill(self.fill("t1", -0.01))         # a rebate
+        self.assertIsNone(self.bot.trading_disabled)
+        self.bot._book_fill(self.fill("t2", 0.02, "OKB"))   # paid, in a third coin
+        self.assertIn("commission", self.bot.trading_disabled)
+        self.assertEqual(self.bot.live, {})                 # every order pulled
+        n = len(self.bot.venue.placed)
+        self.turn()
+        self.assertEqual(len(self.bot.venue.placed), n)     # nothing sent again
+
+    def test_a_taker_fill_with_no_fee_reported_counts_as_paid(self):
+        self.bot._book_fill(self.fill("t3", None, "", "taker"))
+        self.assertIn("taker", self.bot.trading_disabled)
+
+    def test_off_by_default(self):
+        se.HALT_ON_FEE = False
+        self.bot._book_fill(self.fill("t4", 0.5))
+        self.assertIsNone(self.bot.trading_disabled)
+
+
+class DrawdownTest(unittest.TestCase):
+    """MAX_DAILY_DRAWDOWN_USD: the day's PnL that far below its held high
+    halts trading; a one-read blip neither raises the high nor trips it."""
+
+    setUp_loop = LoopTests.setUp
+    turn = LoopTests.turn
+
+    def setUp(self):
+        self.setUp_loop()
+        self.bot.start_ts = time.time() - 5
+        for k in ("MAX_DAILY_DRAWDOWN_USD", "LOSS_CONFIRM_S"):
+            self.addCleanup(setattr, se, k, getattr(se, k))
+        se.MAX_DAILY_DRAWDOWN_USD, se.LOSS_CONFIRM_S = "1%", 5.0
+        self.bot.book.capital = 10_000.0                       # 1 % = 100
+        self.bot._save_book = lambda: None
+
+    def feed(self, pnls, t0=1000.0):
+        out = False
+        for i, p in enumerate(pnls):
+            out = self.bot._check_drawdown(p, t0 + i)
+        return out
+
+    def test_a_held_drop_from_the_high_halts(self):
+        self.assertFalse(self.feed([50.0] * 7 + [-49.0] * 6))   # 99 below the high
+        self.assertEqual(self.bot.book.peak, 50.0)
+        self.assertTrue(self.feed([-51.0] * 6, t0=1013.0))      # 101 below it
+        self.assertIn("daily drawdown", self.bot.trading_disabled)
+        self.assertIn("daily drawdown", self.bot.book.halted)
+
+    def test_a_blip_does_not_count(self):
+        self.assertFalse(self.feed([0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0, -150.0, 0.0, 0.0]))
+        self.assertEqual(self.bot.book.peak, 0.0)
+        self.assertIsNone(self.bot.trading_disabled)
+
+    def test_the_day_start_is_a_high(self):
+        self.assertTrue(self.feed([-101.0] * 7))
+
+    def test_a_halted_book_halts_again_after_a_restart(self):
+        self.bot.book.halted = "daily drawdown 120.00 from the day's high 0.00 reached ..."
+        self.assertTrue(self.bot._check_drawdown(0.0, 1000.0))
+        self.assertIsNotNone(self.bot.trading_disabled)
+
+    def test_limits(self):
+        from atjte.engines.single.logic import drawdown_limit
+        self.assertEqual(drawdown_limit("1%", 250_000), 2500.0)
+        self.assertIsNone(drawdown_limit("1%", None))
+        self.assertEqual(drawdown_limit(300, None), 300.0)
+        self.assertIsNone(drawdown_limit(None, 1e6))
+
+
+class RiskZoneTest(unittest.TestCase):
+    def test_risk_tz_setting(self):
+        from zoneinfo import ZoneInfo
+        with mock.patch.object(se, "_cfg", lambda k: "Europe/Prague" if k == "RISK_TZ" else None):
+            name, tz = se._risk_zone()
+        self.assertEqual(name, "Europe/Prague")
+        self.assertEqual(tz, ZoneInfo("Europe/Prague"))
+
+
+class UnseenPositionTest(unittest.TestCase):
+    """A position change no fill was booked for (fills missed while down)
+    is booked at the mid: the day's PnL does not move by its notional."""
+
+    setUp_loop = LoopTests.setUp
+    turn = LoopTests.turn
+
+    def setUp(self):
+        self.setUp_loop()
+        self.bot._save_book = lambda: None
+
+    def pnl(self):
+        return self.bot._day_totals()[0]
+
+    def test_a_read_with_no_fill_moves_no_pnl(self):
+        mid = self.bot.mid()
+        before = self.pnl()
+        self.bot._keep_position(self.bot.pos_units + 5.0, False)   # 5 units nobody booked
+        self.bot._roll_day(time.time())
+        self.assertAlmostEqual(self.pnl(), before, places=9)
+        self.assertEqual(self.bot._unseen_pos, 0.0)
+        self.assertAlmostEqual(self.bot.book.cash, -5.0 * mid)
+
+    def test_a_change_while_down_is_booked_after_the_load(self):
+        se.BOOK_FILE.write_text(json.dumps({"position_units": 2.0, "day_book": {
+            "day": se._day(), "pos0": 2.0, "mid0": 100.0, "cash": 0.0}}), encoding="utf-8")
+        self.addCleanup(se.BOOK_FILE.unlink, missing_ok=True)
+        self.bot.pos_units = 7.0                                    # the venue now: +5 while down
+        self.bot._load_book()
+        self.assertEqual(self.bot._unseen_pos, 5.0)
+        self.bot._roll_day(time.time())
+        mid = self.bot.mid()
+        self.assertAlmostEqual(self.pnl(), 2.0 * (mid - 100.0), places=9)   # only the held 2 moved
+
+    def test_no_start_yet_drops_it(self):
+        self.bot.book = DayBook(day=se._day(), pos0=0.0, mid0=None)
+        self.bot._unseen_pos = 3.0
+        self.bot._book_unseen(100.0)
+        self.assertEqual(self.bot._unseen_pos, 0.0)
+        self.assertEqual(self.bot.book.cash, 0.0)

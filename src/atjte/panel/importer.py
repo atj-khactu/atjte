@@ -415,10 +415,10 @@ def gateway_settings(g: data.Gateway, exchange_id: str, account: str,
     (an MT5 gateway: its port and the project's *magic*)."""
     if g.kind == "mt5":
         return {"VENUE_CLIENT": repr(venues.gateway_connector(exchange_id)),
-                "VENUE_CLIENT_OPTIONS": f"{{'gateway_host': '127.0.0.1', 'gateway_port': "
+                "VENUE_CLIENT_OPTIONS": f"{{'gateway_host': {g.host!r}, 'gateway_port': "
                                         f"{int(g.port or 0)}, 'magic': {int(magic or 0)}, "
                                         f"'comment': 'atjte', 'dms_s': 60.0}}"}
-    opts = f"{{'gateway_host': '127.0.0.1', 'gateway_port': {int(g.port or 0)}, " \
+    opts = f"{{'gateway_host': {g.host!r}, 'gateway_port': {int(g.port or 0)}, " \
            f"'account': {account!r}, "
     if g.kind in data.NETWORK_KINDS:
         opts += f"'network': {g.network!r}, "
@@ -596,11 +596,12 @@ def project_gateway(ws, project_dir: Path) -> Optional[data.Gateway]:
     lit = literals.read_literals(Path(project_dir) / "project_settings.py")
     opts = lit.get("VENUE_CLIENT_OPTIONS")
     port = opts.get("gateway_port") if isinstance(opts, dict) else None
+    host = str(opts.get("gateway_host") or "127.0.0.1") if isinstance(opts, dict) else ""
     ex = venues.normalise(str(lit.get("EXCHANGE_ID") or ""))
     if port is None or not lit.get("VENUE_CLIENT"):
         return None
     return next((g for g in data.gateways(ws) if not g.error and g.kind in data.VENUE_KINDS
-                 and g.port == port and (not ex or g.exchange == ex)), None)
+                 and g.serves(host, port) and (not ex or g.exchange == ex)), None)
 
 
 def gateway_choices(ws, project_dir: Path) -> tuple[Optional[str], list[str]]:

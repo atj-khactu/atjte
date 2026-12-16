@@ -12,6 +12,14 @@ and base = the stablecoin.
 
 Every market is subscribed on its own, wherever the venue allows it, so a pair a
 venue does not list fails alone instead of taking the whole subscription down.
+
+EUR (2026-12-15) is a base like the coins: its markets are each venue's
+EUR_MARKETS, priced in USD / USDT / USDC per euro. A market the venue lists the
+other way round (USDC/EUR: euros per dollar) is turned over as it arrives and
+published under the normalised symbol (EUR/USDC): bid = 1 / ask, ask = 1 / bid,
+the volume put in euros at its mid, a trade's price inverted, its size put in
+euros and its side flipped (buying USDC with euros = selling euros). EURC
+(Circle's euro coin) is another asset and is not read.
 """
 from __future__ import annotations
 
@@ -28,7 +36,9 @@ def _nolog(_msg: str) -> None:
     pass
 
 #: the base coins the feed aggregates, in dropdown order
-BASES = ("BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "PAXG")
+BASES = ("BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "PAXG", "EUR")
+#: the fiat bases: their markets come from each venue's EUR_MARKETS, not from QUOTES
+FIAT_BASES = frozenset({"EUR"})
 
 
 @dataclass(frozen=True)
@@ -71,17 +81,28 @@ class Venue:
     keepalive: tuple[float, str] | None = None
     #: coins this venue lists under the same ticker as ANOTHER token: never taken
     OTHER_TOKEN: frozenset[str] = frozenset()
+    #: the EUR base's markets: native symbol -> (the dollar it is priced in,
+    #: inverted). Inverted = listed as <dollar>/EUR. Published as EUR/<dollar>.
+    EUR_MARKETS: dict[str, tuple[str, bool]] = {}
 
     def __init__(self, bases: Iterable[str] = BASES, log: Optional[Callable[[str], None]] = None):
         self.bases = tuple(bases)
         self.log = log or _nolog
         #: native symbol -> (base, "BASE/QUOTE", quote)
         self.markets: dict[str, tuple[str, str, str]] = {}
+        #: the natives listed upside down (USDC/EUR), and their last native mid
+        self.inverse: set[str] = set()
+        self._mid: dict[str, float] = {}
         for b in self.bases:
-            if b in self.OTHER_TOKEN:
+            if b in self.OTHER_TOKEN or b in FIAT_BASES:
                 continue
             for q in self.QUOTES:
                 self.markets[self.native(b, q)] = (b, f"{b}/{q}", q)
+        if "EUR" in self.bases:
+            for native, (q, inv) in self.EUR_MARKETS.items():
+                self.markets[native] = ("EUR", f"EUR/{q}", q)
+                if inv:
+                    self.inverse.add(native)
         for native, (b, sym, q) in self.rate_markets().items():
             self.markets[native] = (b, sym, q)
 
@@ -106,12 +127,27 @@ class Venue:
 
     def upd(self, native: str, bid=None, ask=None, vol=None) -> Update | None:
         m = self.markets.get(native)
-        return Update(self.name, m[0], m[1], m[2], bid, ask, vol) if m else None
+        if not m:
+            return None
+        if native in self.inverse:
+            # <dollar>/EUR -> EUR/<dollar>: the best bid for euros is 1 / the best ask for dollars
+            if bid and ask:
+                self._mid[native] = (bid + ask) / 2
+            elif bid or ask:
+                self._mid.setdefault(native, bid or ask)
+            bid, ask = (1 / ask if ask else None), (1 / bid if bid else None)
+            mid = self._mid.get(native)
+            # the volume is in dollars: in euros at the live mid (none until a quote came)
+            vol = vol * mid if vol is not None and mid else None
+        return Update(self.name, m[0], m[1], m[2], bid, ask, vol)
 
     def trade(self, native: str, price, size, side: str) -> Trade | None:
         m, px, sz = self.markets.get(native), _f(price), _f(size)
         if not m or m[2] == "RATE" or px is None or sz is None or side not in ("buy", "sell"):
             return None
+        if native in self.inverse:
+            # bought USDC with euros = sold euros: the price per euro, the size in euros
+            px, sz, side = 1 / px, sz * px, {"buy": "sell", "sell": "buy"}[side]
         return Trade(self.name, m[0], m[1], m[2], px, sz, side)
 
     async def run(self, on_update: Callable[[Update], None], on_state: Callable[[str, bool], None]):
@@ -162,6 +198,7 @@ class Venue:
 
 class Binance(Venue):
     name = "binance"
+    EUR_MARKETS = {"EURUSDC": ("USDC", False), "EURUSDT": ("USDT", False)}
 
     def __init__(self, bases=BASES, log=None):
         super().__init__(bases, log)
@@ -183,6 +220,7 @@ class OKX(Venue):
     name = "okx"
     url = "wss://ws.okx.com:443/ws/v5/public"
     keepalive = (20, "ping")
+    EUR_MARKETS = {"USDC-EUR": ("USDC", True), "USDT-EUR": ("USDT", True)}
 
     def native(self, base, quote):
         return f"{base}-{quote}"
@@ -238,6 +276,7 @@ class Coinbase(Venue):
     #: market_trades' side is the MAKER's: SELL = a resting sell was lifted by a buyer
     #: (checked live against the book, 2026-12-12)
     COINBASE_SIDE = {"BUY": "sell", "SELL": "buy"}
+    EUR_MARKETS = {"USDC-EUR": ("USDC", True), "USDT-EUR": ("USDT", True)}
 
     def native(self, base, quote):
         return f"{base}-{quote}"
@@ -297,6 +336,8 @@ class Kraken(Venue):
     QUOTES = ("USD", "USDT", "USDC")
     #: Kraken's LIT is Litentry (~$0.04), not the LIT the other venues list (~$2): checked 2026-12-12
     OTHER_TOKEN = frozenset({"LIT"})
+    EUR_MARKETS = {"EUR/USD": ("USD", False), "USDC/EUR": ("USDC", True),
+                   "USDT/EUR": ("USDT", True)}
 
     def native(self, base, quote):
         return f"{base}/{quote}"
@@ -394,6 +435,7 @@ class Hyperliquid(Venue):
     def __init__(self, bases=BASES, log=None):
         self.bases = tuple(bases)
         self.log = log or _nolog
+        self.inverse, self._mid = set(), {}
         try:
             self.markets = self._discover()
         except Exception as e:                              # noqa: BLE001
@@ -412,6 +454,8 @@ class Hyperliquid(Venue):
             if q != "USDC":
                 continue
             for base in self.bases:
+                if base in FIAT_BASES:
+                    continue
                 if b in (base, f"U{base}"):
                     v = vol.get(u["name"], 0)
                     if v > best.get(base, (-1,))[0]:
@@ -437,5 +481,56 @@ class Hyperliquid(Venue):
             yield self.upd(d.get("coin"), vol=_f((d.get("ctx") or {}).get("dayBaseVlm")))
 
 
+class Bitstamp(Venue):
+    """Bitstamp: top of book from the order_book channel (its top 100 levels, sent
+    on every change), public trades from live_trades. The websocket carries no
+    24 h volume: the REST ticker is read for it every VOLUME_POLL_S."""
+    name = "bitstamp"
+    url = "wss://ws.bitstamp.net"
+    QUOTES = ("USD", "USDT", "USDC")
+    EUR_MARKETS = {"eurusd": ("USD", False), "usdceur": ("USDC", True), "usdteur": ("USDT", True)}
+    VOLUME_POLL_S = 60.0
+
+    def native(self, base, quote):
+        return f"{base}{quote}".lower()
+
+    def subscriptions(self):
+        return [json.dumps({"event": "bts:subscribe", "data": {"channel": f"{ch}_{p}"}})
+                for p in self.markets for ch in ("order_book", "live_trades")]
+
+    def parse(self, msg):
+        ev, ch, d = msg.get("event"), msg.get("channel", ""), msg.get("data") or {}
+        if ev == "bts:request_reconnect":
+            raise ConnectionError("bitstamp asked for a reconnect")
+        if ev == "trade" and ch.startswith("live_trades_"):
+            # type 0 = a buy (the taker bought), 1 = a sell
+            yield self.trade(ch[len("live_trades_"):], d.get("price"), d.get("amount"),
+                             {0: "buy", 1: "sell"}.get(d.get("type")))
+        elif ev == "data" and ch.startswith("order_book_"):
+            b, a = d.get("bids") or [], d.get("asks") or []
+            yield self.upd(ch[len("order_book_"):], _f(b[0][0]) if b else None,
+                           _f(a[0][0]) if a else None)
+
+    async def run(self, on_update, on_state):
+        await asyncio.gather(super().run(on_update, on_state), self._volumes(on_update))
+
+    async def _volumes(self, on_update):
+        def fetch(p):
+            req = urllib.request.Request(f"https://www.bitstamp.net/api/v2/ticker/{p}/",
+                                         headers={"User-Agent": "atjte-feed"})
+            return json.load(urllib.request.urlopen(req, timeout=15))
+        while True:
+            for p in list(self.markets):
+                try:
+                    t = await asyncio.to_thread(fetch, p)
+                    # the mid first, so an inverted market's volume can be put in euros
+                    u = self.upd(p, _f(t.get("bid")), _f(t.get("ask")), _f(t.get("volume")))
+                    if u is not None:
+                        on_update(Update(u.venue, u.base, u.symbol, u.quote, vol=u.vol))
+                except Exception:                           # noqa: BLE001  unlisted pair, network
+                    pass
+            await asyncio.sleep(self.VOLUME_POLL_S)
+
+
 ALL_VENUES: dict[str, type[Venue]] = {v.name: v for v in (Binance, OKX, Bybit, Coinbase, Bitget, Kraken, Gate, HTX,
-                                                          Hyperliquid)}
+                                                          Hyperliquid, Bitstamp)}

@@ -589,7 +589,7 @@ class ImportPane(Vertical):
         self.query_one("#ps-add", Button).disabled = m is None
 
     def preset_command(self, what: str) -> None:
-        from .edit_screen import ConfirmScreen, TextScreen
+        from .edit_screen import ConfirmScreen, TextScreen, ask
         pkg, p = self._preset
         if what == "add":
             self.app.add_preset(pkg, p)
@@ -613,7 +613,7 @@ class ImportPane(Vertical):
                     self.app.notify(str(e), severity="error")
                     return
                 self._reload_at(q.path)
-            self.app.push_screen(TextScreen(
+            ask(self.app, TextScreen(
                 f"Rename {p.name}", "Its new name (the ones on Main made from it keep "
                 "theirs).", p.name, "Rename", check), renamed)
         elif what == "delete":
@@ -627,7 +627,7 @@ class ImportPane(Vertical):
                     return
                 self.app.notify(f"Deleted the saved strategy {p.name}.")
                 self._reload_at(pkg)
-            self.app.push_screen(ConfirmScreen(
+            ask(self.app, ConfirmScreen(
                 f"Delete the saved strategy {p.name}?",
                 f"It leaves the {p.template} template's list (its file moves to "
                 f"presets/{presets.REMOVED}/). The ones on Main made from it keep their settings.",

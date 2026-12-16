@@ -100,6 +100,12 @@ class GatewayForm(Vertical):
             self.display = False
             return
         self.display = True
+        if g.remote is not None:
+            rows.mount(Static(Text(f"A remote gateway: set it up on its gateway host's page, "
+                                   f"http://{g.remote['host']}:{g.remote['status_port']}/ "
+                                   f"(over Tailscale).", style=DIM)))
+            self._bar()
+            return
         if g.kind not in ctl.KINDS:
             rows.mount(Static(Text(f"The panel does not edit {g.kind} gateways: edit its "
                                    f"{ctl.CONFIG} / {ctl.ENV} by hand.", style=DIM)))

@@ -1,16 +1,21 @@
-# Private atjte workspace: personal strategies, gateway keys, env files.
-# Never commit or push anything in it.
-/workspace/
+# Private, never commit or push anything in it:
+#   private/workspace/    personal strategies, gateway keys, env files
+#   private/research/     research scratch area
+#   private/deployments/  deployment keys and server settings
+/private/
 
 # Python bytecode
 __pycache__/
 *.py[cod]
 
-# Private research scratch area: never commit.
-/research/
-
-# Deployment keys and server settings: never commit.
-/deployments/
-
 # IDE settings (PyCharm): per machine
 /.idea/
+
+# Secrets, wherever they are (the private.example/ template included):
+# only their .example copies are tracked.
+.env
+gateway.env
+ssh_config
+id_ed25519
+id_ed25519.pub
+known_hosts

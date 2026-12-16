@@ -53,7 +53,12 @@ class SetupError(ValueError):
 # ── start / stop / delete ────────────────────────────────────────────────────
 def state(g: data.Gateway) -> str:
     """running | stopping | starting | stopped (from the heartbeat; a stop
-    request left behind by a stopped daemon is cleared)."""
+    request left behind by a stopped daemon is cleared). A REMOTE gateway:
+    running | stopped | unreachable (its host does not answer)."""
+    if g.remote is not None:
+        if g.running:
+            return "running"
+        return "unreachable" if g.remote.get("error") else "stopped"
     if g.running:
         procs.started(g.dir)
         return "stopping" if procs.stopping(g.dir) else "running"
@@ -70,6 +75,8 @@ def _config_module(kind: str):
 def missing(g: data.Gateway) -> list[str]:
     """What the gateway's own loader says is missing ([] = complete); a
     loader refusal is returned as one item."""
+    if g.remote is not None:
+        return []
     try:
         cfg = _config_module(g.kind).load(str(g.dir))
     except Exception as e:                                   # noqa: BLE001
@@ -87,7 +94,15 @@ def command(g: data.Gateway) -> list[str]:
     return [procs.python(), "-m", "atjte.gateways.fix", *venue, str(g.dir)]
 
 
+def _on_its_host(g: data.Gateway) -> SetupError:
+    return SetupError(f"{g.name} runs on its gateway host ({g.remote['host']}): start, stop "
+                      f"and set it up on that host's page, "
+                      f"http://{g.remote['host']}:{g.remote['status_port']}/")
+
+
 def start(ws, g: data.Gateway) -> str:
+    if g.remote is not None:
+        raise _on_its_host(g)
     st = state(g)
     if st != "stopped":
         raise SetupError(f"{g.name} is {st}")
@@ -100,6 +115,8 @@ def start(ws, g: data.Gateway) -> str:
 
 
 def stop(g: data.Gateway) -> str:
+    if g.remote is not None:
+        raise _on_its_host(g)
     st = state(g)
     if st not in ("running", "starting"):
         raise SetupError(f"{g.name} is {st}")
@@ -107,13 +124,14 @@ def stop(g: data.Gateway) -> str:
     return f"stopping {g.name}: its clients' orders are cancelled on the way out"
 
 
-def _ports(proj_dir: Path) -> set[int]:
+def _ports(proj_dir: Path) -> set[tuple[str, int]]:
+    """``(host, port)`` of every gateway the project's settings name."""
     lit = literals.read_literals(proj_dir / "project_settings.py")
     out = set()
     for name in ("VENUE_CLIENT_OPTIONS", "MT5_CLIENT_OPTIONS"):
         opts = lit.get(name)
         if isinstance(opts, dict) and isinstance(opts.get("gateway_port"), int):
-            out.add(int(opts["gateway_port"]))
+            out.add((str(opts.get("gateway_host") or "127.0.0.1"), int(opts["gateway_port"])))
     return out
 
 
@@ -123,6 +141,7 @@ def users(ws, g: data.Gateway) -> list[str]:
                        if isinstance(g.config.get("hedge"), dict)
                        and isinstance(g.config["hedge"].get("listen_port"), int) else set())
     ports.discard(None)
+    mine = lambda hp: hp[1] in ports and data.same_host(hp[0], g.host)   # noqa: E731
     out = []
     try:
         projects = sorted(p for p in ws.strategies_dir.iterdir()
@@ -130,7 +149,7 @@ def users(ws, g: data.Gateway) -> list[str]:
     except OSError:
         return out
     for p in projects:
-        if _ports(p) & ports:
+        if any(mine(hp) for hp in _ports(p)):
             out.append(p.name)
     return out
 
@@ -138,7 +157,7 @@ def users(ws, g: data.Gateway) -> list[str]:
 def delete_blockers(ws, g: data.Gateway) -> list[str]:
     out = []
     st = state(g)
-    if st != "stopped":
+    if g.remote is None and st != "stopped":
         out.append(f"{g.name} is {st}: stop it first")
     used = users(ws, g)
     if used:
@@ -147,10 +166,16 @@ def delete_blockers(ws, g: data.Gateway) -> list[str]:
 
 
 def delete(ws, g: data.Gateway, now: Optional[float] = None) -> Path:
-    """Move the gateway's folder to ``gateways/_removed/<kind>/<name>-<stamp>/``."""
+    """Move the gateway's folder to ``gateways/_removed/<kind>/<name>-<stamp>/``
+    (a REMOTE gateway: its registry entry and its two secrets go; the
+    gateway itself runs on, on its host)."""
     why = delete_blockers(ws, g)
     if why:
         raise SetupError("; ".join(why))
+    if g.remote is not None:
+        from ..gateways import remote
+        remote.remove(ws, g.dir.name)
+        return g.dir
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     dest = Path(ws.gateways_dir) / REMOVED_DIR / g.kind / f"{g.dir.name}-{stamp}"
     if dest.exists():
@@ -189,6 +214,13 @@ class Kind:
 
 HL_SUB_PREFIX = "hyperliquid_sub_account_"
 
+#: where a gateway listens: this machine only, or the tailnet (a gateway host
+#: serving bots on other machines, :mod:`atjte.gateways.remote`)
+LISTEN_HOST = Field("listen_host", "Listen on", "json", "select",
+                    options=("127.0.0.1", "tailscale"), default="127.0.0.1",
+                    hint="127.0.0.1 = bots on this machine; tailscale = bots on other "
+                         "machines of the tailnet (a gateway host), never the internet")
+
 KINDS: dict[str, Kind] = {k.id: k for k in (
     Kind("mt5", "MetaTrader 5", "mt5_gateway_token", 5620, (
         Field("mt5_path", "Terminal", "env", required=True,
@@ -200,6 +232,22 @@ KINDS: dict[str, Kind] = {k.id: k for k in (
         Field("mt5_password", "Password", "env", "secret",
               hint="only to log the terminal in; empty = attach to it as it is"),
         Field("tick_poll_ms", "Tick poll (ms)", "json", "number", default=10),
+        LISTEN_HOST,
+    )),
+    Kind("databento", "Databento (CME data)", "db_gateway_token", 5670, (
+        Field("databento_api_key", "API key", "env", "secret", required=True,
+              hint="db-… from databento.com: billed per historical request, live by "
+                   "subscription"),
+        Field("dataset", "Dataset", "json", default="GLBX.MDP3",
+              hint="GLBX.MDP3 = CME Globex"),
+        Field("symbols", "Bar symbols", "json", "list", default=(),
+              hint="comma-separated, for bars (GCZ6, 6E.c.0); empty for a quotes-only "
+                   "gateway: a bot subscribes the future it prices off"),
+        Field("quote_schema", "Live quotes", "json", "select",
+              options=("mbp-1", "mbp-10", "cmbp-1"), default="mbp-1",
+              hint="mbp-1 top of book, mbp-10 the 10-level book, cmbp-1 with CME's "
+                   "implied prices"),
+        LISTEN_HOST,
     )),
     Kind("hyperliquid", "Hyperliquid", "hl_gateway_token", 5610, (
         Field("network", "Network", "json", "select", options=("mainnet", "testnet"),
@@ -209,9 +257,10 @@ KINDS: dict[str, Kind] = {k.id: k for k in (
         Field("hyperliquid_private_key", "Signing key", "env", "secret", required=True,
               hint="an API wallet approved on the main account, or its own key"),
         Field("hyperliquid_wallet_address", "Main account address", "env", required=True,
-              hint="the MAIN account (not the API wallet), for a sub-account too"),
+              hint="the MAIN account (not the API wallet), for a sub-account too "
+                   "(0x…; HL:0x… as Hyperliquid copies it is fine)"),
         Field("sub_account_address", "Sub-account address", "acct",
-              hint="only when the account to trade is sub (0x…)"),
+              hint="only when the account to trade is sub (0x…, or HL:0x…)"),
         Field("dexes", "HIP-3 dexes", "json", "list", default=("xyz",),
               hint="comma-separated builder dexes (xyz for xyz:EUR); empty = main dex"),
     )),
@@ -267,6 +316,7 @@ KINDS: dict[str, Kind] = {k.id: k for k in (
               hint="a market this far from the others' median is left out"),
         Field("stale_s", "Stale after (s)", "json", "number", default=30),
         Field("hz", "Quotes per second", "json", "number", default=20),
+        LISTEN_HOST,
     )),
     Kind("ctrader", "cTrader", "ct_gateway_token", 5625, (
         Field("network", "Account", "json", "select", options=("demo", "live"),
@@ -435,6 +485,13 @@ def _is_address(s: str) -> bool:
     return bool(re.fullmatch(r"0x[0-9a-fA-F]{40}", s))
 
 
+def hl_address(s) -> str:
+    """An address as Hyperliquid's site copies it (``HL:0x…``, the prefix in
+    any case, spaces around) as the plain ``0x…`` the gateway signs with."""
+    s = str(s or "").strip()
+    return re.sub(r"(?i)^hl\s*:\s*", "", s)
+
+
 def save(ws, kind: str, name: str, values: dict, *, create: bool) -> tuple[Path, list[str]]:
     """Create (``create``) or update the gateway; returns its folder and
     what was written, as NAMES. A blank secret keeps what is saved."""
@@ -542,6 +599,13 @@ def _write(ws, k: Kind, folder: Path, values: dict, *, create: bool) -> list[str
     if k.id == "ccxt" and not shows(k.id, "region", str(raw.get("exchange") or "")):
         raw.pop("region", None)                  # an OKX setting: the config refuses it elsewhere
     if k.id == "hyperliquid":
+        main = updates.get("hyperliquid_wallet_address")
+        if main:
+            main = hl_address(main)
+            if not _is_address(main):
+                raise SetupError("Main account address: 0x + 40 hex characters "
+                                 "(HL:0x… is fine too)")
+            updates["hyperliquid_wallet_address"] = main
         _hl_account(raw, env, values, updates)
         if raw.get("network") == "testnet":
             raw["dexes"] = []
@@ -591,11 +655,11 @@ def _hl_account(raw: dict, env: dict, values: dict, updates: dict) -> None:
         raw["accounts"] = ["main"]
         return
     name = accts[0] if accts[0] != "main" else "sub"
-    addr = str(values.get("sub_account_address") or "").strip()
+    addr = hl_address(values.get("sub_account_address"))
     if not addr:
-        addr = env.get(HL_SUB_PREFIX + name, "")
+        addr = hl_address(env.get(HL_SUB_PREFIX + name, ""))
     if not _is_address(addr):
-        raise SetupError("Sub-account address: 0x + 40 hex characters")
+        raise SetupError("Sub-account address: 0x + 40 hex characters (HL:0x… is fine too)")
     main = str(updates.get("hyperliquid_wallet_address")
                or env.get("hyperliquid_wallet_address") or "")
     if addr.lower() == main.lower():

@@ -290,12 +290,18 @@ class PanelServer(Server):
             window = -1
         if window not in feed.WINDOWS:
             return web.json_response({"error": "unknown window"}, status=400)
+        try:
+            tf = int(request.query.get("tf", "0"))
+        except ValueError:
+            tf = -1
+        if tf not in feed.TIMEFRAMES:
+            return web.json_response({"error": "unknown timeframe"}, status=400)
         key = request.query.get("key", "")
         loop = asyncio.get_running_loop()
         s = await loop.run_in_executor(None, lambda: data.strategies(ws).get(key))
         if s is None:
             return web.json_response({"error": "no such strategy"}, status=404)
-        doc = await loop.run_in_executor(None, feed.reader().history, ws, s, window)
+        doc = await loop.run_in_executor(None, feed.reader().history, ws, s, window, tf)
         return web.json_response(doc, headers={"Cache-Control": "no-store"})
 
     async def handle_book(self, request: web.Request):
@@ -321,6 +327,7 @@ class PanelServer(Server):
             doc = await loop.run_in_executor(None, r.book if what == "book" else r.trades, s)
         except Exception as e:                               # noqa: BLE001
             doc = {"bids": [], "asks": [], "ours": [], "error": f"{type(e).__name__}: {e}"[:200]}
+        doc["panel"] = bars.panel_options(s)            # the type's own book options
         return web.json_response(doc, headers={"Cache-Control": "no-store"})
 
     def _workspace_named(self, raw: str):
@@ -401,8 +408,9 @@ class PanelServer(Server):
         app.router.add_get("/api/chart", self.handle_chart)
         app.router.add_get("/api/feed", self.handle_feed)
         app.router.add_get("/api/book", self.handle_book)
-        app.router.add_get(apps.APPS["simulator"][1], self.handle_simulator_index)
-        app.router.add_get("/ws/simulator", self.handle_simulator_websocket)
+        if apps.enabled("simulator"):             # off for now: atjte.panel.apps
+            app.router.add_get(apps.APPS["simulator"][1], self.handle_simulator_index)
+            app.router.add_get("/ws/simulator", self.handle_simulator_websocket)
         if apps.enabled("backtester"):            # off for now: atjte.panel.apps
             app.router.add_get(apps.APPS["backtester"][1], self.handle_backtester_index)
             app.router.add_get("/ws/backtester", self.handle_backtester_websocket)

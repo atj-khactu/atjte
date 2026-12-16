@@ -88,12 +88,26 @@ def main(argv=None) -> int:
         print(f"{cfg.name}: the ATJ Feed gateway needs the websockets package "
               f"(pip install \"atjte[atjfeed]\")")
         return 2
+    from atjte.gateways.remote import RemoteError, resolve_listen_host
+    try:
+        host = resolve_listen_host(cfg.listen_host)
+    except RemoteError as e:
+        print(f"{cfg.name}: cannot start — {e}")
+        return 2
     up = FeedUpstream(cfg.bases, cfg.venues, hz=cfg.hz, stale_s=cfg.stale_s,
                       outlier_bps=cfg.outlier_bps, min_vol_usd=cfg.min_vol_usd, log=log)
+    minutes = cfg.dir / "history_1m.json"
+    try:
+        n = up.load_minutes(json.loads(minutes.read_text(encoding="utf-8")))
+        log(f"{cfg.name}: {n} minute(s) of the 24 h history reloaded")
+    except (OSError, ValueError):
+        pass
     up.start()
     write_state(cfg.dir / C.MARKETS_NAME, {"t": time.time(), "dataset": DATASET,
                                             "markets": up.market_rows()})
-    gw = DatabentoGateway(up, port=cfg.listen_port, token=cfg.token,
+    if host != "127.0.0.1":
+        log(f"{cfg.name}: serving the TAILNET on {host}:{cfg.listen_port} (not loopback)")
+    gw = DatabentoGateway(up, host=host, port=cfg.listen_port, token=cfg.token,
                           allowed_clients=set(cfg.clients), log=log,
                           label="atj feed gateway", source="ATJ Feed")
     gw.start()
@@ -105,12 +119,42 @@ def main(argv=None) -> int:
     # lease, so a panel killed outright cannot leave this gateway running
     SD.discard_stale_request(cfg.dir)
     lease = SD.PanelLease(SD.GATEWAY_LEASE_S)
+    saved_t = time.time()
+
+    def save_minutes() -> None:
+        try:
+            write_state(minutes, up.dump_minutes())
+        except Exception as e:                               # noqa: BLE001
+            log(f"{cfg.name}: the 24 h history was not saved ({type(e).__name__}: {e})")
+
+    def backfill() -> None:
+        # the day's minutes this feed has no record of (it was not running,
+        # every venue was down), from the venues' public 1 m candles: at
+        # start, then every few minutes (beside the live feed: a slow REST
+        # call holds nothing up)
+        from . import backfill as BF
+        tries: dict = {}
+        first = True
+        while first or not stop.wait(BF.EVERY_S):
+            try:
+                if BF.run(up, log, tries=tries, recent_s=0.0 if first else BF.RECENT_S):
+                    save_minutes()
+            except Exception as e:                           # noqa: BLE001
+                log(f"{cfg.name}: today's history was not backfilled ({type(e).__name__}: {e})")
+            first = False
+
+    threading.Thread(target=backfill, name="atjfeed-backfill", daemon=True).start()
+
     try:
         while not stop.wait(1.0):
+            if time.time() - saved_t >= 60.0:
+                saved_t = time.time()
+                save_minutes()
             s = gw.status()
             write_state(state, {"name": cfg.name, "pid": os.getpid(), "t": time.time(),
                                 "dialect": "atjfeed", "venue": "atjfeed",
-                                "listen_port": gw.port, "clients_allowed": list(cfg.clients),
+                                "listen_port": gw.port, "listen_host": host,
+                                "clients_allowed": list(cfg.clients),
                                 "token_set": bool(cfg.token), "dataset": DATASET,
                                 "bases": list(cfg.bases), "venues": list(cfg.venues), **s})
             if SD.daemon_tick(cfg.dir, None, lease, log):
@@ -121,6 +165,7 @@ def main(argv=None) -> int:
     finally:
         gw.stop()
         up.stop()
+        save_minutes()
         try:
             state.unlink()
         except OSError:

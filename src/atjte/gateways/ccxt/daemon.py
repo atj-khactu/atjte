@@ -169,7 +169,18 @@ def main(argv=None) -> int:
                      log=log)
     gw.start()
     from atjte.gateways.accounts import AccountPublisher
-    accounts = AccountPublisher(cfg.dir, gw.account_snapshot, name=cfg.name, venue="ccxt",
+    build = gw.account_snapshot
+    if up.exchange_id == "okx":
+        # each account's NAV over the UTC day, net of transfers (nav_day.json)
+        from atjte.gateways import nav_day as ND
+
+        def _read(account: str, what: str, args: dict):
+            return gw._reads.get(account, what, args, lambda: up.read(account, what, args))
+        nav = ND.NavDay(cfg.dir, ND.okx_ledger(lambda a, w, x: up.read(a, w, x)),
+                        rates=lambda a: ND.usd_rates((_read(a, "fetch_balance", {}) or {}).get("info")),
+                        log=log)
+        build = lambda: nav.annotate(gw.account_snapshot())        # noqa: E731
+    accounts = AccountPublisher(cfg.dir, build, name=cfg.name, venue="ccxt",
                                 every_s=cfg.accounts_every_s,
                                 enabled=cfg.publish_accounts, log=log)
     accounts.start()

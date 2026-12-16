@@ -106,6 +106,78 @@ class ReaderTests(unittest.TestCase):
         self.assertIn("gateway down", out["error"])
         self.assertEqual(out["bids"], [])
 
+    def test_a_read_the_venue_refuses_keeps_the_lease(self):
+        """An answer (an argument the venue wants, a read it does not have)
+        is no broken connection: the lease stays (it used to reconnect at
+        every poll)."""
+        class ArgumentsRequired(Exception):
+            pass
+        self.r.book(self.s)
+        lease = next(iter(self.r._leases.values()))
+        def refuse(sym, since, limit):
+            raise ArgumentsRequired("fetchTrades() requires a user parameter")
+        lease[0].exchange.fetch_trades = refuse
+        out = self.r.trades(self.s)
+        self.assertIn("requires a user", out["error"])
+        self.assertIsNotNone(lease[0])                       # kept
+        self.clock[0] += 1.0
+        self.r.book(self.s)
+        self.assertEqual(len(self.connects), 1)
+        self.assertTrue(B.answered(RuntimeError("unknown read 'fetch_order_book'")))
+        self.assertFalse(B.answered(OSError("connection reset")))
+
+    def test_hyperliquid_trades_say_why_without_a_read(self):
+        s = NS(exchange="hyperliquid", symbol="XYZ-SP500/USDC:USDC", unit_label="SP500",
+               dir=Path("."))
+        out = self.r.trades(s)
+        self.assertIn("no public trades", out["error"])
+        self.assertEqual((out["trades"], self.connects), ([], []))
+        self.assertEqual(out["ours"][0]["side"], "buy")
+
+
+class LeaseNameTests(unittest.TestCase):
+    def test_each_lease_of_the_process_is_named_apart(self):
+        import os
+        from atjte import spread_history as sh
+        a, b = sh.lease_name(), sh.lease_name()
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.startswith(f"spread_history_{os.getpid()}"))
+
+
+
+class ContractSizeTests(unittest.TestCase):
+    def test_contracts_shown_in_base_units(self):
+        from types import SimpleNamespace as NS
+        from atjte.panel import book as B
+        self.assertEqual(B.contract_unit(NS(contract_size=0.001)), 0.001)
+        self.assertEqual(B.contract_unit(NS()), 1.0)
+        doc = B.shape({"bids": [[3688.2, 638]], "asks": [[3688.3, 25]]}, unit=0.001)
+        self.assertAlmostEqual(doc["bids"][0][1], 0.638)
+        rows = B.trades_rows([{"timestamp": 1, "price": 3688.2, "amount": 100, "side": "buy"}],
+                             unit=0.001)
+        self.assertAlmostEqual(rows[0][2], 0.1)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class AccountOrdersTests(unittest.TestCase):
+    """The account's other open orders on the market, from its gateway's
+    snapshot; the bot's own (owner "bot") are left to its heartbeat."""
+
+    def test_others_on_the_market_only(self):
+        from types import SimpleNamespace as NS
+        from unittest import mock
+        from atjte.panel import book as B
+        acc = {"accounts": [{"account": "main", "orders": [
+            {"symbol": "USDC/EUR", "side": "buy", "price": 0.9295, "remaining": 25000, "owner": "foreign"},
+            {"symbol": "USDC/EUR", "side": "sell", "price": 0.9296, "amount": 10, "owner": "bot"},
+            {"symbol": "USDT/EUR", "side": "sell", "price": 0.95, "remaining": 5, "owner": "foreign"}]}]}
+        g = NS(accounts_doc=acc, serves=lambda h, p: True)
+        s = NS(key="k_acct", symbol="USDC/EUR", exchange="okx", account="", gateway_port=1,
+               gateway_host="127.0.0.1", project_dir=Path(tempfile.mkdtemp()) / "strategies" / "p")
+        B._ACCT.clear()
+        with mock.patch.object(B.data, "gateways", return_value=[g]), \
+                mock.patch.object(B.data, "for_venue", return_value=[g]):
+            out = B.account_orders(s)
+        self.assertEqual(out, [{"side": "buy", "price": 0.9295, "size": 25000.0, "owner": "foreign"}])

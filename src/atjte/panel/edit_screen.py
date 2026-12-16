@@ -1,5 +1,6 @@
-"""The panel's yes / no dialog: a question and its buttons. (Settings are
-edited in place, :mod:`atjte.panel.settings_form`.)"""
+"""The panel's questions, drawn ON the page under the top bar (no pop-up
+window, no greyed page): yes / no with buttons, a line of text, and the
+dropdown menu. (Settings are edited in place, :mod:`atjte.panel.settings_form`.)"""
 from __future__ import annotations
 
 from typing import Optional
@@ -8,39 +9,73 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.screen import ModalScreen
 from textual.widgets import Button, OptionList, Static
 
 from .theme import AMBER, GREEN
 
 
-class ConfirmScreen(ModalScreen[Optional[str]]):
-    """A question with buttons ``[(id, label, danger)]``; dismissed with the
-    pressed button's id, or None (Esc)."""
+class _Prompt(Vertical):
+    """A question drawn ON the page, under the top bar (no pop-up window, no
+    greyed page): shown with :func:`ask`, answered with :meth:`dismiss`,
+    which removes it and calls back with the answer (None: Esc)."""
+
+    BINDINGS = [Binding("escape", "close", "close", show=False)]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._done = None
+        self._back = None
+
+    def dismiss(self, value=None) -> None:
+        done, back = self._done, self._back
+        self._done = None
+        if self.is_attached:
+            self.remove()
+        if back is not None and back.is_attached:
+            back.focus()
+        if done is not None:
+            done(value)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+def ask(app, prompt: "_Prompt", done=None) -> "_Prompt":
+    """Show *prompt* on the page now shown (one at a time); *done* gets the
+    answer."""
+    for old in app.screen.query(_Prompt):
+        old.dismiss(None)
+    prompt._done, prompt._back = done, app.focused
+    app.screen.mount(prompt)
+    return prompt
+
+
+class ConfirmScreen(_Prompt):
+    """A question with buttons ``[(id, label, danger)]``, on the page under
+    the top bar; answered with the pressed button's id, or None (Esc)."""
 
     DEFAULT_CSS = f"""
-    ConfirmScreen {{ align: center middle; background: #000000 60%; }}
-    #cf-box {{ width: 72; max-width: 95%; height: auto; border: round {AMBER};
-               background: #1a1a1a; padding: 1 2; }}
-    #cf-text {{ height: auto; }}
-    #cf-buttons {{ height: 1; margin: 1 0 0 0; }}
-    #cf-buttons Button {{ background: #11463a; color: {GREEN}; text-style: bold;
-                          min-width: 10; margin: 0 1 0 0; }}
-    #cf-buttons Button:focus {{ background: #00a37c; color: #1a1a1a; }}
-    #cf-buttons Button.-danger {{ background: #6b1f1f; color: #ffd6d6; }}
-    #cf-buttons Button.-danger:focus {{ background: #a33a3a; color: #ffffff; }}
+    ConfirmScreen {{ position: absolute; overlay: screen; offset: 0 1; width: 100%;
+                     height: auto; border: round {AMBER}; border-title-color: {AMBER};
+                     background: #1a1a1a; padding: 0 1; }}
+    ConfirmScreen #cf-row {{ height: auto; }}
+    ConfirmScreen #cf-text {{ width: 1fr; height: auto; }}
+    ConfirmScreen #cf-buttons {{ width: auto; height: 1; }}
+    ConfirmScreen #cf-buttons Button {{ background: #11463a; color: {GREEN}; text-style: bold;
+                          min-width: 10; margin: 0 0 0 1; }}
+    ConfirmScreen #cf-buttons Button:focus {{ background: #00a37c; color: #1a1a1a; }}
+    ConfirmScreen #cf-buttons Button.-danger {{ background: #6b1f1f; color: #ffd6d6; }}
+    ConfirmScreen #cf-buttons Button.-danger:focus {{ background: #a33a3a; color: #ffffff; }}
     """
-    BINDINGS = [Binding("escape", "close", "close", show=False)]
 
     def __init__(self, title: str, text: str, buttons: list) -> None:
         super().__init__()
         self.title_text, self.text, self.buttons = title, text, buttons
+        self.border_title = title
 
     def compose(self) -> ComposeResult:
-        t = Text(self.title_text + "\n", style=f"bold {AMBER}")
-        t.append(self.text)
-        with Vertical(id="cf-box"):
-            yield Static(t, id="cf-text")
+        with Horizontal(id="cf-row"):
+            yield Static(Text(self.text), id="cf-text")
             with Horizontal(id="cf-buttons"):
                 for bid, label, danger in self.buttons:
                     yield Button(label, id=f"cf-{bid}", compact=True,
@@ -54,9 +89,6 @@ class ConfirmScreen(ModalScreen[Optional[str]]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
         self.dismiss((event.button.id or "")[3:])
-
-    def action_close(self) -> None:
-        self.dismiss(None)
 
 
 class PopupMenu(OptionList):
@@ -135,48 +167,46 @@ def open_menu(screen, items: list, at: tuple[int, int], done,
     return menu
 
 
-class TextScreen(ModalScreen[Optional[str]]):
-    """A question answered with one line of text (prefilled with *value*);
-    dismissed with the text (OK / Enter), or None (Cancel / Esc). *check*
-    (text → why not, or None) keeps it open with the reason under it."""
+class TextScreen(_Prompt):
+    """A question answered with one line of text (prefilled with *value*), on
+    the page under the top bar; answered with the text (OK / Enter), or None
+    (Cancel / Esc). *check* (text → why not, or None) keeps it open with the
+    reason beside it."""
 
     DEFAULT_CSS = f"""
-    TextScreen {{ align: center middle; background: #000000 60%; }}
-    #tx-box {{ width: 72; max-width: 95%; height: auto; border: round {GREEN};
-               background: #1a1a1a; padding: 1 2; }}
-    #tx-text {{ height: auto; margin: 0 0 1 0; }}
-    #tx-box Input {{ background: #262626; }}
-    #tx-box Input:focus {{ background: #11463a; }}
-    #tx-msg {{ height: auto; }}
-    #tx-buttons {{ height: 1; margin: 1 0 0 0; }}
-    #tx-buttons Button {{ background: #11463a; color: {GREEN}; text-style: bold;
-                          min-width: 10; margin: 0 1 0 0; }}
-    #tx-buttons Button:focus {{ background: #00a37c; color: #1a1a1a; }}
+    TextScreen {{ position: absolute; overlay: screen; offset: 0 1; width: 100%;
+                  height: auto; border: round {GREEN}; border-title-color: {GREEN};
+                  background: #1a1a1a; padding: 0 1; }}
+    TextScreen #tx-text {{ height: auto; color: #9e9e9e; }}
+    TextScreen #tx-row {{ height: 1; margin: 1 0 0 0; }}
+    TextScreen Input {{ width: 1fr; background: #262626; }}
+    TextScreen Input:focus {{ background: #11463a; }}
+    TextScreen #tx-msg {{ height: auto; }}
+    TextScreen #tx-row Button {{ background: #11463a; color: {GREEN}; text-style: bold;
+                          min-width: 10; margin: 0 0 0 1; }}
+    TextScreen #tx-row Button:focus {{ background: #00a37c; color: #1a1a1a; }}
     """
-    BINDINGS = [Binding("escape", "close", "close", show=False)]
 
     def __init__(self, title: str, text: str, value: str = "", ok: str = "OK",
                  check=None) -> None:
         super().__init__()
         self.title_text, self.text, self.value, self.ok, self.check = (
             title, text, value, ok, check)
+        self.border_title = title
 
     def compose(self) -> ComposeResult:
         from textual.widgets import Input
-        t = Text(self.title_text + "\n", style=f"bold {GREEN}")
-        t.append(self.text)
-        with Vertical(id="tx-box"):
-            yield Static(t, id="tx-text")
+        yield Static(Text(self.text), id="tx-text")
+        with Horizontal(id="tx-row"):
             yield Input(self.value, id="tx-input", compact=True)
-            yield Static(id="tx-msg")
-            with Horizontal(id="tx-buttons"):
-                yield Button(self.ok, id="tx-ok", compact=True)
-                yield Button("Cancel", id="tx-cancel", compact=True)
+            yield Button(self.ok, id="tx-ok", compact=True)
+            yield Button("Cancel", id="tx-cancel", compact=True)
+        yield Static(id="tx-msg")
 
     def on_mount(self) -> None:
         self.query_one("#tx-input").focus()
 
-    def _done(self) -> None:
+    def _ok(self) -> None:
         value = self.query_one("#tx-input").value.strip()
         why = self.check(value) if self.check else None
         if why:
@@ -186,14 +216,11 @@ class TextScreen(ModalScreen[Optional[str]]):
 
     def on_input_submitted(self, event) -> None:
         event.stop()
-        self._done()
+        self._ok()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
         if event.button.id == "tx-ok":
-            self._done()
+            self._ok()
         else:
             self.dismiss(None)
-
-    def action_close(self) -> None:
-        self.dismiss(None)

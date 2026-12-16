@@ -62,6 +62,13 @@
     }
     return Math.min(d, 8);
   };
+  // a strategy type that asks for it (its manifest's panel.book_sizes "k": a
+  // USDC/EUR maker) reads its sizes in thousands, one decimal: 9.5k, 374.7k;
+  // a size under 50 reads <0.1k. Every other keeps its decimals.
+  const fmtK = (x) => (x == null || !isFinite(x)) ? "—"
+    : x < 50 ? "<0.1k" : fmt(x / 1000, 1) + "k";
+  const sizeFmt = (d, sd) => (d && d.panel && d.panel.book_sizes === "k") ? fmtK
+    : (x) => fmt(x, sd);
   const same = (a, b) => Math.abs(a - b) <= Math.max(1e-9, Math.abs(a) * 1e-12);
 
   // the levels a side, our orders merged in: a level of ours the book does not
@@ -83,19 +90,21 @@
   // rest: key, size, price)
   function tag(r) {
     if (!r.ours.length) return "";
+    // the account's other orders read the same, in amber (tr.acct)
     return [...new Set(r.ours.map((o) => o.side === "buy" ? "bid" : "ask"))].join(", ");
   }
 
-  function rowHtml(r, pd, sd, maxCum, side) {
+  function rowHtml(r, pd, sz, maxCum, side) {
     const w = maxCum > 0 ? Math.min(100, 100 * r.cum / maxCum) : 0;
     const bar = side === "asks" ? "rgba(255,107,107,0.13)" : "rgba(0,255,194,0.10)";
     const bg = r.ours.length ? "" : ` style="background:linear-gradient(to left, ${bar} ${w}%, transparent ${w}%)"`;
     const t = tag(r);
     const title = r.ours.length
-      ? ` title="${r.ours.map((o) => `${o.key || o.side} ${fmt(o.size, sd)} @ ${fmt(o.price, pd)}`).join("; ")}`
+      ? ` title="${r.ours.map((o) => `${o.acct ? "account (not this bot) " + o.side : o.key || o.side} ${sz(o.size)} @ ${fmt(o.price, pd)}`).join("; ")}`
         + (r.only ? " (not in the book read)" : "") + `"` : "";
-    return `<tr class="${r.ours.length ? "ours" : ""}"${title}${bg}><td class="px">${fmt(r.p, pd)}</td>`
-      + `<td>${fmt(r.q, sd)}</td><td class="cum">${fmt(r.cum, sd)}</td>`
+    const cls = !r.ours.length ? "" : r.ours.some((o) => !o.acct) ? "ours" : "acct";
+    return `<tr class="${cls}"${title}${bg}><td class="px">${fmt(r.p, pd)}</td>`
+      + `<td>${sz(r.q)}</td><td class="cum">${sz(r.cum)}</td>`
       + `<td class="tag">${t ? "◂ " + t : ""}</td></tr>`;
   }
 
@@ -125,15 +134,16 @@
     for (const u of document.querySelectorAll(".chb-unit")) u.textContent = doc.unit ? "Size " + doc.unit : "Size";
     const tr = doc.trades || [], ours = doc.ours || [], used = new Set();
     const pd = decimals(tr.map((t) => t[1])), sd = Math.max(4, Math.min(8, decimals(tr.map((t) => t[2]))));
+    const sz = sizeFmt(doc, sd);
     const keyOf = (t) => t.join("|");
     const fresh = seen.size > 0;
     const html = tr.map((t) => {
       const o = ourFill(t, ours, used), k = keyOf(t);
       const cls = [t[3] || "", o ? "ours" : "", fresh && !seen.has(k) ? "new" : ""].join(" ").trim();
       const tagTxt = o ? `◂ ${o.side === "buy" ? "bought" : "sold"}` : "";
-      const tip = o ? ` title="we ${o.side === "buy" ? "bought" : "sold"} ${fmt(o.amount, sd)} @ ${fmt(o.price, pd)}${o.role ? " (" + o.role + ")" : ""}"` : "";
+      const tip = o ? ` title="we ${o.side === "buy" ? "bought" : "sold"} ${sz(o.amount)} @ ${fmt(o.price, pd)}${o.role ? " (" + o.role + ")" : ""}"` : "";
       return `<tr class="${cls}"${tip}><td class="l">${hms(t[0])}</td><td class="px">${fmt(t[1], pd)}</td>`
-        + `<td>${fmt(t[2], sd)}</td><td class="tag">${tagTxt}</td></tr>`;
+        + `<td>${sz(t[2])}</td><td class="tag">${tagTxt}</td></tr>`;
     }).join("");
     body.innerHTML = html || `<tr><td colspan="4" class="l">no trades yet</td></tr>`;
     seen = new Set(tr.map(keyOf));
@@ -155,17 +165,21 @@
     const asksEl = el("chb-asks"), bidsEl = el("chb-bids"), midEl = el("chb-mid");
     if (!doc) { st.textContent = "loading…"; st.className = ""; return; }
     for (const u of document.querySelectorAll(".chb-unit")) u.textContent = doc.unit ? "Size " + doc.unit : "Size";
-    const ours = doc.ours || [];
+    const mine = doc.ours || [];
+    // the account's other open orders (another program's): marked apart
+    const acct = (doc.account || []).map((o) => ({ ...o, acct: true }));
+    const ours = mine.concat(acct);
     const n = depth();
     const bids = levels(doc.bids || [], ours, "bids", n), asks = levels(doc.asks || [], ours, "asks", n);
     const pd = decimals([...bids, ...asks].map((r) => r.p));
     const sd = Math.max(4, Math.min(8, decimals([...bids, ...asks].map((r) => r.q))));
+    const sz = sizeFmt(doc, sd);
     let c = 0; for (const r of bids) { c += r.q; r.cum = c; }
     c = 0; for (const r of asks) { c += r.q; r.cum = c; }
     const maxCum = Math.max(bids.length ? bids[bids.length - 1].cum : 0, asks.length ? asks[asks.length - 1].cum : 0);
     // asks: best at the bottom, next to the spread
-    asksEl.innerHTML = asks.slice().reverse().map((r) => rowHtml(r, pd, sd, maxCum, "asks")).join("");
-    bidsEl.innerHTML = bids.map((r) => rowHtml(r, pd, sd, maxCum, "bids")).join("");
+    asksEl.innerHTML = asks.slice().reverse().map((r) => rowHtml(r, pd, sz, maxCum, "asks")).join("");
+    bidsEl.innerHTML = bids.map((r) => rowHtml(r, pd, sz, maxCum, "bids")).join("");
     const bb = (doc.bids || [])[0], ba = (doc.asks || [])[0];
     if (bb && ba) {
       const mid = (bb[0] + ba[0]) / 2, spr = ba[0] - bb[0];
@@ -177,7 +191,8 @@
     if (doc.error) {
       st.textContent = "book: " + doc.error; st.className = "err";
     } else {
-      st.textContent = `${doc.exchange || ""} ${doc.symbol || ""} · ${ours.length} order${ours.length === 1 ? "" : "s"} of ours`
+      st.textContent = `${doc.exchange || ""} ${doc.symbol || ""} · ${mine.length} order${mine.length === 1 ? "" : "s"} of ours`
+        + (acct.length ? ` · ${acct.length} other${acct.length === 1 ? "" : "s"} on the account` : "")
         + (age != null && age > 5 ? ` · ${age.toFixed(0)}s old` : "");
       st.className = age != null && age > 5 ? "err" : "";
     }
@@ -209,7 +224,12 @@
     }
     draw();
   }
-  new MutationObserver(() => { doc = null; poll(true); })
-    .observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ["data-key"] });
+  // a strategy change: forget the last one's data at once (a write of the
+  // same key is not one)
+  new MutationObserver((recs) => {
+    if (!recs.some((r) => r.oldValue !== r.target.getAttribute("data-key"))) return;
+    doc = null; poll(true);
+  }).observe(document.documentElement,
+             { subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ["data-key"] });
   poll();
 })();

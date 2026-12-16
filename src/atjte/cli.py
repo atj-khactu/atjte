@@ -34,7 +34,8 @@ from typing import Optional, Sequence
 
 COMMANDS = ("bot", "migrate", "workspace", "version", "mt5-probe", "report",
             "backfill", "fixcheck", "gateway", "reporter", "spread-history",
-            "account-ledger", "panel", "simulator", "backtester", "backtest")
+            "account-ledger", "panel", "simulator", "backtester", "backtest", "gateway-host",
+            "remote-gateway")
 
 #: what each gateway kind speaks to its platform with — most are imported
 #: lazily, so a missing one shows only when that gateway starts
@@ -102,6 +103,27 @@ def _parser() -> argparse.ArgumentParser:
                     help="allow --send against a NON-sandbox gateway")
     fx.add_argument("--json", dest="fix_json", action="store_true",
                     help="only the JSON object, nothing on stderr")
+
+    gh = sub.add_parser("gateway-host", help="run this machine as a GATEWAY HOST: gateways "
+                                             "(MT5, Databento) for bots on other machines, "
+                                             "over Tailscale, with a page to run them")
+    gh.add_argument("--dir", type=Path, default=None,
+                    help="its folder (default ~/atjte-gateway-host): a workspace of gateways")
+    gh.add_argument("--port", type=int, default=None,
+                    help="the page and status port (default 8790)")
+    gh.add_argument("--show-key", action="store_true",
+                    help="print the page's admin key and exit")
+    rg = sub.add_parser("remote-gateway", help="this workspace's gateways on OTHER machines "
+                                               "(a gateway host's connection strings)")
+    rg_sub = rg.add_subparsers(dest="rg_command", required=True)
+    rga = rg_sub.add_parser("add", help="register a gateway from its connection string")
+    rga.add_argument("connection", nargs="?", default=None,
+                     help="atjgw://… (omit it to paste it at a prompt, unechoed)")
+    rga.add_argument("--name", default="", help="its name here (default: its own)")
+    rga.add_argument("--replace", action="store_true", help="update an entry of that name")
+    rg_sub.add_parser("list", help="list the registered remote gateways")
+    rgr = rg_sub.add_parser("remove", help="unregister one (it runs on, on its host)")
+    rgr.add_argument("name")
 
     pn = sub.add_parser("panel", help="the Strategy Panel: the workspace's Single-Exchange "
                                       "strategies in the terminal, or --web in the browser "
@@ -247,6 +269,35 @@ def _parser() -> argparse.ArgumentParser:
                          "from its last bar instead of fetching the whole window")
     sh.add_argument("--out", type=Path, default=None, help="the JSON file to write")
     return p
+
+
+def _remote_gateway(args) -> int:
+    from atjte import workspace
+    from atjte.gateways import remote
+    ws = workspace.current()
+    try:
+        if args.rg_command == "add":
+            text = args.connection
+            if not text:
+                import getpass
+                text = getpass.getpass("connection string (atjgw://…): ")
+            r = remote.add(ws, text, args.name, replace=args.replace)
+            print(f"added {r.name}: {r.kind} at {r.host}:{r.port} (status :{r.status_port}); "
+                  f"its token is {r.token_name} in {ws.env_file}")
+        elif args.rg_command == "list":
+            rows = remote.entries(ws)
+            if not rows:
+                print("no remote gateway in this workspace")
+            for r in rows:
+                print(f"{r.name:<20} {r.kind:<10} {r.host}:{r.port}  status :{r.status_port}"
+                      + (f"  (there: {r.source})" if r.source and r.source != r.name else ""))
+        elif args.rg_command == "remove":
+            remote.remove(ws, args.name)
+            print(f"removed {args.name} (it runs on, on its host)")
+    except remote.RemoteError as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def _console_safe() -> None:
@@ -575,6 +626,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.command == "types":
         return _types_cmd(args)
+    if args.command == "gateway-host":
+        from atjte import gateway_host
+        return gateway_host.main(args.dir, args.port or gateway_host.DEFAULT_PORT,
+                                 show_key=args.show_key)
+    if args.command == "remote-gateway":
+        return _remote_gateway(args)
     if args.command == "panel":
         return _panel_cmd(args)
     if args.command == "simulator":

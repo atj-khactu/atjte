@@ -151,6 +151,10 @@ class DayBook:
     fills: int = 0
     halted: Optional[str] = None
     seen: list = field(default_factory=list)
+    #: MAX_DAILY_DRAWDOWN_USD: the day's high PnL (held, not a blip) and the
+    #: day's capital (quote ccy) a '1%' limit is a share of
+    peak: Optional[float] = None
+    capital: Optional[float] = None
 
     def fill(self, side: str, units: float, price: float, fee: float = 0.0) -> None:
         sign = 1.0 if side == "buy" else -1.0
@@ -167,14 +171,15 @@ class DayBook:
     def to_dict(self) -> dict:
         return {"day": self.day, "pos0": self.pos0, "mid0": self.mid0, "cash": self.cash,
                 "fees": self.fees, "notional": self.notional, "fills": self.fills,
-                "halted": self.halted}
+                "halted": self.halted, "peak": self.peak, "capital": self.capital}
 
     @classmethod
     def from_dict(cls, d: dict) -> "DayBook":
         return cls(day=str(d.get("day") or ""), pos0=float(d.get("pos0") or 0.0),
                    mid0=d.get("mid0"), cash=float(d.get("cash") or 0.0),
                    fees=float(d.get("fees") or 0.0), notional=float(d.get("notional") or 0.0),
-                   fills=int(d.get("fills") or 0), halted=d.get("halted"))
+                   fills=int(d.get("fills") or 0), halted=d.get("halted"),
+                   peak=d.get("peak"), capital=d.get("capital"))
 
 
 def day_totals(books: list[tuple[DayBook, float, Optional[float]]]) -> tuple[Optional[float], float]:
@@ -187,6 +192,19 @@ def day_totals(books: list[tuple[DayBook, float, Optional[float]]]) -> tuple[Opt
         pnl = None if (pnl is None or p is None) else pnl + p
         notional += book.notional
     return pnl, notional
+
+
+def drawdown_limit(setting, capital: Optional[float]) -> Optional[float]:
+    """MAX_DAILY_DRAWDOWN_USD in the quote currency: a number as it is, or
+    ``'1%'`` of the day's *capital* (None while that is unknown, or off)."""
+    if setting is None or setting == "" or setting is False:
+        return None
+    text = str(setting).strip()
+    if text.endswith("%"):
+        pct = float(text[:-1])
+        return None if not capital or pct <= 0 else capital * pct / 100.0
+    v = float(text)
+    return v if v > 0 else None
 
 
 def limit_reasons(book: DayBook, pnl: Optional[float], *, max_loss: Optional[float],

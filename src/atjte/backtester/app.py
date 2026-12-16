@@ -41,7 +41,7 @@ from .. import clock as _clock
 from ..panel import apps, workspaces
 from ..panel.app import CSS as PANEL_CSS
 from ..panel.app import CREDIT
-from ..panel.edit_screen import TextScreen, open_menu
+from ..panel.edit_screen import TextScreen, ask, open_menu
 from ..panel.pickers import CSS as PICKER_CSS
 from ..panel.pickers import Picker, picker
 from ..panel.theme import AMBER, DIM, GREEN, RED
@@ -934,7 +934,7 @@ class BacktesterApp(App):
             self.error("")
             self.say(d, "step", f"saved preset {out['preset']} of {out['template']}"
                                 + (" (template copied to packages)" if out["copied"] else ""))
-        self.push_screen(TextScreen("To the Strategy Panel", text, default, "Save", check),
+        ask(self, TextScreen("To the Strategy Panel", text, default, "Save", check),
                          done)
 
     # ── Lambda ───────────────────────────────────────────────────────────────
@@ -1211,7 +1211,7 @@ class BacktesterApp(App):
                 if name and name.strip():
                     notebook.make_folder(self.ws, name)
                     self.reload_files()
-            self.push_screen(TextScreen("New folder", "Its name (a/b for a folder in a "
+            ask(self, TextScreen("New folder", "Its name (a/b for a folder in a "
                                         "folder):", "", "Create"), made)
         elif bid == "b-run":
             self.action_run()
@@ -1315,7 +1315,7 @@ class BacktesterApp(App):
                 self.reload_files()
                 self.render_page()
             what_ = "backtest" if kind == "file" else "folder"
-            self.push_screen(TextScreen(
+            ask(self, TextScreen(
                 f"Rename {name}", f"The {what_}'s new name"
                 + (" (its runs, notes and chat stay with it)." if kind == "file"
                    else " (its backtests move with it)."), name, "Rename", check), renamed)

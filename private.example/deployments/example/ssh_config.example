@@ -1,0 +1,13 @@
+# Copy to ssh_config and fill in <...>.
+# Use, from the repository root: ssh -F private/deployments/<name>/ssh_config <server>
+# The key: ssh-keygen -t ed25519 -N "" -C atj -f private/deployments/<name>/id_ed25519
+# (on Google Cloud the comment, atj, becomes the user name: see docs/deploy-gcp.md)
+Host <server>
+    HostName <ip>
+    User atj
+    IdentityFile ~/PycharmProjects/atjte-trading/private/deployments/<name>/id_ed25519
+    IdentitiesOnly yes
+    UserKnownHostsFile ~/PycharmProjects/atjte-trading/private/deployments/<name>/known_hosts
+    StrictHostKeyChecking accept-new
+    ServerAliveInterval 30
+    ConnectTimeout 15

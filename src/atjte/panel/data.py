@@ -82,6 +82,8 @@ class Strategy:
     live_setting: bool                # LIVE_TRADING as the file says
     #: the loopback port of the gateway its project leases (None: no gateway)
     gateway_port: Optional[int] = None
+    #: ... and its address: 127.0.0.1, or a remote gateway's Tailscale address
+    gateway_host: str = "127.0.0.1"
     #: the other markets it trades (its type's "market_inputs" values, the
     #: perp of a carry, say): shown beside its symbol
     extra_symbols: tuple = ()
@@ -141,6 +143,19 @@ def _gateway_port(lit: dict) -> Optional[int]:
     return port
 
 
+def _gateway_host(lit: dict) -> str:
+    opts = lit.get("VENUE_CLIENT_OPTIONS")
+    h = opts.get("gateway_host") if isinstance(opts, dict) else None
+    return str(h).strip() if isinstance(h, str) and h.strip() else "127.0.0.1"
+
+
+def same_host(a: str, b: str) -> bool:
+    """One gateway address: equal, or both loopback."""
+    from ..gateways.remote import is_loopback
+    a, b = str(a or "").strip(), str(b or "").strip()
+    return a == b or (is_loopback(a) and is_loopback(b))
+
+
 def strategies(ws) -> dict[str, Strategy]:
     """Every Single-Exchange strategy in the workspace, by key, sorted."""
     out: dict[str, Strategy] = {}
@@ -196,7 +211,8 @@ def strategies(ws) -> dict[str, Strategy]:
                 account=str(lit.get("ACCOUNT") or ""),
                 unit_label=str(lit.get("UNIT_LABEL") or "units"),
                 live_setting=bool(vals.get("LIVE_TRADING")),
-                gateway_port=_gateway_port(lit), extra_symbols=tuple(extra),
+                gateway_port=_gateway_port(lit), gateway_host=_gateway_host(lit),
+                extra_symbols=tuple(extra),
                 display_name=display_name(proj))
     return out
 
@@ -739,6 +755,33 @@ class Gateway:
         return self.state_age_s is not None and self.state_age_s < GATEWAY_FRESH_S
 
     @property
+    def remote(self) -> Optional[dict]:
+        """A REMOTE gateway's ``{host, status_port, source, error}`` (it runs
+        on a gateway host: :mod:`atjte.panel.remote_mirror`), else None."""
+        r = self.config.get("_remote")
+        return r if isinstance(r, dict) else None
+
+    @property
+    def host(self) -> str:
+        """The address its clients connect to: a remote gateway's Tailscale
+        address, a local one's own (127.0.0.1 unless it listens on the
+        tailnet)."""
+        if self.remote is not None:
+            return str(self.remote["host"])
+        h = self.state.get("listen_host") if self.running else None
+        if h:
+            return str(h)
+        v = str(self.config.get("listen_host") or "127.0.0.1")
+        if v == "tailscale":
+            from ..gateways.remote import tailscale_ipv4
+            return tailscale_ipv4() or "127.0.0.1"
+        return v
+
+    def serves(self, host: str, port: Optional[int]) -> bool:
+        """Is it the gateway at *host*:*port*?"""
+        return port is not None and self.port == port and same_host(self.host, host)
+
+    @property
     def exchange(self) -> str:
         """The venue it serves: a CCXT gateway's ``exchange``, else its kind's."""
         if self.kind == "ccxt":
@@ -829,6 +872,30 @@ def gateways(ws) -> list[Gateway]:
                         _read_json(d / ACCOUNTS_NAME),
                         "" if cfg is not None else "gateway.json does not parse")
             out.append(g)
+    out += remote_gateways(ws)
+    return out
+
+
+def remote_gateways(ws) -> list[Gateway]:
+    """The workspace's REMOTE gateways, from their mirrored folders
+    (:mod:`atjte.panel.remote_mirror`, whose poller this starts)."""
+    from ..gateways import remote
+    from . import remote_mirror
+    entries = remote.entries(ws)
+    if not entries:
+        return []
+    remote_mirror.ensure(ws)
+    out = []
+    for r in entries:
+        cfg = {**(_read_json(r.dir / remote_mirror.CONFIG) or {}),
+               "name": r.name, "listen_port": r.port, "listen_host": r.host,
+               "_remote": {"host": r.host, "status_port": r.status_port, "source": r.source,
+                           "error": remote_mirror.error_of(r.dir)}}
+        st = _read_json(r.dir / GATEWAY_STATE) or {}
+        t = st.get("t")
+        age = (time.time() - float(t)) if isinstance(t, (int, float)) else None
+        out.append(Gateway(r.kind, r.name, r.dir, cfg, age, st,
+                           _read_json(r.dir / ACCOUNTS_NAME)))
     return out
 
 
@@ -840,10 +907,39 @@ def strategy_gateways(strats: dict, gws: list[Gateway]) -> dict[str, str]:
         port = s.gateway_port
         if port is None or not s.exchange:
             continue
-        g = next((g for g in for_venue(gws, s.exchange) if g.port == port), None)
+        g = next((g for g in for_venue(gws, s.exchange) if g.serves(s.gateway_host, port)),
+                 None)
         if g is not None:
             out[key] = g.name
     return out
+
+
+def nav_today(s: Strategy, g: Optional[Gateway], now: Optional[float] = None) -> Optional[dict]:
+    """The strategy's ACCOUNT's NAV change today, net of transfers, as its
+    gateway publishes it (``nav_day``, :mod:`atjte.gateways.nav_day`):
+    ``{"pnl", "currency", "since", "midnight"}``, or None where the gateway
+    keeps none, or it is another day's (in the timezone the gateway keeps
+    its day in, UTC when it names none)."""
+    doc = (g.accounts_doc if g is not None else None) or {}
+    name = s.account or "main"
+    acc = next((a for a in doc.get("accounts") or [] if (a.get("account") or "main") == name),
+               None)
+    d = (acc or {}).get("nav_day")
+    if not isinstance(d, dict) or _num(d.get("pnl")) is None:
+        return None
+    now = time.time() if now is None else now
+    today = time.strftime("%Y-%m-%d", time.gmtime(now))
+    if d.get("tz"):
+        try:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            today = datetime.fromtimestamp(now, ZoneInfo(str(d["tz"]))).strftime("%Y-%m-%d")
+        except Exception:                                    # noqa: BLE001
+            pass
+    if d.get("day") != today:
+        return None
+    return {"pnl": _num(d["pnl"]), "currency": str(d.get("currency") or "USD"),
+            "since": _num(d.get("since")), "midnight": bool(d.get("midnight"))}
 
 
 def for_venue(gws: list[Gateway], exchange_id: str) -> list[Gateway]:

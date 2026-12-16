@@ -100,7 +100,15 @@
       #ch-price { position: relative; flex: 64 1 0; min-height: 0; }
       #ch-pnl-box { position: relative; flex: 36 1 0; min-height: 0; display: flex;
                     flex-direction: column; border-top: 1px solid #333333; margin-top: 4px; }
-      #ch-pnl { flex: 1 1 0; min-height: 0; }
+      #ch-pnl-box .ch-pnl-plot { position: relative; flex: 1 1 0; min-height: 0; }
+      #ch-cum-legend, #ch-nav-legend { position: static; padding: 6px 6px 2px;
+                                       border-top: 1px solid #333333; }
+      .ch-empty { position: absolute; inset: 0; display: flex; align-items: center; z-index: 2;
+                  justify-content: center; color: #9e9e9e; pointer-events: none; }
+      .ch-empty[hidden] { display: none; }
+      #ch:not(.-view-pnl) .ch-seg.-ccy { display: none; }
+      .ch-legend .dim { color: #9e9e9e; }
+      .ch-legend .stale { color: #fbbf24; }
       .ch-legend { position: absolute; z-index: 3; left: 6px; top: 4px; pointer-events: none;
                    color: #b3b3b3; white-space: nowrap; }
       #ch-pnl-legend { position: static; padding: 3px 6px 2px; }
@@ -129,6 +137,14 @@
       #ch.-view-chart #ch-price { flex: 0 0 auto; height: 33.3vh; }
       #ch.-view-chart #ch-pos { flex: 1 1 auto; max-height: none; }
       #ch-pos-head { color: #b3b3b3; margin-bottom: 3px; }
+      /* risk limits: a bar of how much of each limit today has used */
+      #ch-risk-table td.bar { width: 120px; }
+      #ch-risk-table .rbar { display: inline-block; width: 100px; height: 6px; background: #262626;
+                             vertical-align: 1px; }
+      #ch-risk-table .rbar i { display: block; height: 6px; background: #00a37c; }
+      #ch-risk-table .rbar i.warn { background: #fbbf24; }
+      #ch-risk-table .rbar i.hit { background: #ff6b6b; }
+      #ch-risk-table td.note { color: #9e9e9e; text-align: left; }
       #ch-pos-head .live { color: #00ffc2; }
       #ch-pos-head .stale { color: #fbbf24; }
       #ch-pos table { width: 100%; border-collapse: collapse; }
@@ -138,6 +154,7 @@
       #ch-pos th:first-child, #ch-pos td:first-child,
       #ch-pos th:nth-child(2), #ch-pos td:nth-child(2) { text-align: left; }
       #ch-pos tr.total td { border-top: 1px solid #555555; font-weight: 700; color: #ededed; }
+      #ch-pos tr.nav td { text-align: left; color: #d4d4d4; padding-top: 6px; white-space: normal; }
       #ch-pos .long { color: #00ffc2; }
       #ch-pos .short { color: #ff6b6b; }
       #ch-pos .dim { color: #6b6b6b; }
@@ -162,6 +179,7 @@
       #ch.-feed.-view-chart #ch-price, #ch.-feed.-view-chart #ch-tools .ch-seg,
       #ch.-feed.-view-chart #ch-status { display: none; }
       #chf-head { display: flex; align-items: center; gap: 12px; padding: 0 4px 4px; flex: none; color: #b3b3b3; }
+      #chf-head .chf-lbl { color: #9e9e9e; margin-right: 6px; }
       #chf-head label { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
       #chf-head input { accent-color: #00ffc2; margin: 0; }
       #chf-status { margin-left: auto; color: #9e9e9e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -203,6 +221,8 @@
       #chb-table td.tag { text-align: left; color: #00ffc2; font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
       #chb-table tr.ours td { background-color: #11463a; }
       #chb-table tr.ours td.px { font-weight: 700; }
+      #chb-table tr.acct td { background-color: #262626; }
+      #chb-table tr.acct td.tag { color: #fbbf24; }
       #chb-mid td { color: #b3b3b3; text-align: center; border-top: 1px solid #333333;
                     border-bottom: 1px solid #333333; padding: 2px 4px; }
       #chf-p1 { flex: 60 1 0; }
@@ -298,7 +318,8 @@
       </div>
       <div id="ch-feed">
         <div id="chf-head">
-          <select class="ch-select" id="chf-window" title="the time shown"></select>
+          <span><span class="chf-lbl">Range</span><select class="ch-select" id="chf-window" title="the time shown"></select></span>
+          <span><span class="chf-lbl">Timeframe</span><select class="ch-select" id="chf-tf" title="one point per bar, its last sample (raw: every sample, 0.2 s; past 15 min: 1m only)"></select></span>
           <label><input type="checkbox" id="chf-trades"> show trades</label>
           <span id="chf-status"></span>
         </div>
@@ -306,7 +327,7 @@
           <div id="chf-charts">
             <div class="chf-pane" id="chf-p1"><span class="t">market vs fair value</span>
               <div class="chf-legend" id="chf-legend"></div><canvas id="chf-price"></canvas></div>
-            <div class="chf-pane" id="chf-p2"><span class="t">premium vs fair value (bps): market / fair − 1</span>
+            <div class="chf-pane" id="chf-p2"><span class="t" id="chf-p2-title">premium vs fair value (bps): market / fair − 1</span>
               <div class="chf-legend" id="chf-legend2"></div><canvas id="chf-prem"></canvas></div>
           </div>
           <div class="chf-pane" id="chf-book"><span class="t">market</span>
@@ -324,12 +345,17 @@
       <div id="ch-price"><div id="ch-legend" class="ch-legend"></div></div>
       <div id="ch-pos"><div id="ch-pos-head"></div><table id="ch-pos-table"></table>
         <div class="sec-head" id="ch-vwap-head"></div><table id="ch-vwap-table"></table>
+        <div class="sec-head" id="ch-risk-head"></div><table id="ch-risk-table"></table>
         <div class="sec-head" id="ch-ord-head"></div><table id="ch-ord-table"></table>
         <div class="sec-head" id="ch-fill-head"></div><table id="ch-fill-table"></table>
       </div>
       <div id="ch-pnl-box">
         <div id="ch-pnl-legend" class="ch-legend"></div>
-        <div id="ch-pnl"></div>
+        <div id="ch-pnl" class="ch-pnl-plot"></div>
+        <div id="ch-cum-legend" class="ch-legend"></div>
+        <div id="ch-cum" class="ch-pnl-plot"></div>
+        <div id="ch-nav-legend" class="ch-legend"></div>
+        <div id="ch-nav" class="ch-pnl-plot"><div id="ch-nav-empty" class="ch-empty">the gateway keeps no NAV for this account</div></div>
         <div id="ch-pnl-empty">no realized PnL in this window</div>
       </div>
     </div>

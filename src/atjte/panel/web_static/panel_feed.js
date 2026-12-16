@@ -13,13 +13,40 @@
   const C = {
     bg: "#1a1a1a", field: "#262626", line: "#333333", border: "#555555", text: "#ededed",
     muted: "#b3b3b3", dim: "#9e9e9e", faint: "#6b6b6b", green: "#00ffc2", red: "#ff6b6b",
-    amber: "#fbbf24", purple: "#c792ea", font: '"Roboto Mono", Consolas, monospace',
+    amber: "#fbbf24", purple: "#c792ea", blue: "#7aa2f7", font: '"Roboto Mono", Consolas, monospace',
   };
-  const WINDOWS = [[60, "1m"], [300, "5m"], [900, "15m"]];
-  const cur = { window: 300, trades: localStorage.getItem("atjFeedTrades") !== "0" };
+  // the RANGE shown and the TIMEFRAME (the last sample of each bar; 0 = every
+  // sample). Past 15 min the gateway keeps one sample a minute: 1m only.
+  const WINDOWS = [[60, "1m"], [300, "5m"], [900, "15m"], [3600, "1h"], [7200, "2h"], [21600, "6h"], [43200, "12h"], [86400, "24h"]];
+  const TFS = [[0, "raw"], [1, "1s"], [5, "5s"], [15, "15s"], [60, "1m"]];
+  const FINE_S = 900;
+  const stored = (k, def, ok) => {
+    const raw = localStorage.getItem(k), v = +raw;
+    return raw !== null && ok.some((o) => o[0] === v) ? v : def;
+  };
+  const cur = { window: stored("atjFeedRange", 300, WINDOWS), tf: stored("atjFeedTf", 0, TFS),
+                trades: localStorage.getItem("atjFeedTrades") !== "0" };
+  const tfOf = () => cur.window > FINE_S ? Math.max(cur.tf, 60) : cur.tf;
   let doc = null, timer = null, busy = false, built = false, mouse = null;
+  // zoom / pan, the two charts together: null = the whole range; else the
+  // span shown (ms) and its right edge, or live: the right edge follows the
+  // newest data. ext: the data's own [first, last] time, set by draw()
+  let view = null, ext = null, drag = null, frame = 0;
+  const redraw = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; draw(); }); };
+  function setView(a, b) {
+    if (!ext) return;
+    const full = ext[1] - ext[0], span = Math.max(10000, Math.min(full, b - a));
+    if (span >= full) { view = null; redraw(); return; }
+    let t1 = Math.min(ext[1], Math.max(ext[0] + span, a + span));
+    if (b - a === span) t1 = Math.min(ext[1], Math.max(ext[0] + span, b));
+    view = { span, t1, live: t1 >= ext[1] - span * 0.005 };
+    redraw();
+  }
+  const viewRange = () => view && ext
+    ? (view.live ? [ext[1] - view.span, ext[1]] : [view.t1 - view.span, view.t1]) : null;
 
   const el = (id) => document.getElementById(id);
+  const esc = (x) => String(x).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   const box = () => el("ch");
   const active = () => {
     const b = box();
@@ -41,13 +68,30 @@
   function build() {
     if (built) return;
     built = true;
-    const sel = el("chf-window");
+    const sel = el("chf-window"), tfSel = el("chf-tf");
     for (const [s, label] of WINDOWS) {
       const o = document.createElement("option");
       o.value = String(s); o.textContent = label; o.selected = s === cur.window;
       sel.appendChild(o);
     }
-    sel.onchange = () => { cur.window = +sel.value; sel.blur(); poll(true); };
+    for (const [s, label] of TFS) {
+      const o = document.createElement("option");
+      o.value = String(s); o.textContent = label;
+      tfSel.appendChild(o);
+    }
+    const syncTf = () => {
+      for (const o of tfSel.options) o.disabled = cur.window > FINE_S && +o.value < 60;
+      tfSel.value = String(tfOf());
+    };
+    syncTf();
+    sel.onchange = () => {
+      cur.window = +sel.value; localStorage.setItem("atjFeedRange", String(cur.window));
+      view = null; syncTf(); sel.blur(); poll(true);
+    };
+    tfSel.onchange = () => {
+      cur.tf = +tfSel.value; localStorage.setItem("atjFeedTf", String(cur.tf));
+      tfSel.blur(); poll(true);
+    };
     const cb = el("chf-trades");
     cb.checked = cur.trades;
     cb.onchange = () => {
@@ -63,7 +107,69 @@
         tip();
       });
       cv.addEventListener("mouseleave", () => { mouse = null; tip(); });
+      // the wheel zooms the time axis around the cursor; a drag pans;
+      // a double-click shows the whole range again
+      cv.addEventListener("wheel", (e) => {
+        const g = cv._geo, r = viewRange() || ext;
+        if (!g || !r) return;
+        e.preventDefault();
+        const x = e.clientX - cv.getBoundingClientRect().left;
+        const f = Math.min(1, Math.max(0, (x - g.padL) / g.pw));
+        const k = Math.pow(1.0015, e.deltaY), at = r[0] + f * (r[1] - r[0]);
+        const span = (r[1] - r[0]) * k;
+        setView(at - f * span, at - f * span + span);
+      }, { passive: false });
+      const onAxis = (e) => cv._geo && e.clientX - cv.getBoundingClientRect().left > cv._geo.padL + cv._geo.pw + 12;
+      cv.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || !cv._geo || !cv._lohi) return;
+        e.preventDefault();               // no text selection while dragging
+        const g = cv._geo, [lo, hi] = cv._lohi;
+        if (onAxis(e)) {                  // the price scale: down stretches, up squeezes
+          drag = { cv, axis: true, y: e.clientY, lo, hi };
+          cv.style.cursor = "ns-resize";
+          return;
+        }
+        if (!ext) return;
+        const r = viewRange() || ext;
+        drag = { cv, x: e.clientX, y: e.clientY, r, per: (r[1] - r[0]) / g.pw, lo, hi,
+                 perY: (hi - lo) / g.ph, moved: false };
+        cv.style.cursor = "grabbing";
+      });
+      cv.addEventListener("dblclick", (e) => {
+        if (onAxis(e)) { cv._ymanual = null; redraw(); return; }    // the scale fits again
+        view = null;
+        for (const id of ["chf-price", "chf-prem"]) el(id)._ymanual = null;
+        redraw();
+      });
+      cv.addEventListener("mousemove", (e) => {
+        if (!drag) cv.style.cursor = onAxis(e) ? "ns-resize" : "grab";
+      });
+      cv.style.cursor = "grab";
     }
+    window.addEventListener("mousemove", (e) => {
+      if (!drag) return;
+      if (drag.axis) {
+        const k = Math.exp((drag.y - e.clientY) * 0.005), mid = (drag.lo + drag.hi) / 2,
+          half = (drag.hi - drag.lo) / 2 / k;
+        drag.cv._ymanual = [mid - half, mid + half];
+        redraw();
+        return;
+      }
+      if (drag.cv._ymanual) {             // a scale set by hand: the drag moves it up and down too
+        const dv = (e.clientY - drag.y) * drag.perY;
+        drag.cv._ymanual = [drag.lo + dv, drag.hi + dv];
+        drag.moved = true;
+        redraw();
+      }
+      const dt = (drag.x - e.clientX) * drag.per;
+      if (Math.abs(drag.x - e.clientX) > 2) drag.moved = true;
+      if (drag.moved) setView(drag.r[0] + dt, drag.r[1] + dt);
+    });
+    window.addEventListener("mouseup", () => {
+      if (!drag) return;
+      drag = null;
+      for (const id of ["chf-price", "chf-prem"]) el(id).style.cursor = "grab";
+    });
     window.addEventListener("resize", () => draw());
   }
 
@@ -89,9 +195,9 @@
   }
   function lineChart(canvas, series, opt) {
     const { zero = false, digits = 2, alt = null, bubbles = [], marks = [], hlines = [],
-            keep = "", empty = "waiting for the feed…" } = opt || {};
+            areas = [], keep = "", range = null, empty = "waiting for the feed…" } = opt || {};
     // a new window or strategy (keep): the kept scale and margin start again
-    if (canvas._keep !== keep) { canvas._keep = keep; canvas._yr = null; canvas._padR = 0; }
+    if (canvas._keep !== keep) { canvas._keep = keep; canvas._yr = null; canvas._padR = 0; canvas._ymanual = null; }
     const { ctx, w, h } = setup(canvas);
     canvas._bubbles = [];
     const padL = 6, padT = 6, padB = 20, ph = h - padT - padB;
@@ -104,13 +210,32 @@
       ctx.fillStyle = C.faint; ctx.fillText(empty, padL + 6, padT + 14); return;
     }
     let t0 = Infinity, t1 = -Infinity, lo = Infinity, hi = -Infinity;
-    for (const [t, v] of all) { t0 = Math.min(t0, t); t1 = Math.max(t1, t); lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    for (const [t, v] of all) { t0 = Math.min(t0, t); t1 = Math.max(t1, t); }
+    if (range) { t0 = range[0]; t1 = range[1]; }
+    // the price scale fits what is shown: zoomed in, only the visible points
+    // (a step line's value before the range is the one at its left edge)
+    for (const s of series) {
+      let prev = null;
+      for (const [t, v] of s.pts) {
+        if (v == null || !isFinite(v)) continue;
+        if (t < t0) { prev = v; continue; }
+        if (t > t1) break;
+        if (prev != null) { lo = Math.min(lo, prev); hi = Math.max(hi, prev); prev = null; }
+        lo = Math.min(lo, v); hi = Math.max(hi, v);
+      }
+    }
+    for (const m of marks) if (m.t >= t0 && m.t <= t1 && isFinite(m.v)) { lo = Math.min(lo, m.v); hi = Math.max(hi, m.v); }
+    for (const l of hlines) if (isFinite(l.v)) { lo = Math.min(lo, l.v); hi = Math.max(hi, l.v); }
+    if (!isFinite(lo)) { for (const [, v] of all) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }
     if (zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
     const pad = (hi - lo) * 0.08 || Math.abs(hi) * 1e-4 || 1; lo -= pad; hi += pad;
     // a steady scale: keep the last one while the data fits in it and fills
     // over half of it; else take the new one, widened 15 % so it holds a while
-    const kept = canvas._yr;
-    if (kept && lo >= kept[0] && hi <= kept[1] && (hi - lo) >= 0.5 * (kept[1] - kept[0])) {
+    if (canvas._ymanual) { lo = canvas._ymanual[0]; hi = canvas._ymanual[1]; }
+    const kept = range || canvas._ymanual ? null : canvas._yr;      // zoomed: always fit
+    if (range) canvas._yr = null;
+    if (canvas._ymanual) { /* the hand-set scale, as it is */ }
+    else if (kept && lo >= kept[0] && hi <= kept[1] && (hi - lo) >= 0.5 * (kept[1] - kept[0])) {
       lo = kept[0]; hi = kept[1];
     } else {
       const more = (hi - lo) * 0.15; lo -= more; hi += more;
@@ -129,8 +254,12 @@
     ctx.font = "11px " + C.font;
     canvas._padR = Math.max(canvas._padR || 0, 70, Math.ceil(widest) + 20);   // never narrows
     const padR = canvas._padR, pw = w - padL - padR;
-    const X = (t) => padL + (t1 > t0 ? (t - t0) / (t1 - t0) : 1) * pw;
+    // the newest point stops short of the scale: a small gap before the axis
+    const gapR = 12;
+    const X = (t) => padL + (t1 > t0 ? (t - t0) / (t1 - t0) : 1) * (pw - gapR);
     const Y = (v) => padT + (1 - (v - lo) / (hi - lo)) * ph;
+    canvas._geo = { padL, pw: pw - gapR, ph };
+    canvas._lohi = [lo, hi];
     ctx.lineWidth = 1; ctx.textBaseline = "middle"; ctx.textAlign = "left";
     for (const v of ticks) {
       const y = Math.round(Y(v)) + 0.5;
@@ -156,6 +285,26 @@
       ctx.beginPath(); ctx.moveTo(padL, Y(0)); ctx.lineTo(padL + pw, Y(0)); ctx.stroke(); ctx.setLineDash([]);
     }
     ctx.save(); ctx.beginPath(); ctx.rect(padL, padT, pw, ph); ctx.clip();
+    // shaded areas (a band): between two series of the same times, under the lines
+    for (const a of areas) {
+      ctx.fillStyle = a.color; ctx.globalAlpha = a.alpha || 0.1;
+      let seg = [];
+      const flush = () => {
+        if (seg.length > 1) {
+          ctx.beginPath();
+          seg.forEach(([t, u], k) => (k ? ctx.lineTo(X(t), Y(u)) : ctx.moveTo(X(t), Y(u))));
+          for (let k = seg.length - 1; k >= 0; k--) ctx.lineTo(X(seg[k][0]), Y(seg[k][2]));
+          ctx.closePath(); ctx.fill();
+        }
+        seg = [];
+      };
+      a.upper.forEach(([t, u], k) => {
+        const l = a.lower[k] ? a.lower[k][1] : null;
+        if (u == null || l == null || !isFinite(u) || !isFinite(l)) flush(); else seg.push([t, u, l]);
+      });
+      flush();
+      ctx.globalAlpha = 1;
+    }
     for (const s of series) {
       if (!s.pts.length) continue;
       ctx.strokeStyle = s.color; ctx.lineWidth = s.width || 1.3; ctx.setLineDash(s.dash || []);
@@ -190,9 +339,13 @@
     // the current levels, flat across the plot
     for (const l of hlines) {
       const y = Math.round(Y(l.v)) + 0.5;
-      ctx.strokeStyle = l.color; ctx.globalAlpha = 0.8; ctx.lineWidth = 1; ctx.setLineDash(l.dash || []);
+      ctx.strokeStyle = l.color; ctx.globalAlpha = 0.8; ctx.lineWidth = l.width || 1; ctx.setLineDash(l.dash || []);
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
       ctx.setLineDash([]); ctx.globalAlpha = 1;
+      if (l.note) {                     // what the line is, on it, at the right
+        ctx.fillStyle = l.color; ctx.textAlign = "right"; ctx.textBaseline = l.below ? "top" : "bottom";
+        ctx.fillText(l.note, padL + pw - 6, l.below ? y + 3 : y - 3);
+      }
     }
     // our own fills: ▲ under a buy's price, ▼ over a sell's (the tip at the price)
     for (const m of marks) {
@@ -226,7 +379,7 @@
       ctx.font = "700 11px " + C.font;
       const text = (s.tagLabel ? s.tagLabel + " " : "") + fmtV(v) + (alt ? " · " + alt(v) : ""),
         tw = ctx.measureText(text).width;
-      ctx.fillStyle = s.color; ctx.fillRect(padL + pw + 1, y - 8, tw + 12, 16);
+      ctx.fillStyle = s.tagColor || s.color; ctx.fillRect(padL + pw + 1, y - 8, tw + 12, 16);
       ctx.fillStyle = C.bg; ctx.textAlign = "left"; ctx.textBaseline = "middle";
       ctx.fillText(text, padL + pw + 7, y + 0.5);
       ctx.font = "11px " + C.font;
@@ -244,7 +397,10 @@
       el("chf-legend").innerHTML = ""; el("chf-legend2").innerHTML = "";
       return;
     }
-    const q = d.quote || "", V = d.venue, sym = d.symbol;
+    const q = d.quote || "", V = d.venue, sym = d.symbol, P = d.panel || {};
+    // a type's own option: the two charts at even heights (else 60 / 40)
+    el("chf-p1").style.flex = P.even_charts ? "1 1 0" : "";
+    el("chf-p2").style.flex = P.even_charts ? "1 1 0" : "";
     const rows = [];
     for (let i = 0; i < d.t.length; i++) {
       const b = d.bid[i], a = d.ask[i], f = d.fair[i];
@@ -253,6 +409,9 @@
     const last = rows[rows.length - 1];
     const pd = digitsFor(last ? last.m : 1000);
     const t0 = rows.length ? rows[0].t : Infinity;
+    ext = rows.length > 1 ? [rows[0].t, last.t] : null;
+    if (!ext) view = null;
+    const range = viewRange();
     const shown = cur.trades ? d.trades.filter((x) => x[0] >= t0) : [];
     const bubbles = shown.map(([t, px, sz, side]) => ({
       t, v: px, color: side === "buy" ? C.green : C.red,
@@ -261,8 +420,20 @@
       info: { t, px, sz, side } }));
     const i = (c) => '<i style="background:' + c + '"></i>';
     const ring = (c) => '<i class="bub" style="border-color:' + c + '"></i>';
+    // the bot's own fair value model and its Bollinger band (a type with
+    // panel.band "bollinger"; the bot reports them in its state)
+    const L0 = d.levels || { t: [] }, M = (L0.model || {});
+    // band "fair": the bot's own fair value with no band (an oracle maker);
+    // "bollinger": that and its Bollinger band
+    const boll = P.band === "bollinger";
+    const bandOn = (boll || P.band === "fair") && (M.fair || []).some((x) => x != null);
+    // the purple line: the ATJ Feed's fair value, or the oracle a bot priced
+    // off itself reads (d.own: its own state, no feed)
+    const fairName = d.own ? (d.fair_label || "oracle") : "fair value (ATJ Feed " + (d.fair_symbol || "") + ")";
     el("chf-legend").innerHTML =
-      "<span>" + i(C.purple) + "fair value (ATJ Feed " + (d.fair_symbol || "") + ")</span>" +
+      "<span>" + i(C.purple) + esc(fairName) + "</span>" +
+      (bandOn ? "<span>" + i(C.blue) + "bot fair value</span>" +
+        (boll ? '<span><i class="dash" style="border-color:' + C.blue + '"></i>Bollinger band</span>' : "") : "") +
       "<span>" + i(C.amber) + V + " " + sym + " mid</span><span>" + i(C.faint) + "bid / ask</span>" +
       '<span><i class="dash" style="border-color:' + C.green + '"></i>our bid</span>' +
       '<span><i class="dash" style="border-color:' + C.red + '"></i>our ask</span>' +
@@ -300,36 +471,144 @@
       while (lo <= hi) { const m = (lo + hi) >> 1; if (rows[m].t <= t) { at = m; lo = m + 1; } else hi = m - 1; }
       return at >= 0 ? rows[at].f : null;
     };
-    const own = (d.fills || []).map(([t, side, px, sz, fee, liq, fair1]) => {
+    const own = (d.fills || []).map(([t, side, px, sz, fee, liq, fair1, prem]) => {
       // the server's, from the full history (fixed); the page's own only as a fallback
       const f1 = fair1 != null ? fair1 : fairAfter(t + 1000);
       // markout: how far the fill is on our side of the fair value 1 s later
       const markout = f1 ? (side === "buy" ? (f1 / px - 1) : (px / f1 - 1)) * 1e4 : null;
-      return { t, side, px, f1, info: { own: true, t, px, sz, side, fee, liq, markout } };
+      return { t, side, px, f1, prem, info: { own: true, t, px, sz, side, fee, liq, markout } };
     });
-    const priceMarks = own.map((o) => ({ t: o.t, v: o.px, side: o.side, info: o.info }));
-    const premMarks = own.filter((o) => o.f1).map((o) => ({
-      t: o.t + 1000, v: (o.px / o.f1 - 1) * 1e4, side: o.side, info: o.info }));
+    // the premium chart's reference: the bot's OWN fair value where it draws
+    // its band (the band is a premium over that one: over the feed's it
+    // would carry every wiggle between the two fair values), else the feed's
+    const botFair = (t) => {
+      let lo = 0, hi = L0.t.length - 1, at = -1;
+      while (lo <= hi) { const m = (lo + hi) >> 1; if (L0.t[m] <= t) { at = m; lo = m + 1; } else hi = m - 1; }
+      for (let j = at; j >= 0 && t - L0.t[j] <= 120000; j--) if (M.fair[j] != null) return M.fair[j];
+      return null;
+    };
+    const ref = bandOn ? (r) => botFair(r.t) : (r) => r.f;
+    const prows = rows.map((r) => ({ ...r, f: ref(r) })).filter((r) => r.f);
+    // the bot's OWN premium, per bar (the server's mean of its 1 s samples,
+    // each over the fair value of its own moment): the amber line; OKX's bid
+    // and ask are it plus the half spread of the same instant
+    const PR = bandOn && d.premium && d.premium.t && d.premium.t.length ? d.premium : null;
+    const premAt = (t) => {
+      if (!PR) return null;
+      let lo = 0, hi = PR.t.length - 1, at = -1;
+      while (lo <= hi) { const m = (lo + hi) >> 1; if (PR.t[m] >= t) { at = m; hi = m - 1; } else lo = m + 1; }
+      return at >= 0 && PR.t[at] - t < PR.bar_ms ? PR.v[at] : null;
+    };
+    const midAt = (t) => {
+      let lo = 0, hi = rows.length - 1, at = -1;
+      while (lo <= hi) { const m = (lo + hi) >> 1; if (rows[m].t <= t) { at = m; lo = m + 1; } else hi = m - 1; }
+      return at >= 0 ? rows[at].m : (rows.length ? rows[0].m : null);
+    };
+    // our fills, one marker a minute a side: at the minute's size-weighted
+    // time and level, its tooltip the minute's count, size, VWAP and fees
+    const perMinute = (marks) => {
+      const g = new Map();
+      for (const m of marks) {
+        const k = Math.floor(m.info.t / 60000) + m.side;
+        let b = g.get(k);
+        if (!b) {
+          b = { side: m.side, w: 0, tw: 0, vw: 0, pxw: 0, fee: 0, feeN: 0, mo: 0, moW: 0, n: 0,
+                liq: {}, t0: m.info.t, t1: m.info.t };
+          g.set(k, b);
+        }
+        const x = m.info, w = x.sz > 0 ? x.sz : 1e-12;
+        b.n += 1; b.w += w; b.tw += m.t * w; b.vw += m.v * w; b.pxw += x.px * w;
+        if (x.fee != null) { b.fee += x.fee; b.feeN += 1; }
+        if (x.markout != null) { b.mo += x.markout * w; b.moW += w; }
+        if (x.liq) b.liq[x.liq] = (b.liq[x.liq] || 0) + 1;
+        b.t0 = Math.min(b.t0, x.t); b.t1 = Math.max(b.t1, x.t);
+      }
+      return [...g.values()].map((b) => ({ t: b.tw / b.w, v: b.vw / b.w, side: b.side, info: {
+        own: true, n: b.n, t: b.t0, t1: b.t1, px: b.pxw / b.w, sz: b.w, side: b.side,
+        fee: b.feeN ? b.fee : null, markout: b.moW ? b.mo / b.moW : null,
+        liq: Object.entries(b.liq).map(([k, c]) => (b.n > 1 ? c + " " : "") + k).join(", ") } }));
+    };
+    const priceMarks = perMinute(own.map((o) => ({ t: o.t, v: o.px, side: o.side, info: o.info })));
+    const premMarks = perMinute(PR
+      ? own.map((o) => {                  // the server's, at the fill's own second; else the bar's
+          if (o.prem != null) return { t: o.t, v: o.prem, side: o.side, info: o.info };
+          const p = premAt(o.t), m = midAt(o.t);
+          return p == null || !m ? null : { t: o.t, v: p + (o.px / m - 1) * 1e4, side: o.side, info: o.info };
+        }).filter(Boolean)
+      : own.map((o) => ({ o, f: bandOn ? botFair(o.t + 1000) : o.f1 }))
+        .filter((x) => x.f).map(({ o, f }) => ({
+          t: o.t + 1000, v: (o.px / f - 1) * 1e4, side: o.side, info: o.info })));
+    // the band: in price on the first chart; on the second, the bot's own
+    // figures (premium over its fair value: that chart's frame then)
+    const band = [], bandBps = [], bandArea = [];
+    if (bandOn) {
+      const at = (k) => L0.t.map((t, j) => [t, M[k][j]]).filter((p) => p[0] >= t0lv);
+      const px = (k) => L0.t.map((t, j) => [t, M.fair[j] != null && M[k][j] != null
+        ? M.fair[j] * (1 + M[k][j] / 1e4) : null]).filter((p) => p[0] >= t0lv);
+      const prem = (k) => at(k);
+      band.push({ color: C.blue, pts: at("fair"), width: 1.4, tag: true, tagLabel: "fair" });
+      if (boll) {
+        band.push({ color: C.blue, pts: px("bb_upper_bps"), width: 1, dash: [4, 3], alpha: 0.75 },
+                  { color: C.blue, pts: px("bb_lower_bps"), width: 1, dash: [4, 3], alpha: 0.75 });
+        bandArea.push({ upper: prem("bb_upper_bps"), lower: prem("bb_lower_bps"), color: C.blue, alpha: 0.1 });
+        bandBps.push({ color: C.blue, pts: prem("bb_upper_bps"), width: 1, dash: [1.5, 2.5], alpha: 0.6 },
+                     { color: C.blue, pts: prem("bb_mean_bps"), width: 1.2, dash: [6, 4], alpha: 0.85 },
+                     { color: C.blue, pts: prem("bb_lower_bps"), width: 1, dash: [1.5, 2.5], alpha: 0.6 });
+      }
+      // the bot's resting orders now: flat across, each over the fair value
+      // it reported with them (where they sit in its band), tagged on the scale
+      const k = L0.t.length - 1, unit = String(d.symbol || "").split("/")[0];
+      if (L0.running && k >= 0 && M.fair[k]) {
+        for (const [side, color, below] of [["sell", C.red, false], ["buy", C.green, true]]) {
+          const px = L0[side][k];
+          if (px == null) continue;
+          const size = (L0[side + "_size"] || [])[k];
+          hl.push({ v: (px / M.fair[k] - 1) * 1e4, color, width: 1.4, below, label: side,
+                    note: side + (size != null ? " " + (Math.abs(size) >= 100 ? Math.round(size).toLocaleString("en-US")
+                      : num(size, size >= 1 ? 2 : 3)) + " " + unit : "") +
+                      " · " + (L0[side + "_purpose"][k] || "entry") + " @ " + num(px, pd) });
+          lvBps.push(1);
+        }
+      }
+    }
     const drawPrice = () => lineChart(el("chf-price"), [
       { color: C.faint, pts: rows.map((r) => [r.t, r.b]), width: 1 },
       { color: C.faint, pts: rows.map((r) => [r.t, r.a]), width: 1 },
       { color: C.amber, pts: rows.map((r) => [r.t, r.m]), width: 1.4, tag: true },
       { color: C.purple, pts: rows.map((r) => [r.t, r.f]), width: 1.6, tag: true },   // atj.css --s5
-      ...lv,
-    ], { digits: pd, bubbles, marks: priceMarks, keep: d.symbol + "|" + d.window });
+      ...band, ...lv,
+    ], { digits: pd, bubbles, marks: priceMarks, range, keep: d.symbol + "|" + d.window + "|" + d.tf });
     drawPrice();
-    const perBp = last ? last.f / 1e4 : 0;
-    el("chf-legend2").innerHTML = "<span>" + i(C.amber) + "mid</span><span>" + i(C.faint) + "bid, ask</span>" +
+    const plast = prows[prows.length - 1];
+    const perBp = plast ? plast.f / 1e4 : 0;
+    // the scale in bps and, after it, the same distance in price ("0.50 · 0.00005")
+    const absPx = (v) => {
+      const t = (v * perBp).toFixed(pd);
+      return Number(t) === 0 ? (0).toFixed(pd) : (Number(t) > 0 ? "+" : "") + minus(t);
+    };
+    el("chf-p2-title").textContent = bandOn
+      ? "premium vs the bot's fair value (bps): market / bot fair − 1"
+      : "premium vs fair value (bps): market / fair − 1";
+    el("chf-legend2").innerHTML = "<span>" + i(C.amber) + (PR ? "mid (the bot's 1 s samples, mean per bar)" : "mid") +
+      "</span><span>" + i(C.faint) + "bid, ask</span>" +
+      (bandOn && boll ? '<span><i class="dash" style="border-color:' + C.blue + '"></i>Bollinger band (mean, ±σ)</span>' : "") +
       (lvBps.length ? '<span><i class="dash" style="border-color:' + C.green + '"></i>our bid</span>' +
         '<span><i class="dash" style="border-color:' + C.red + '"></i>our ask</span>' : "") +
-      (premMarks.length ? '<span class="faint">▲▼ our fills, priced against the fair value 1 s later</span>' : "") +
-      '<span class="faint">1 bp ≈ ' + money(perBp) + " " + q + " at " + num(last ? last.f : null, pd) + "</span>";
+      (premMarks.length ? '<span class="faint">▲▼ our fills, ' + (PR
+        ? "the bot's premium then plus the fill's distance from the mid"
+        : "priced against the " + (bandOn ? "bot's " : "") + "fair value 1 s later") + "</span>" : "") +
+      '<span class="faint">1 bp ≈ ' + money(perBp) + " " + q + " at " + num(plast ? plast.f : null, pd) + "</span>";
+    const side = (k) => PR
+      ? rows.map((r) => { const p = premAt(r.t); return [r.t, p == null ? null : p + (r[k] / r.m - 1) * 1e4]; })
+      : prows.map((r) => [r.t, (r[k] / r.f - 1) * 1e4]);
     const drawPrem = () => lineChart(el("chf-prem"), [
-      { color: C.faint, pts: rows.map((r) => [r.t, (r.b / r.f - 1) * 1e4]), width: 1 },
-      { color: C.faint, pts: rows.map((r) => [r.t, (r.a / r.f - 1) * 1e4]), width: 1 },
-      { color: C.amber, pts: rows.map((r) => [r.t, (r.m / r.f - 1) * 1e4]), width: 1.4, tag: true },
-    ], { zero: true, alt: (v) => money(v * perBp), marks: premMarks, hlines: hl,
-         keep: d.symbol + "|" + d.window });
+      { color: C.faint, pts: side("b"), width: 1, tag: bandOn, tagLabel: "bid", tagColor: C.muted },
+      { color: C.faint, pts: side("a"), width: 1, tag: bandOn, tagLabel: "ask", tagColor: C.muted },
+      { color: C.amber, pts: PR ? PR.t.map((t, j) => [t, PR.v[j]]) : prows.map((r) => [r.t, (r.m / r.f - 1) * 1e4]),
+        width: 1.4, tag: true },
+      ...bandBps,
+    ], { zero: true, alt: (v) => absPx(v), marks: premMarks, hlines: hl, areas: bandArea, range,
+         keep: d.symbol + "|" + d.window + "|" + d.tf });
     drawPrem();
     // the two plots end at the same x: both take the wider price scale
     const cp = el("chf-price"), cq = el("chf-prem");
@@ -340,8 +619,11 @@
       : !L.quoting ? "bot not quoting: " + (L.message || "no reason given") : "";
     st.className = bot ? "err" : "";
     st.title = bot;
-    st.textContent = (bot ? bot + " · " : "") + "ATJ Feed :" + d.port + (d.n_used ? " · " + d.n_used + " markets" : "") +
-      (last ? " · premium " + minus(((last.m / last.f - 1) * 1e4).toFixed(2)) + " bps" : "");
+    st.textContent = (bot ? bot + " · " : "") +
+      (d.own ? (d.fair_label || "oracle") + " (the bot's own)"
+        : "ATJ Feed :" + d.port + (d.n_used ? " · " + d.n_used + " markets" : "")) +
+      (last ? " · premium " + (d.own ? "vs the oracle " : "") + minus(((last.m / last.f - 1) * 1e4).toFixed(2)) + " bps" : "") +
+      (range ? " · zoomed" + (view.live ? "" : ", paused") + ": double-click for all" : "");
     tip();
   }
 
@@ -356,10 +638,13 @@
     const q = d.quote || "", pd = digitsFor(x.px), szd = x.sz >= 100 ? 2 : x.sz >= 1 ? 4 : 6;
     if (x.own) {                                 // one of our fills
       const mo = x.markout;
+      const many = x.n > 1;
       t.innerHTML = '<b style="color:' + (buy ? C.green : C.red) + '">' + (buy ? "▲ we bought" : "▼ we sold") +
+        (many ? " · " + x.n + " fills" : "") +
         '</b> <span style="color:' + C.dim + '">' + d.venue + " " + d.symbol + (x.liq ? " · " + x.liq : "") + "</span><br>" +
-        '<span class="k">time</span>' + fmtTime(x.t) + "." + String(x.t % 1000).padStart(3, "0") + "<br>" +
-        '<span class="k">price</span>' + num(x.px, pd) + " " + q + "<br>" +
+        '<span class="k">time</span>' + fmtTime(x.t) + (many ? "–" + fmtTime(x.t1)
+          : "." + String(x.t % 1000).padStart(3, "0")) + "<br>" +
+        '<span class="k">' + (many ? "VWAP" : "price") + "</span>" + num(x.px, pd) + " " + q + "<br>" +
         '<span class="k">size</span>' + num(x.sz, szd) + " " + unit + "<br>" +
         '<span class="k">fee</span>' + (x.fee == null ? "—" : num(x.fee, 3) + " USD") + "<br>" +
         '<span class="k">vs fair +1s</span>' + (mo == null ? "—" : '<span style="color:' + (mo >= 0 ? C.green : C.red) + '">' +
@@ -380,12 +665,12 @@
   // ── polling: once a second while shown ────────────────────────────────────
   async function poll(now) {
     clearTimeout(timer);
-    timer = setTimeout(poll, 1000);
+    timer = setTimeout(poll, cur.window > FINE_S ? 5000 : 1000);
     if (!active() || busy) return;
     build();
-    const b = box(), want = { key: b.dataset.key || "", ws: b.dataset.ws || "", window: String(cur.window) };
+    const b = box(), want = { key: b.dataset.key || "", ws: b.dataset.ws || "", window: String(cur.window), tf: String(tfOf()) };
     if (!want.key) return;
-    if (now) { doc = null; draw(); }
+    if (now) { doc = null; view = null; draw(); }
     busy = true;
     try {
       const r = await fetch("api/feed?" + new URLSearchParams(want), { cache: "no-store" });
@@ -400,8 +685,12 @@
     }
     draw();
   }
-  // a strategy change: forget the last one's data at once
-  new MutationObserver(() => { doc = null; poll(true); })
-    .observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ["data-key"] });
+  // a strategy change: forget the last one's data at once (a write of the
+  // same key is not one)
+  new MutationObserver((recs) => {
+    if (!recs.some((r) => r.oldValue !== r.target.getAttribute("data-key"))) return;
+    doc = null; poll(true);
+  }).observe(document.documentElement,
+             { subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ["data-key"] });
   poll();
 })();

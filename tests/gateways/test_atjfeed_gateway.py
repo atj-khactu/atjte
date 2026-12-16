@@ -11,6 +11,7 @@ import json
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -170,6 +171,85 @@ class HistoryTest(unittest.TestCase):
             up.read("history", {"venue": "kraken", "symbol": "ETH/USDC"})
 
 
+class MinuteHistoryTest(unittest.TestCase):
+    def test_one_sample_a_minute_for_24_h_saved_and_reloaded(self):
+        clk = Clock()
+        clk.t = 1_000_040.0                                  # 20 s into a minute
+        up = FeedUpstream(["BTC"], [], min_vol_usd=0, clock=clk)
+        feed(up, usdc=0.9998)
+        for _ in range(3 * 60 * 5):                          # 3 minutes, 5 samples a second
+            feed(up, usdc=0.9998)                            # fresh quotes: the time moves
+            up.publish_once()
+            clk.t += 0.2
+        fine = up.read("history", {"venue": "kraken", "symbol": "BTC/USDC", "since_ms": 0})
+        mins = up.read("history", {"venue": "kraken", "symbol": "BTC/USDC", "since_ms": 0,
+                                   "minutes": True})
+        self.assertEqual(len(mins["t"]), 4)                  # 4 minutes touched
+        self.assertGreater(len(fine["t"]), 400)
+        self.assertEqual(mins["t"][-1], fine["t"][-1])       # each minute's LAST sample
+        doc = json.loads(json.dumps(up.dump_minutes()))
+        again = FeedUpstream(["BTC"], [], min_vol_usd=0, clock=clk)
+        self.assertEqual(again.load_minutes(doc), 4)
+        self.assertEqual(again.read("history", {"venue": "kraken", "symbol": "BTC/USDC",
+                                                "minutes": True})["t"], mins["t"])
+        clk.t += 86400
+        self.assertEqual(FeedUpstream(["BTC"], [], min_vol_usd=0, clock=clk).load_minutes(doc), 0)
+
+
+class EurTest(unittest.TestCase):
+    """EUR (2026-12-15): a market listed as <dollar>/EUR is turned over as it
+    arrives, published as EUR/<dollar>, and answered in its own terms."""
+
+    def test_a_usdc_eur_book_is_turned_over_with_its_volume_in_euros(self):
+        from atjte.gateways.atjfeed.venues import OKX
+        v = OKX(["EUR"])
+        self.assertEqual(v.markets["USDC-EUR"], ("EUR", "EUR/USDC", "USDC"))
+        self.assertNotIn("EUR-USDT", v.markets)             # no coin-style EUR markets
+        u = v.upd("USDC-EUR", 0.9300, 0.9302, 1_000_000)
+        self.assertEqual((u.base, u.symbol, u.quote), ("EUR", "EUR/USDC", "USDC"))
+        self.assertAlmostEqual(u.bid, 1 / 0.9302)
+        self.assertAlmostEqual(u.ask, 1 / 0.9300)
+        self.assertAlmostEqual(u.vol, 1_000_000 * 0.9301)   # USDC -> EUR at the mid
+        t = v.trade("USDC-EUR", 0.93, 1000, "buy")          # bought USDC = sold EUR
+        self.assertEqual(t.side, "sell")
+        self.assertAlmostEqual(t.price, 1 / 0.93)
+        self.assertAlmostEqual(t.size, 930.0)
+
+    def test_eur_venues(self):
+        from atjte.gateways.atjfeed.venues import ALL_VENUES
+        eur = {n: sorted(s for b, s, _q in V(["EUR"]).markets.values() if b == "EUR")
+               for n, V in ALL_VENUES.items() if V.EUR_MARKETS}
+        self.assertEqual(eur, {"binance": ["EUR/USDC", "EUR/USDT"],
+                               "okx": ["EUR/USDC", "EUR/USDT"],
+                               "coinbase": ["EUR/USDC", "EUR/USDT"],
+                               "kraken": ["EUR/USD", "EUR/USDC", "EUR/USDT"],
+                               "bitstamp": ["EUR/USD", "EUR/USDC", "EUR/USDT"]})
+        self.assertIn("EUR/USDC", symbols_for(["EUR"]))
+
+    def test_history_of_a_usdc_eur_market_in_its_own_terms(self):
+        from atjte.gateways.atjfeed.venues import OKX, Trade
+        clk = Clock()
+        up = FeedUpstream(["EUR"], [], min_vol_usd=0, clock=clk)
+        okx = OKX(["EUR"])
+        for v in ("okx", "kraken"):
+            up._on_state(v, True)
+        up._on_update(okx.upd("USDC-EUR", 0.9300, 0.9302, 5e6))
+        up._on_update(Update("kraken", "EUR", "EUR/USD", "USD", 1.0749, 1.0751, 5e6))
+        up._on_update(Update("kraken", "USDC", "USDC/USD", "RATE", 0.9999, 1.0001, 1e9))
+        up.publish_once()
+        up._on_update(okx.trade("USDC-EUR", 0.9301, 1000, "buy"))
+        h = up.read("history", {"venue": "okx", "symbol": "USDC/EUR", "since_ms": 0})
+        self.assertEqual((h["symbol"], h["quote"]), ("USDC/EUR", "EUR"))
+        self.assertAlmostEqual(h["bid"][-1], 0.9300)
+        self.assertAlmostEqual(h["ask"][-1], 0.9302)
+        eur_usdc = up.read("snapshot", {"base": "EUR"})["price"] / 1.0
+        self.assertAlmostEqual(h["fair"][-1], 1 / eur_usdc, places=9)
+        [[_t, px, sz, side]] = h["trades"]
+        self.assertAlmostEqual(px, 0.9301)
+        self.assertAlmostEqual(sz, 1000.0)
+        self.assertEqual(side, "buy")
+
+
 class ConfigTest(unittest.TestCase):
     def test_scaffold_load_and_refusals(self):
         with tempfile.TemporaryDirectory() as d, \
@@ -184,7 +264,7 @@ class ConfigTest(unittest.TestCase):
             raw.update(bases="btc, eth", venues=[])
             (folder / C.CONFIG_NAME).write_text(json.dumps(raw), encoding="utf-8")
             cfg = C.load(str(folder))
-            self.assertEqual((cfg.bases, len(cfg.venues)), (["BTC", "ETH"], 9))
+            self.assertEqual((cfg.bases, len(cfg.venues)), (["BTC", "ETH"], 10))
             for bad in ({"bases": ["PEPE"]}, {"venues": ["ftx"]}, {"hz": 0},
                         {"surprise": 1}):
                 (folder / C.CONFIG_NAME).write_text(json.dumps({**raw, **bad}),
@@ -267,3 +347,87 @@ class LoopbackTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackfillTest(unittest.TestCase):
+    """The day's missed minutes, rebuilt from 1 m candles as the live feed
+    would have aggregated them."""
+
+    def test_missing_minutes(self):
+        from atjte.gateways.atjfeed.backfill import missing_minutes
+        start = 1_800_000_000_000 // 86_400_000 * 86_400_000
+        have = [start + 2 * 60_000 + 59_000]               # minute 2 was recorded live
+        got = missing_minutes(have, start, start + 4 * 60_000 + 30_000)
+        self.assertEqual(got, [start, start + 60_000, start + 3 * 60_000])   # 4 is under way
+
+    def test_build_rows(self):
+        from atjte.gateways.atjfeed.backfill import build_rows
+        from atjte.gateways.atjfeed.venues import ALL_VENUES
+        venues = {"okx": ALL_VENUES["okx"](["EUR"]), "kraken": ALL_VENUES["kraken"](["EUR"])}
+        t0 = 1_800_000_000_000 // 60_000 * 60_000
+        candles = {
+            # OKX lists USDC/EUR (upside down): EUR/USDC = 1 / 0.93
+            ("okx", "USDC-EUR"): [[t0, 0, 0, 0, 0.93, 5_000_000], [t0 + 60_000, 0, 0, 0, 0.94, 5_000_000]],
+            ("kraken", "EUR/USD"): [[t0, 0, 0, 0, 1.08, 2_000_000]],
+            ("kraken", "USDC/USD"): [[t0, 0, 0, 0, 0.9999, 9_000_000]],
+        }
+        rows = build_rows("EUR", venues, candles, [t0, t0 + 60_000],
+                          stale_s=30, outlier_bps=1000, min_vol_usd=0)
+        self.assertEqual(len(rows), 2)
+        t, usd, rates, books, n = rows[0]
+        self.assertEqual(t, t0 + 59_000)
+        self.assertAlmostEqual(rates["USDC"], 0.9999, places=6)
+        self.assertIn("okx|EUR/USDC", books)
+        self.assertAlmostEqual(books["okx|EUR/USDC"][0], 1 / 0.93, places=6)
+        self.assertEqual(n, 2)
+        lo, hi = sorted((1 / 0.93 * 0.9999, 1.08))
+        self.assertTrue(lo <= usd <= hi)
+        # minute 2: Kraken's EUR/USD had no trade, its last close stands in
+        self.assertEqual(rows[1][4], 2)
+        self.assertAlmostEqual(rows[1][3]["okx|EUR/USDC"][0], 1 / 0.94, places=6)
+
+
+class BackfillGapsTest(unittest.TestCase):
+    """Gaps in the day: fetched per span, the latest minutes left to the
+    live feed, a minute the candles cannot fill tried a few times only."""
+
+    def test_spans_and_recent(self):
+        from atjte.gateways.atjfeed.backfill import missing_minutes, spans
+        m = 60_000
+        self.assertEqual(spans([0, m, 2 * m, 100 * m, 101 * m]), [[0, m, 2 * m], [100 * m, 101 * m]])
+        start = 1_800_000_000_000 // 86_400_000 * 86_400_000
+        got = missing_minutes([], start, start + 10 * m + 30_000, recent_ms=120_000)
+        self.assertEqual(got[-1], start + 7 * m)              # 8 to 10: the live feed's
+
+    def test_gap_filled_and_retries_bounded(self):
+        from collections import deque
+        import threading
+        from atjte.gateways.atjfeed import backfill as BF
+        m = 60_000
+        start = 1_800_000_000_000 // 86_400_000 * 86_400_000
+        now = (start + 60 * m) / 1000
+        gap = set(range(20, 25)) | {56, 57}
+        live = [(start + i * m + 59_000, 1.08, {"USD": 1.0}, {}, 3) for i in range(60) if i not in gap]
+        up = types.SimpleNamespace(bases=["EUR"], venue_names=["kraken"], _lock=threading.Lock(),
+                                   _min={"EUR": deque(live, maxlen=2000)},
+                                   agg=types.SimpleNamespace(stale_s=30, outlier_bps=1000, min_vol_usd=0))
+        asked = []
+
+        def fake_fetch(venue, natives, since, until, log):
+            asked.append((since, until))
+            if since > start + 40 * m:                       # the second gap: no candles at all
+                return {}
+            # minute 22 without a trade: the last close carries
+            return {"EUR/USD": [[t, 0, 0, 0, 1.07, 1e6] for t in range(since, until, m)
+                                if t != start + 22 * m]}
+        tries = {}
+        with mock.patch.object(BF, "fetch_candles", fake_fetch):
+            self.assertEqual(BF.run(up, lambda *_: None, now=now, tries=tries), 5)
+            self.assertEqual(asked, [(start + 20 * m - BF.CARRY_S * 1000, start + 25 * m),
+                                     (start + 56 * m - BF.CARRY_S * 1000, start + 58 * m)])
+            t = [r[0] // m * m for r in up._min["EUR"]]
+            self.assertEqual(t, sorted(t))
+            self.assertEqual(len(t), 58)
+            for _ in range(5):
+                BF.run(up, lambda *_: None, now=now, tries=tries)
+            self.assertEqual(len(asked), 2 + BF.TRIES - 1)    # the unfillable gap: TRIES attempts

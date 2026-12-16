@@ -518,7 +518,7 @@ class WorkspaceListTests(PanelBase):
             async with app.run_test(size=(160, 45)) as pilot:
                 await pilot.pause(1.2)
                 self.assertEqual(len([k for k in app._strategy_keys if not k.startswith("gw:")]), 1)
-                await pilot.press("5")
+                await pilot.press("6")
                 await pilot.pause(0.3)
                 sel = app.query_one("#ws-select", FilterSelect)
                 self.assertEqual(sel.value, str(self.ws.root))
@@ -1030,7 +1030,7 @@ class ControlTests(PanelBase):
                 app.query_one("#t-gw", DataTable).focus()
                 await pilot.press("down")
                 await pilot.pause(0.5)
-                self.assertIsInstance(app.screen, ConfirmScreen)
+                self.assertTrue(len(app.screen.query(ConfirmScreen)))
                 await pilot.press("escape")
                 await pilot.pause(0.5)
                 self.assertEqual(app.query_one("#t-gw", DataTable).cursor_row, 0)
@@ -1132,6 +1132,45 @@ class OkxRegionTests(PanelBase):
         self.assertTrue(ctl.shows("ccxt", "region", "okx"))
         self.assertFalse(ctl.shows("ccxt", "region", "kraken"))
         self.assertTrue(ctl.shows("ccxt", "order_transport", "kraken"))
+
+
+class HyperliquidAddressTests(PanelBase):
+    """Addresses pasted as Hyperliquid's site copies them (HL:0x…) are kept
+    as the plain 0x… the gateway signs with."""
+
+    MAIN = "0x" + "1a" * 20
+    SUB = "0x" + "2b" * 20
+
+    def _save(self, name, main, sub):
+        from atjte.panel import gateway_ctl as ctl
+        vals = {"network": "mainnet", "account_type": "sub", "hyperliquid_private_key": "0x" + "3c" * 32,
+                "hyperliquid_wallet_address": main, "sub_account_address": sub, "dexes": "xyz"}
+        folder, _ = ctl.save(self.ws, "hyperliquid", name, vals, create=True)
+        return folder
+
+    def test_the_hl_prefix_is_accepted_and_dropped(self):
+        from atjte.gateways.hyperliquid import config as C
+        folder = self._save("hl_sub", "HL:" + self.MAIN, " hl: " + self.SUB)
+        cfg = C.load(str(folder))
+        self.assertEqual(cfg.wallet_address, self.MAIN)
+        self.assertEqual(cfg.account_addresses(), {"sub": self.SUB})
+        env = (folder / "gateway.env").read_text(encoding="utf-8")
+        self.assertNotIn("HL:", env)
+        self.assertNotIn("hl:", env)
+
+    def test_a_bad_address_is_still_refused(self):
+        from atjte.panel import gateway_ctl as ctl
+        with self.assertRaises(ctl.SetupError) as e:
+            self._save("hl_bad", self.MAIN, "HL:0x6a3d")
+        self.assertIn("Sub-account address", str(e.exception))
+        with self.assertRaises(ctl.SetupError) as e:
+            self._save("hl_bad2", "HL:0x12", self.SUB)
+        self.assertIn("Main account address", str(e.exception))
+
+    def test_a_hand_written_env_with_the_prefix_loads(self):
+        from atjte.gateways.hyperliquid import config as C
+        self.assertEqual(C._plain("HL:" + self.SUB), self.SUB)
+        self.assertEqual(C._plain(self.SUB), self.SUB)
 
 
 class FavoriteTests(PanelBase):
@@ -1494,8 +1533,8 @@ class PresetTests(PanelBase):
                 # Rename
                 await pilot.click("#ps-rename")
                 await pilot.pause(0.4)
-                self.assertIsInstance(app.screen, TextScreen)
-                app.screen.query_one("#tx-input", Input).value = "calmer"
+                self.assertTrue(len(app.screen.query(TextScreen)))
+                app.screen.query_one(TextScreen).query_one("#tx-input", Input).value = "calmer"
                 await pilot.press("enter")
                 await pilot.pause(0.6)
                 self.assertEqual([f.name for f, _ in tree.presets()], ["calmer.json"])
@@ -1513,7 +1552,7 @@ class PresetTests(PanelBase):
                 await pilot.pause(0.5)
                 await pilot.click("#ps-delete")
                 await pilot.pause(0.4)
-                self.assertIsInstance(app.screen, ConfirmScreen)
+                self.assertTrue(len(app.screen.query(ConfirmScreen)))
                 await pilot.click("#cf-delete")
                 await pilot.pause(0.8)
                 self.assertEqual(tree.presets(), [])
@@ -1885,7 +1924,7 @@ class AppTests(PanelBase):
                 sel.value = True
                 await pilot.pause(0.5)
                 self.assertTrue(form.query("#sf-live-confirm"))        # asked in place
-                self.assertFalse(app.screen.query(ConfirmScreen))
+                self.assertEqual(len(app.screen.query(ConfirmScreen)), 0)
                 self.assertFalse(isinstance(app.screen, ConfirmScreen))
                 self.assertNotIn(rk, app.pending.get(key) or {})        # not a change yet
                 await pilot.click("#sf-live-no")
@@ -1928,6 +1967,23 @@ class AppTests(PanelBase):
                 box = form.query_one("#" + form._wid("Strategy:NAME"), Input)
                 self.assertEqual(box.value, "Mid maker")                # the template's
                 box.value = "  My   maker "
+                await pilot.pause(0.3)
+                # (the form's own Save: below the fold once the Save bar shows)
+                app.query_one("#bot-save").press()
+                await pilot.pause(1.5)
+                self.assertEqual(app.data["strategies"][key].label, "My maker")
+                # Enter in the NAME box saves it at once (the rows were rebuilt)
+                form = app.query_one("#bot-form", SettingsForm)
+                box = form.query_one("#" + form._wid("Strategy:NAME"), Input)
+                box.focus()
+                box.value = "Our maker"
+                await pilot.pause(0.3)
+                await pilot.press("enter")
+                await pilot.pause(1.5)
+                self.assertEqual(app.data["strategies"][key].label, "Our maker")
+                self.assertNotIn(key, app.pending)
+                box = form.query_one("#" + form._wid("Strategy:NAME"), Input)
+                box.value = "My maker"
                 await pilot.pause(0.3)
                 await pilot.click("#bot-save")
                 await pilot.pause(1.5)
@@ -1976,8 +2032,8 @@ class AppTests(PanelBase):
                 await pilot.pause(1.5)
                 app.strategy_command(key, "preset")                     # Save strategy…
                 await pilot.pause(0.4)
-                self.assertIsInstance(app.screen, TextScreen)
-                app.screen.query_one("#tx-input", Input).value = "quiet"
+                self.assertTrue(len(app.screen.query(TextScreen)))
+                app.screen.query_one(TextScreen).query_one("#tx-input", Input).value = "quiet"
                 await pilot.press("enter")
                 await pilot.pause(0.5)
                 self.assertTrue(presets.preset_path(self.ws, "mid_maker", "quiet").is_file())
@@ -2107,13 +2163,16 @@ class AppTests(PanelBase):
                 await pilot.pause(0.5)
                 self.assertTrue(app.query_one("#ns-go").disabled)   # "I trust this code"
                 # every tab by its number key; 2 = Strategies, the same screen
-                want = ["overview", "new-strategy", "gateways", "pnl", "settings-screen",
-                        "about-screen"]
+                want = ["overview", "new-strategy", "gateways", "pnl", "system-screen",
+                        "settings-screen", "about-screen"]
                 for i, current in enumerate(want, 1):
                     await pilot.press(str(i))
                     await pilot.pause(0.3)
                     self.assertEqual(app.query_one("#main", ContentSwitcher).current, current)
                     self.assertEqual(app.screen_i, i - 1)
+                    if current == "system-screen":       # the machine, read at once
+                        body = app.query_one("#sys-body").render()
+                        self.assertTrue(body)
                 self.assertFalse(app.query_one("#error").display)
                 # a strategy's settings are edited in place; Esc puts it back
                 from atjte.panel.settings_form import SettingsForm
@@ -2176,7 +2235,7 @@ class AppTests(PanelBase):
                 await pilot.pause(1)
                 nav = app.query_one("#nav").render().plain
                 self.assertIn(clock.label(None), nav)          # unset: machine local
-                await pilot.press("5")
+                await pilot.press("6")
                 await pilot.pause(0.3)
                 sel = app.query_one("#tz-select", FilterSelect)
                 self.assertEqual(sel.value, "")
@@ -2195,9 +2254,9 @@ class AppTests(PanelBase):
                 self.assertEqual(clock.zone_name(self.ws), "")
         asyncio.run(go())
 
-    def test_dialog_blocks_the_main_screen(self):
-        """With a dialog open, the clock and the number keys leave the main
-        screen alone (they used to look for it in the dialog)."""
+    def test_a_question_does_not_block_the_page(self):
+        """A question is a strip on the page, not a pop-up: the clock and the
+        number keys go on working under it; Esc closes it."""
         from atjte.panel.app import StrategyPanelApp
         from atjte.panel.edit_screen import ConfirmScreen
         dest = self.imported()
@@ -2208,23 +2267,26 @@ class AppTests(PanelBase):
                 await pilot.pause(1)
                 app.open_strategy(f"{dest.parent.parent.name}/{dest.name}")
                 await pilot.pause(1.5)
-                app.push_screen(ConfirmScreen("Q", "text", [("ok", "OK", False)]))
+                from atjte.panel.edit_screen import ask
+                ask(app, ConfirmScreen("Q", "text", [("ok", "OK", False)]))
                 await pilot.pause(0.3)
                 await pilot.press("3")
                 await pilot.pause(1.5)                       # the clock ticks, a refresh runs
-                self.assertIsInstance(app.screen, ConfirmScreen)
+                self.assertEqual(len(app.screen.query(ConfirmScreen)), 1)  # still shown
+                self.assertEqual(app.query_one("#main").current, "gateways")
                 app.action_screen(2)
                 app.render_all(app.data, None)
-                await pilot.press("escape")
+                await pilot.press("escape")                  # closes the question only
                 await pilot.pause(0.5)
-                self.assertEqual(app.query_one("#main").current, "overview")
+                self.assertEqual(len(app.screen.query(ConfirmScreen)), 0)
+                self.assertEqual(app.query_one("#main").current, "gateways")
                 self.assertFalse(app.query_one("#error").display)
         asyncio.run(go())
 
     def test_settings_tab_unsaved(self):
         """Main's Settings tab: an edit is kept UNSAVED until Save; leaving
         the strategy asks to save it; a double click opens nothing."""
-        from textual.widgets import DataTable
+        from textual.widgets import DataTable, Static
         from atjte import literals
         from atjte.panel.app import StrategyPanelApp
         from atjte.panel.edit_screen import ConfirmScreen
@@ -2248,6 +2310,8 @@ class AppTests(PanelBase):
                 await pilot.pause(0.5)
                 self.assertEqual(app.query_one("#main").current, "overview")
                 self.assertEqual(app.right_tab, 0)
+                # nothing edited: no Save bar, on the Overview tab too
+                self.assertFalse(app.query_one("#bot-save-ctl").display)
                 # the tab row: " Overview " " PnL " " Settings " -- a click on "PnL"
                 await pilot.click("#ov-tabs", offset=(13, 0))
                 await pilot.pause(0.5)
@@ -2263,6 +2327,8 @@ class AppTests(PanelBase):
                 self.assertTrue(app.query_one("#bot-stop").disabled)
                 before = saved()
                 self.assertTrue(app.query_one("#bot-save").disabled)      # nothing to save
+                self.assertFalse(app.query_one("#bot-save").display)      # nor shown
+                self.assertFalse(app.query_one("#bot-save-ctl").display)
                 form = app.query_one("#bot-form", SettingsForm)
                 box = form.query_one("#" + form._wid("Signal Settings:HALF_SPREAD_BPS"))
                 box.focus()
@@ -2276,32 +2342,34 @@ class AppTests(PanelBase):
                 app.action_refresh()
                 await pilot.pause(1.0)
                 self.assertEqual(box.value, "7.5")
-                # Start with an unsaved change asks first
+                # no pop-up: Save / Discard under Start / Stop / Restart
+                self.assertTrue(app.query_one("#bot-save-ctl").display)
                 await pilot.click("#bot-start")
                 await pilot.pause(0.5)
-                self.assertIsInstance(app.screen, ConfirmScreen)
-                await pilot.click("#cf-cancel")
-                await pilot.pause(0.3)
+                self.assertEqual(len(app.screen.query(ConfirmScreen)), 0)
+                self.assertIn("unsaved", str(app.query_one("#bot-msg", Static).render()))
                 self.assertIn(key, app.pending)
-                # leaving the strategy asks to save
+                # leaving the strategy asks nothing: its edit is kept
                 app.query_one("#t-strat", DataTable).focus()
                 await pilot.press("down")
                 await pilot.pause(0.5)
-                self.assertIsInstance(app.screen, ConfirmScreen)
-                await pilot.click("#cf-save")
-                await pilot.pause(1.0)
-                self.assertEqual(saved(), 7.5)
-                self.assertNotIn(key, app.pending)
-                # the Save changes button
+                self.assertEqual(len(app.screen.query(ConfirmScreen)), 0)
+                self.assertIn(key, app.pending)
                 app.query_one("#t-strat", DataTable).focus()
                 await pilot.press("up")
                 await pilot.pause(1.5)
+                await pilot.click("#bot-save-top")
+                await pilot.pause(1.0)
+                self.assertEqual(saved(), 7.5)
+                self.assertNotIn(key, app.pending)
+                self.assertFalse(app.query_one("#bot-save-ctl").display)
+                # the Save changes button
                 form = app.query_one("#bot-form", SettingsForm)
                 box = form.query_one("#" + form._wid("Signal Settings:HALF_SPREAD_BPS"))
                 self.assertEqual(box.value, "7.5")
                 box.value = "8"
                 await pilot.pause(0.5)
-                await pilot.click("#bot-save")
+                app.query_one("#bot-save").press()
                 await pilot.pause(1.0)
                 self.assertEqual(saved(), 8)
                 self.assertTrue(app.query_one("#bot-save").disabled)

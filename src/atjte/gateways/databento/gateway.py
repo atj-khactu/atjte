@@ -107,21 +107,36 @@ class DatabentoGateway:
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     def start(self) -> None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.host, self.port))
-        srv.listen(16)
-        srv.settimeout(0.5)
-        self.port = srv.getsockname()[1]
-        self._srv = srv
-        threading.Thread(target=self._accept_loop, name="db-gw-accept", daemon=True).start()
-        self._log(f"{self.label}: listening on {self.host}:{self.port}")
+        """Listen on ``host`` — and, when that is the tailnet address of a
+        gateway host, on 127.0.0.1 as well (the same port): its own
+        machine's bots keep connecting on loopback."""
+        hosts = [self.host] + (["127.0.0.1"] if self.host not in ("127.0.0.1", "localhost")
+                               else [])
+        self._srvs = []
+        for h in hosts:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                srv.bind((h, self.port))
+            except OSError:
+                srv.close()
+                for s in self._srvs:
+                    s.close()
+                raise
+            srv.listen(16)
+            srv.settimeout(0.5)
+            self.port = srv.getsockname()[1]          # port 0: the first one's, for both
+            self._srvs.append(srv)
+            threading.Thread(target=self._accept_loop, args=(srv,), name="db-gw-accept",
+                             daemon=True).start()
+        self._srv = self._srvs[0]
+        self._log(f"{self.label}: listening on {' and '.join(hosts)}, port {self.port}")
 
     def stop(self) -> None:
         self._stop.set()
-        if self._srv is not None:
+        for srv in getattr(self, "_srvs", None) or ([self._srv] if self._srv else []):
             try:
-                self._srv.close()
+                srv.close()
             except OSError:
                 pass
         with self._lock:
@@ -161,10 +176,11 @@ class DatabentoGateway:
                 "upstream": self.up.status(), "session": self.session()}
 
     # ── connections ──────────────────────────────────────────────────────────
-    def _accept_loop(self) -> None:
+    def _accept_loop(self, srv: Optional[socket.socket] = None) -> None:
+        srv = srv or self._srv
         while not self._stop.is_set():
             try:
-                sock, _addr = self._srv.accept()
+                sock, _addr = srv.accept()
                 from atjte.net import no_delay
                 no_delay(sock)
             except (socket.timeout, TimeoutError):

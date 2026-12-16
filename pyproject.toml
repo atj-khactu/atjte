@@ -71,6 +71,8 @@ atjte = [
     "strategy_types/*/*/*.py",
     # what `atjte-gateway --new` copies (gateway.json, gateway.env.example, launchers)
     "gateways/templates/*/*",
+    # the gateway host's page (atjte gateway-host)
+    "gateway_host/page.html",
     # the MIT notice of the vendored cTrader Open API messages
     "gateways/ctrader/messages/LICENSE.spotware",
     # samples the control panel imports: event calendars, strategy settings

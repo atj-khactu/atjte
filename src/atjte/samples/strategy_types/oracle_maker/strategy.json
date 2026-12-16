@@ -1,0 +1,290 @@
+{
+  "format": "atjte-strategy-type",
+  "version": 1,
+  "name": "oracle_maker",
+  "label": "Oracle maker",
+  "description": "A Single-Exchange market maker template for a perp (an OKX X-Perp or swap): a bid and an ask around a reference held to an oracle (an OKX index or the ATJ Feed) and moved by a CME future, centred on the perp's premium over it and skewed against the position. E.g. gold: XAU-USD_UM_XPERP, the XAU-USD index and GC; silver, the S&P, BTC or EUR by settings. Nothing rests while the future is closed. No hedge leg.",
+  "panel": {
+    "even_charts": true,
+    "band": "fair"
+  },
+  "base": "single_exchange",
+  "entry": "oracle_maker.py",
+  "class": "OracleMakerBot",
+  "hide_engine_settings": [
+    "REQUOTE_MIN_MOVE"
+  ],
+  "engine_settings_sections": {
+    "MAX_DAILY_VOLUME_USD": "Risk Limits",
+    "DAILY_VOLUME_ACTION": "Risk Limits",
+    "MAX_ORDER_ERRORS_IN_A_ROW": "Risk Limits",
+    "RATE_LIMIT_PAUSE_S": "Risk Limits",
+    "RATE_COUNTER_MAX": "Risk Limits",
+    "RATE_COUNTER_DECAY_PER_S": "Risk Limits",
+    "RATE_COUNTER_RESERVE": "Risk Limits",
+    "ORDER_OPS_PER_S": "Order specifications",
+    "AMEND_NONBLOCKING": "Order specifications",
+    "MAX_SHORT_UNITS": "Exposure Settings"
+  },
+  "legs": {
+    "venue": {
+      "exchange": "okx",
+      "symbol": "XAU/USD:USD-310502",
+      "market_kind": "auto",
+      "unit_label": "XAU"
+    }
+  },
+  "inputs": [
+    {
+      "name": "REF_GATEWAY_HOST",
+      "label": "CME gateway host",
+      "type": "text",
+      "default": "127.0.0.1",
+      "category": "Reference",
+      "help": "Where the Databento (CME) gateway runs."
+    },
+    {
+      "name": "REF_GATEWAY_PORT",
+      "label": "CME gateway port",
+      "type": "integer",
+      "default": 5670,
+      "min": 1024,
+      "max": 65535,
+      "category": "Reference",
+      "help": "The Databento gateway's listen port."
+    },
+    {
+      "name": "REF_SYMBOL",
+      "label": "Future",
+      "type": "text",
+      "default": "GCG7",
+      "category": "Reference",
+      "help": "The CME future that moves the reference: e.g. GCG7 (gold, Feb 2027), SIH7 (silver), ESH7 (S&P 500), MBTF7 (micro bitcoin), 6EH7 (euro). Roll it before it stops being the most active."
+    },
+    {
+      "name": "REF_INVERT",
+      "label": "Invert the future",
+      "type": "boolean",
+      "default": false,
+      "category": "Reference",
+      "help": "On: the future's price is turned over (1 / price) before use: a contract quoted the other way round from the oracle, e.g. 6J (USD per JPY) against a USD/JPY oracle."
+    },
+    {
+      "name": "REF_SCALE",
+      "label": "Future price x",
+      "type": "number",
+      "default": 1.0,
+      "min": 0,
+      "category": "Reference",
+      "help": "The future's price (inverted first if set) is multiplied by this to put it in the oracle's units, e.g. 0.01 for a contract quoted in cents. 1 = the same units."
+    },
+    {
+      "name": "REF_STALE_S",
+      "label": "Future stale after (s)",
+      "type": "number",
+      "default": 120.0,
+      "min": 1,
+      "category": "Reference",
+      "help": "The future unchanged this long (its daily break, the weekend): not used, and nothing rests (unless the index backup is on)."
+    },
+    {
+      "name": "ORACLE_SOURCE",
+      "label": "Oracle",
+      "type": "choice",
+      "choices": [
+        "okx_index",
+        "atj_feed",
+        "hyperliquid"
+      ],
+      "default": "okx_index",
+      "category": "Reference",
+      "help": "okx_index: an OKX index price (the 'Index' on the perp's page, the price OKX marks it to). atj_feed: the ATJ Feed gateway's fair value. hyperliquid: the Hyperliquid perp's own oracle price (its websocket, no keys)."
+    },
+    {
+      "name": "ORACLE_SYMBOL",
+      "label": "Oracle symbol",
+      "type": "text",
+      "default": "XAU-USD",
+      "category": "Reference",
+      "help": "okx_index: the OKX index ID, e.g. XAU-USD, XAG-USD, BTC-USD, EUR-USD. atj_feed: the feed's symbol, e.g. BTC/USD. hyperliquid: the market's Hyperliquid name, e.g. xyz:SP500 (a HIP-3 dex) or BTC."
+    },
+    {
+      "name": "ORACLE_HOST",
+      "label": "OKX host",
+      "type": "text",
+      "default": "my.okx.com",
+      "category": "Reference",
+      "help": "okx_index only: the OKX API host the index is read from (my.okx.com: OKX EEA)."
+    },
+    {
+      "name": "FEED_GATEWAY_PORT",
+      "label": "ATJ Feed gateway port",
+      "type": "integer",
+      "default": 5680,
+      "min": 1024,
+      "max": 65535,
+      "category": "Reference",
+      "help": "atj_feed only: the ATJ Feed gateway's listen port."
+    },
+    {
+      "name": "ORACLE_MAX_AGE_S",
+      "label": "Oracle stale after (s)",
+      "type": "number",
+      "default": 5.0,
+      "min": 1,
+      "category": "Reference",
+      "help": "No quotes while the oracle's last price is older than this."
+    },
+    {
+      "name": "ORACLE_BACKUP",
+      "label": "Oracle backup",
+      "type": "boolean",
+      "default": false,
+      "category": "Reference",
+      "help": "Off: no quotes while the future cannot be used (its break, the weekend, stale, reconnecting). On: quote around the oracle itself meanwhile."
+    },
+    {
+      "name": "OFFSET_WINDOW_S",
+      "label": "Offset window (s)",
+      "type": "number",
+      "default": 900.0,
+      "min": 60,
+      "category": "Reference",
+      "help": "The offset (oracle - future) is the median of one sample a second over this long."
+    },
+    {
+      "name": "OFFSET_MIN_S",
+      "label": "Offset warm-up (s)",
+      "type": "number",
+      "default": 60.0,
+      "min": 5,
+      "category": "Reference",
+      "help": "The future is used once the offset's samples span this long."
+    },
+    {
+      "name": "MAX_BASIS_BPS",
+      "label": "Max reference vs oracle (bps)",
+      "type": "number",
+      "default": 10.0,
+      "min": 0.5,
+      "category": "Reference",
+      "help": "No quotes while the future's reference is further than this from the oracle: one of them gone wrong."
+    },
+    {
+      "name": "CENTER_ON_PREMIUM",
+      "label": "Centre on the perp's premium",
+      "type": "boolean",
+      "default": true,
+      "category": "Signal Settings",
+      "help": "On: the quotes are centred on the reference + the perp's median premium over it (a perp trades away from its index). Off: on the reference."
+    },
+    {
+      "name": "PREMIUM_WINDOW_S",
+      "label": "Premium window (s)",
+      "type": "number",
+      "default": 900.0,
+      "min": 60,
+      "category": "Signal Settings",
+      "help": "The premium is the median of (perp mid / reference - 1), one sample a second, over this long."
+    },
+    {
+      "name": "PREMIUM_MIN_S",
+      "label": "Premium warm-up (s)",
+      "type": "number",
+      "default": 60.0,
+      "min": 5,
+      "category": "Signal Settings",
+      "help": "No quotes until its samples span this long. They start once the offset is measured, so a first start waits offset warm-up + this; the samples are kept over a restart."
+    },
+    {
+      "name": "ENTRY_BPS",
+      "label": "Entry band (bps from the centre)",
+      "type": "number",
+      "default": 3.0,
+      "required": true,
+      "min": 0,
+      "category": "Signal Settings",
+      "help": "An order that opens or adds to the position rests this far from the centre (both sides while flat)."
+    },
+    {
+      "name": "EXIT_BPS",
+      "label": "Exit band (bps from the centre)",
+      "type": "number",
+      "default": 1.0,
+      "required": true,
+      "min": 0,
+      "category": "Signal Settings",
+      "help": "The order that reduces the position rests this far from the centre."
+    },
+    {
+      "name": "SKEW_BPS_PER_UNIT",
+      "label": "Skew (bps per unit held)",
+      "type": "number",
+      "default": 1.0,
+      "min": 0,
+      "category": "Signal Settings",
+      "help": "Both quotes move this far against the position per base unit held, so fills lean back to flat. 0 = none."
+    },
+    {
+      "name": "MAX_FAIR_GAP_BPS",
+      "label": "Max gap to the venue's mid (bps)",
+      "type": "number",
+      "default": 15.0,
+      "min": 1,
+      "category": "Signal Settings",
+      "help": "No quotes while the centre is further than this from the perp's own mid."
+    },
+    {
+      "name": "REQUOTE_MIN_MOVE_BPS",
+      "label": "Re-quote threshold (bps)",
+      "type": "number",
+      "default": 0.3,
+      "min": 0,
+      "category": "Order specifications",
+      "help": "An order is amended only once its wanted price moved this many bps of its price. Set it near one tick in bps."
+    },
+    {
+      "name": "ORDER_TYPE",
+      "label": "Maker / taker",
+      "type": "choice",
+      "choices": [
+        "maker",
+        "taker"
+      ],
+      "default": "maker",
+      "category": "Order specifications",
+      "help": "maker: post-only (OKX refuses one that would cross the book). taker: plain limits at the same prices."
+    },
+    {
+      "name": "ORDER_SIZE_UNITS",
+      "label": "Order size (base units)",
+      "type": "number",
+      "default": 0.1,
+      "required": true,
+      "min": 0,
+      "size": true,
+      "category": "Exposure Settings",
+      "help": "In the market's base unit (oz for gold, BTC for bitcoin), not contracts."
+    },
+    {
+      "name": "MAX_POSITION_UNITS",
+      "label": "Max long (base units)",
+      "type": "number",
+      "default": 1.0,
+      "required": true,
+      "min": 0,
+      "size": true,
+      "category": "Exposure Settings"
+    },
+    {
+      "name": "MAX_DAILY_LOSS_USD",
+      "label": "Daily loss limit (quote currency)",
+      "type": "number",
+      "default": 50.0,
+      "min": 0,
+      "optional": true,
+      "category": "Risk Limits",
+      "help": "Close-only at this loss on the risk day. Empty = off (then MAX_DAILY_DRAWDOWN_USD must be set for a live start)."
+    }
+  ]
+}

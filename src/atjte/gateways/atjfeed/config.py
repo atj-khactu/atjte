@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Optional
 
 from atjte.credentials import parse_env_text
+from atjte.gateways.remote import RemoteError, check_listen_host
 
 from .venues import ALL_VENUES, BASES
 
@@ -48,7 +49,7 @@ DEFAULT_LISTEN_PORT = 5680
 TOKEN_NAME = "atjfeed_gateway_token"
 VENUE = "atjfeed"
 
-_KNOWN = {"name", "venue", "listen_port", "bases", "venues", "hz", "stale_s", "outlier_bps",
+_KNOWN = {"name", "venue", "listen_port", "listen_host", "bases", "venues", "hz", "stale_s", "outlier_bps",
           "min_vol_usd", "clients", "_comment"}
 
 
@@ -61,6 +62,8 @@ class GatewayConfig:
     name: str
     dir: Path
     listen_port: int = DEFAULT_LISTEN_PORT
+    #: 127.0.0.1, or "tailscale" on a gateway host (:mod:`atjte.gateways.remote`)
+    listen_host: str = "127.0.0.1"
     bases: list = field(default_factory=lambda: ["BTC"])
     venues: list = field(default_factory=lambda: list(ALL_VENUES))
     hz: float = 20.0
@@ -81,6 +84,7 @@ class GatewayConfig:
     def status(self) -> dict:
         """Names and flags only — never the token."""
         return {"name": self.name, "venue": VENUE, "listen_port": self.listen_port,
+                "listen_host": self.listen_host,
                 "bases": list(self.bases), "venues": list(self.venues), "hz": self.hz,
                 "stale_s": self.stale_s, "outlier_bps": self.outlier_bps,
                 "min_vol_usd": self.min_vol_usd, "complete": True, "missing": [],
@@ -171,10 +175,15 @@ def load(name_or_path: str, env_file: Optional[Path] = None) -> GatewayConfig:
         port = int(raw.get("listen_port") or DEFAULT_LISTEN_PORT)
     except (TypeError, ValueError):
         raise ConfigError(f"{CONFIG_NAME}: listen_port is a number") from None
+    try:
+        host = check_listen_host(raw.get("listen_host"))
+    except RemoteError as e:
+        raise ConfigError(f"{CONFIG_NAME}: {e}") from None
     bases = _names(raw.get("bases"), "bases", BASES) or ["BTC"]
     venues = _names(raw.get("venues"), "venues", tuple(ALL_VENUES)) or list(ALL_VENUES)
     cfg = GatewayConfig(
-        name=str(raw.get("name") or d.name), dir=d, listen_port=port, bases=bases,
+        name=str(raw.get("name") or d.name), dir=d, listen_port=port, listen_host=host,
+        bases=bases,
         venues=venues, hz=_num(raw, "hz", 20.0, 0.5), stale_s=_num(raw, "stale_s", 30.0, 1.0),
         outlier_bps=_num(raw, "outlier_bps", 100.0, 1.0),
         min_vol_usd=_num(raw, "min_vol_usd", 500_000.0, 0.0),

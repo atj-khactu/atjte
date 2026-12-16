@@ -1,14 +1,19 @@
 # ATJ Feed gateway
 
 A DATA-ONLY gateway: it aggregates the largest spot venues' public websockets
-(Binance, OKX, Bybit, Coinbase, Bitget, Kraken, Gate, HTX, Hyperliquid) into one
-volume-weighted mid per coin and serves it over loopback as quotes:
+(Binance, OKX, Bybit, Coinbase, Bitget, Kraken, Gate, HTX, Hyperliquid, Bitstamp)
+into one volume-weighted mid per coin and serves it over loopback as quotes:
 
 | symbol | what |
 |---|---|
 | `BTC/USD` | the aggregate, in USD |
 | `BTC/USDC` | the same divided by the live USDC/USD rate |
 | `BTC/USDT` | the same divided by the live USDT/USD rate |
+
+`EUR` is a base too (`EUR/USD`, `EUR/USDC`, `EUR/USDT`): Kraken and Bitstamp EUR/USD and
+the USDC/EUR and USDT/EUR books of OKX, Coinbase, Kraken, Bitstamp and Binance
+(EURUSDC, EURUSDT). A book listed as USDC/EUR is turned over (1 / price) as it
+arrives. EURC is a different asset and is not read.
 
 Every market is put in USD with live USDT/USD and USDC/USD rates (Coinbase,
 Kraken) and weighted by its own 24 h volume. A market is left out while its
@@ -26,4 +31,5 @@ client is refused. See `atjte/src/atjte/gateways/atjfeed/`.
 3. Start it from the Gateways page, or `run_gateway.bat`, or
    `atjte-gateway "ATJ Feed Gateway"`.
 4. A bot reads it with `atjte.gateways.atjfeed.client.FeedReference` (the
-   `feed_maker` strategy type does).
+   `feed_maker` strategy type does; `cme_maker` measures a CME future against
+   `EUR/USDC`).

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -88,13 +89,87 @@ class FeedOfTests(unittest.TestCase):
 
     def test_feed_strategy_port_from_its_settings_else_the_default(self):
         self.assertEqual(bars.feed_of(self.strategy("FEED_GATEWAY_PORT = 5681\n")),
-                         {"port": 5681, "symbol": "BTC/USDC"})
+                         {"port": 5681, "symbol": "BTC/USDC", "host": "127.0.0.1"})
         self.assertEqual(bars.feed_of(self.strategy("X = 1\n"))["port"], 5680)
 
     def test_other_types_are_not_feed_strategies(self):
         other = ct.load_manifest(FEED_MAKER.parent / "mid_maker")
         self.assertIsNone(bars.feed_of(self.strategy("", other)))
         self.assertIsNone(bars.feed_of(NS(manifest=None)))
+
+    def test_an_oracle_maker_is_a_feed_strategy_only_on_the_feed(self):
+        om = ct.load_manifest(FEED_MAKER.parent / "oracle_maker")
+        self.assertIsNone(bars.feed_of(self.strategy("X = 1\n", om)))      # an OKX index
+        self.assertEqual(bars.feed_of(self.strategy(
+            "ORACLE_SOURCE = 'atj_feed'\nORACLE_SYMBOL = 'BTC/USD'\n", om)),
+            {"port": 5680, "symbol": "BTC/USD", "host": "127.0.0.1"})
+
+
+    def test_an_oracle_maker_off_its_own_oracle_draws_from_the_bot(self):
+        om = ct.load_manifest(FEED_MAKER.parent / "oracle_maker")
+        hl = self.strategy("ORACLE_SOURCE = 'hyperliquid'\nORACLE_SYMBOL = 'xyz:SP500'\n", om)
+        self.assertEqual(bars.own_model(hl), {"symbol": "xyz:SP500",
+                                              "label": "Hyperliquid xyz:SP500 oracle"})
+        self.assertEqual(bars.own_model(self.strategy("X = 1\n", om))["label"],
+                         "OKX XAU-USD index")                      # the type's default
+        self.assertIsNone(bars.own_model(self.strategy("ORACLE_SOURCE = 'atj_feed'\n", om)))
+        self.assertIsNone(bars.own_model(self.strategy("", ct.load_manifest(FEED_MAKER))))
+        self.assertEqual(bars.panel_options(NS(manifest=om)),
+                         {"even_charts": True, "band": "fair"})
+
+
+class OwnOracleTests(unittest.TestCase):
+    """A bot priced off its own oracle (no ATJ Feed): the fair value charts
+    from its heartbeat and its minute history."""
+
+    def test_a_sample_from_the_heartbeat(self):
+        hb = {"custom": {"oracle": 6931.5, "fair": 6929.4},
+              "venue": {"top": {"bid": 6929.0, "ask": 6929.2}}}
+        self.assertEqual(feed.own_sample(hb, 5), (5, 6931.5, 6929.0, 6929.2))
+        flat = {"custom": hb["custom"], "venue": {"bid": 6929.0, "ask": 6929.2}}
+        self.assertEqual(feed.own_sample(flat, 5), (5, 6931.5, 6929.0, 6929.2))  # the engine's
+        self.assertIsNone(feed.own_sample({"custom": {"oracle": 1.0}}, 5))   # no book
+        self.assertIsNone(feed.own_sample({"venue": hb["venue"]}, 5))        # no oracle
+
+    def test_minute_rows_give_the_mid_from_the_fair_value(self):
+        rows = feed.own_rows([(60_000, {"oracle": 6931.5, "fair": 6929.4,
+                                        "centre_vs_venue_bps": 0.5}),
+                              (120_000, {"oracle": 6931.5})])           # no fair: skipped
+        self.assertEqual(len(rows), 1)
+        t, ora, bid, ask = rows[0]
+        self.assertEqual((t, ora), (60_000, 6931.5))
+        self.assertAlmostEqual(bid, 6929.4 / 1.00005)
+        self.assertEqual(bid, ask)
+
+    def test_history_from_the_bot_without_a_feed(self):
+        import json, os, time as _t
+        om = ct.load_manifest(FEED_MAKER.parent / "oracle_maker")
+        s = FeedOfTests.strategy(FeedOfTests(), "ORACLE_SOURCE = 'hyperliquid'\n"
+                                                "ORACLE_SYMBOL = 'xyz:SP500'\n", om)
+        s.symbol, s.exchange = "XYZ-SP500/USDC:USDC", "hyperliquid"
+        now = _t.time()
+        rep = s.dir / "report"
+        rep.mkdir()
+        (rep / feed.HISTORY_NAME).write_text(json.dumps(
+            {"ts": now - 600, "v": {"oracle": 6930.0, "fair": 6928.0,
+                                    "centre_vs_venue_bps": 0.0}}) + "\n", encoding="utf-8")
+        (s.dir / "bot_state.json").write_text(json.dumps(
+            {"quoting": True, "message": "", "intended": [
+                {"side": "buy", "price": 6928.0, "purpose": "entry", "size": 0.1}],
+             "custom": {"oracle": 6931.5, "fair": 6929.4, "entry_bps": 2.0, "exit_bps": 1.0},
+             "venue": {"top": {"bid": 6929.0, "ask": 6929.2}}}), encoding="utf-8")
+        r = feed.FeedReader(lambda *_: self.fail("no feed lease"))
+        with mock.patch.object(feed, "fills_since",
+                               return_value=[]):
+            doc = r.history(NS(env_file=s.dir / ".env"), s, 900)
+        self.assertTrue(doc["feed"] and doc["own"])
+        self.assertEqual(doc["fair_label"], "Hyperliquid xyz:SP500 oracle")
+        self.assertEqual(doc["fair"], [6930.0, 6931.5])          # the minute row, then live
+        self.assertEqual((doc["bid"][-1], doc["ask"][-1]), (6929.0, 6929.2))
+        self.assertEqual(doc["bid"][0], 6928.0)
+        self.assertEqual(doc["levels"]["bands"], {"entry": 2.0, "exit": 1.0})
+        self.assertEqual(doc["quote"], "USDC")
+        self.assertIsNone(doc["premium"])
 
 
 class FakeLease:
@@ -138,6 +213,21 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(doc["t"][-1], lease.n - 1)
         self.assertEqual(len(doc["t"]), len(doc["fair"]))
 
+    def test_a_timeframe_keeps_the_last_sample_of_each_bar(self):
+        self.assertEqual(feed._bars([0, 400, 999, 1000, 2500, 2600], 1000), [2, 3, 5])
+        lease = FakeLease(n=5000)                               # t = 0..4999 ms
+        doc = feed.FeedReader(lambda *_: lease).history(self.ws, self.s, 300, 1)
+        self.assertEqual(doc["t"], [999, 1999, 2999, 3999, 4999])
+        self.assertEqual(doc["tf"], 1)
+        self.assertFalse(lease.asked[-1][1]["minutes"])
+
+    def test_a_long_range_reads_the_minute_history_at_one_minute(self):
+        lease = FakeLease()
+        doc = feed.FeedReader(lambda *_: lease).history(self.ws, self.s, 86400, 0)
+        self.assertTrue(lease.asked[-1][1]["minutes"])
+        self.assertEqual(doc["tf"], 60)
+        self.assertEqual(doc["window"], 86400)
+
     def test_entry_and_exit_levels_from_the_heartbeat(self):
         import json, os, time as _t
         d = Path(tempfile.mkdtemp())
@@ -164,6 +254,86 @@ class ReaderTests(unittest.TestCase):
         os.utime(hb, (_t.time() - 60, _t.time() - 60))           # a minute old: stopped
         self.assertFalse(r.levels(s, 0)["running"])
 
+    def test_band_history_from_the_bots_own_history(self):
+        """Before what this panel sampled itself, the band comes from the
+        bot's state_history.jsonl (a reloaded page draws the whole range)."""
+        import json, time as _t
+        d = Path(tempfile.mkdtemp())
+        s = NS(key="k", dir=d)
+        now = _t.time()
+        (d / "report").mkdir()
+        rows = [{"ts": now - 600 + 60 * i, "v": {"fair": 1.0 + i / 1000, "bb_mean_bps": -0.2,
+                                                  "bb_lower_bps": -0.5, "bb_upper_bps": 0.1,
+                                                  "pos_units": 3}} for i in range(10)]
+        rows.append({"ts": now - 90000, "v": {"fair": 9.0}})       # older than 24 h: left out
+        rows.append({"ts": now - 300, "v": {"pos_units": 1}})       # no model figure: left out
+        (d / "report" / feed.HISTORY_NAME).write_text(
+            "\n".join(json.dumps(r) for r in rows) + "\nnot json\n", encoding="utf-8")
+        (d / "bot_state.json").write_text(json.dumps({"quoting": True, "intended": [],
+            "custom": {"fair": 2.0, "bb_mean_bps": -0.3, "bb_lower_bps": -0.6, "bb_upper_bps": 0.0}}))
+        r = feed.FeedReader(lambda *_: FakeLease())
+        lv = r.levels(s, int((now - 3600) * 1000), fine=False)
+        self.assertEqual(len(lv["t"]), 11)                      # 10 from the file, then the live one
+        self.assertEqual(lv["t"], sorted(lv["t"]))
+        self.assertEqual(lv["model"]["fair"][0], 1.0)
+        self.assertEqual(lv["model"]["fair"][-1], 2.0)
+        self.assertEqual(lv["model"]["bb_upper_bps"][:2], [0.1, 0.1])
+        self.assertEqual(lv["buy"][:10], [None] * 10)           # no levels in the file
+        # a narrower range: only the file rows inside it
+        lv = r.levels(s, int((now - 200) * 1000), fine=False)
+        self.assertEqual(len(lv["t"]), 4)                       # 3 from the file, the live one
+
+    def test_the_bots_own_premium_per_bar(self):
+        """A band bot's 1 s premium samples, meaned per bar; whole minutes
+        kept in the panel's file past the samples' hour."""
+        import json, time as _t
+        d = Path(tempfile.mkdtemp())
+        s = NS(key="k", dir=d)
+        now = _t.time() // 60 * 60 + 30                  # 30 s into a minute
+        samples = [[now - 150 + i, float(i % 3)] for i in range(150)]   # 0,1,2,...
+        (d / feed.BAND_SAMPLES_NAME).write_text(json.dumps({"samples": samples}))
+        r = feed.FeedReader(lambda *_: FakeLease())
+        with mock.patch.object(feed.time, "time", return_value=now):
+            p = r.premium(s, int((now - 3600) * 1000), 60_000)
+        self.assertEqual(len(p["t"]), 3)                  # 2 whole minutes, the one under way
+        for v in p["v"]:
+            self.assertAlmostEqual(v, 1.0, delta=0.05)
+        kept = json.loads((d / "report" / feed.PREMIUM_1M_NAME).read_text())
+        self.assertEqual(len(kept), 2)
+        # the samples move on: the kept minutes stay
+        (d / feed.BAND_SAMPLES_NAME).write_text(json.dumps({"samples": samples[-20:]}))
+        r2 = feed.FeedReader(lambda *_: FakeLease())
+        with mock.patch.object(feed.time, "time", return_value=now):
+            p2 = r2.premium(s, int((now - 3600) * 1000), 60_000)
+        self.assertEqual(len(p2["t"]), 3)
+        # 1 s bars: the samples themselves
+        with mock.patch.object(feed.time, "time", return_value=now):
+            p3 = r.premium(s, int((now - 10) * 1000), 1000)
+        self.assertEqual(len(p3["t"]), 10)
+        self.assertIsNone(r.premium(NS(key="x", dir=Path(tempfile.mkdtemp())), 0, 60_000))
+        # a fill: the sample of its own second plus its distance from its mid
+        t_fill = now - 5
+        x = dict(samples)[t_fill]
+        f = [int(t_fill * 1000), "buy", 1.0001, 10.0, 0.0, "maker", 1.0]
+        self.assertAlmostEqual(r.fill_premium(s, f), x + 1.0, places=6)
+        self.assertIsNone(r.fill_premium(s, f[:6] + [None]))     # no mid booked with it
+
+    def test_premium_minutes_nobody_watched_from_the_bots_history(self):
+        import json, time as _t
+        d = Path(tempfile.mkdtemp())
+        s = NS(key="k", dir=d)
+        now = _t.time() // 60 * 60 + 30
+        (d / feed.BAND_SAMPLES_NAME).write_text(json.dumps({"samples": [[now - 5, 1.0]]}))
+        (d / "report").mkdir()
+        hist = [{"ts": now - 1800 + 60 * i, "v": {"fair": 0.93, "spread": 0.000093}}
+                for i in range(5)]                         # 1 bp, half an hour ago
+        (d / "report" / feed.HISTORY_NAME).write_text("\n".join(json.dumps(h) for h in hist))
+        r = feed.FeedReader(lambda *_: FakeLease())
+        with mock.patch.object(feed.time, "time", return_value=now):
+            p = r.premium(s, int((now - 3600) * 1000), 60_000)
+        self.assertEqual(len(p["t"]), 6)                   # 5 from the history, the live one
+        self.assertAlmostEqual(p["v"][0], 1.0)
+
     def test_own_fills_for_the_chart(self):
         from unittest import mock
         rows = [{"kind": "fill", "ts": 100.5, "side": "buy", "price": 48065.3, "amount": 0.001,
@@ -176,8 +346,8 @@ class ReaderTests(unittest.TestCase):
         with mock.patch("atjte.reporting.Report") as R:
             R.return_value.fills.return_value = rows
             out = feed.fills_since(self.s, 50.0)
-        self.assertEqual(out, [[100500, "buy", 48065.3, 0.001, 0.072, "maker"],
-                               [101000, "sell", 48094.0, 0.001, None, ""]])
+        self.assertEqual(out, [[100500, "buy", 48065.3, 0.001, 0.072, "maker", None],
+                               [101000, "sell", 48094.0, 0.001, None, "", None]])
 
     def test_a_fills_fair_value_one_second_later_is_fixed(self):
         doc = {"t": [0, 400, 800, 1200, 1600], "fair": [10.0, 11.0, 12.0, 13.0, 14.0]}
@@ -201,6 +371,48 @@ class ReaderTests(unittest.TestCase):
         other = FeedOfTests().strategy("", ct.load_manifest(FEED_MAKER.parent / "mid_maker"))
         self.assertEqual(feed.FeedReader(lambda *_: FakeLease()).history(self.ws, other, 60),
                          {"feed": False})
+
+
+class FillGapsTest(unittest.TestCase):
+    """The band: what the panel saw, the bot's minute history in its gaps."""
+
+    @staticmethod
+    def row(t_s, fair=1.0):
+        return (t_s * 1000, None, None, {"fair": fair})
+
+    def test_history_fills_a_gap_the_panel_missed(self):
+        seen = [self.row(t) for t in (0, 1, 2)] + [self.row(t) for t in (600, 601)]
+        hist = [self.row(t, 2.0) for t in range(-300, 660, 60)]
+        out = feed.fill_gaps(seen, hist, 602_000)
+        ts = [r[0] // 1000 for r in out]
+        self.assertEqual(ts[:5], [-300, -240, -180, -120, -60])      # before it opened
+        self.assertIn(300, ts)                                       # inside the gap
+        self.assertNotIn(60, [t for t in ts if 0 < t < 30])          # none on top of its own
+        self.assertFalse(any(r[3] == {} for r in out))               # no break: all covered
+        self.assertEqual(ts, sorted(ts))
+
+    def test_an_outage_breaks_the_lines(self):
+        seen = [self.row(t) for t in (0, 1)] + [self.row(t) for t in (3600, 3601)]
+        out = feed.fill_gaps(seen, [], 3_602_000)
+        breaks = [r for r in out if r[3] == {}]
+        self.assertEqual(len(breaks), 1)
+        self.assertEqual(breaks[0][0], 1001)
+        # a few minutes (a restart): drawn across, no break
+        seen = [self.row(t) for t in (0, 1)] + [self.row(t) for t in (400, 401)]
+        self.assertFalse([r for r in feed.fill_gaps(seen, [], 402_000) if r[3] == {}])
+
+    def test_a_band_without_a_reference_is_kept_in_the_feeds_terms(self):
+        m = feed.model_of({"fair": None, "feed": 1.0762, "inverted": True,
+                           "bb_mean": -0.00001, "bb_lower": -0.00006, "bb_upper": 0.00004})
+        self.assertAlmostEqual(m["fair"], 1 / 1.0762)
+        self.assertAlmostEqual(m["bb_mean_bps"], -0.00001 * 1.0762 * 1e4)
+        self.assertIsNotNone(m["bb_upper_bps"])
+        # the minute history keeps no flag: told by rows with both, else none
+        rows = [{"fair": 0.92912, "feed": 1.07628}, {"fair": None, "feed": 1.0763}]
+        self.assertTrue(feed.feed_inverted(rows))
+        self.assertAlmostEqual(feed.model_of(rows[1], True)["fair"], 1 / 1.0763)
+        self.assertIsNone(feed.model_of(rows[1])["fair"])          # not known: none
+        self.assertFalse(feed.feed_inverted([{"fair": 1.0761, "feed": 1.0763}]))
 
 
 if __name__ == "__main__":

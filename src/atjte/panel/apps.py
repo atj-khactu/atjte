@@ -12,7 +12,9 @@ The BACKTESTER IS SWITCHED OFF FOR NOW (2026-12-11, the user's call): its
 code is kept, but with :func:`backtester_enabled` False it is not in the
 dropdown, the server serves no ``/backtester`` and ``atjte backtester`` /
 ``atjte backtest`` refuse. ``ATJTE_BACKTESTER=1`` in the environment
-switches it back on. The Simulator (2026-12-11) is on.
+switches it back on. The SIMULATOR IS SWITCHED OFF TOO (2026-12-15, the
+user's call): not in the dropdown, no ``/simulator``; ``ATJTE_SIMULATOR=1``
+switches it back on. With only the panel on, its title is no dropdown.
 
 Both open the SAME workspace (:mod:`atjte.panel.workspaces`: the current one
 of the machine's list): a template, preset or strategy one writes is on
@@ -34,6 +36,8 @@ APPS = {
 ARROW = " ▾"
 #: the environment switch that turns the Backtester on (off by default)
 ENABLE_ENV = "ATJTE_BACKTESTER"
+#: the environment switch that turns the Simulator on (off by default)
+SIMULATOR_ENV = "ATJTE_SIMULATOR"
 
 
 def backtester_enabled() -> bool:
@@ -41,9 +45,16 @@ def backtester_enabled() -> bool:
     return os.environ.get(ENABLE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def simulator_enabled() -> bool:
+    """The Simulator is OFF unless ``ATJTE_SIMULATOR=1`` (see the module)."""
+    return os.environ.get(SIMULATOR_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def enabled(key: str) -> bool:
     if key == "backtester":
         return backtester_enabled()
+    if key == "simulator":
+        return simulator_enabled()
     return key in APPS
 
 

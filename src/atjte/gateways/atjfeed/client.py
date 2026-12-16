@@ -39,10 +39,10 @@ class FeedReference:
         self._recv_t = 0.0
         self.counters = {"quotes": 0}
         if lease is None:
-            from atjte.clients.gateway.base import gateway_token_from_env
+            from atjte.clients.gateway.base import gateway_token_for
             from atjte.gateways.hyperliquid.client import HlGatewayClient
             lease = HlGatewayClient(client or "feed_ref", "", "", host=host, port=self.port,
-                                    token=token or gateway_token_from_env(TOKEN_NAME),
+                                    token=token or gateway_token_for(host, self.port, TOKEN_NAME),
                                     dms_s=LEASE_DMS_S, on_ticker=self._on, log=log,
                                     readonly=True, request_timeout_s=10.0)
         self.lease = lease

@@ -190,11 +190,16 @@ def load(name_or_path: str, env_file: Optional[Path] = None) -> GatewayConfig:
     except OSError:
         env = {}
     cfg.private_key = env.get("hyperliquid_private_key", "")
-    cfg.wallet_address = env.get("hyperliquid_wallet_address", "")
+    cfg.wallet_address = _plain(env.get("hyperliquid_wallet_address", ""))
     cfg.token = env.get("hl_gateway_token", "")
-    cfg.sub_accounts = {a: env.get(f"hyperliquid_sub_account_{a}", "")
+    cfg.sub_accounts = {a: _plain(env.get(f"hyperliquid_sub_account_{a}", ""))
                         for a in accounts if a != MAIN}
     return cfg
+
+
+def _plain(address: str) -> str:
+    """An address without the ``HL:`` Hyperliquid's site shows before it."""
+    return re.sub(r"(?i)^hl\s*:\s*", "", str(address or "").strip())
 
 
 def scaffold(name: str, network: str = "mainnet") -> Path:

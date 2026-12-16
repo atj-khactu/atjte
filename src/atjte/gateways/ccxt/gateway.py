@@ -63,6 +63,10 @@ READ_WHAT = ("fetch_balance", "fetch_positions", "fetch_open_orders",
              "fetch_funding_rate_history",
              "fetch_trading_fee", "fetch_trading_fees", "fetch_leverage",
              "fetch_ledger", "private_post_tradebalance",
+             # OKX's own bills, by bill type (gateways.nav_day: type 1, the
+             # transfers in and out of the trading account; ccxt's
+             # fetch_ledger takes "type" as the MARKET type)
+             "private_get_account_bills",
              # Kraken Futures' own execution history (atjte backfill pages it)
              "history_get_executions", P.MARKETS)
 READ_TTL_S = {**_HL_TTL, "fetch_closed_orders": 1.0, "fetch_ticker": 0.5,

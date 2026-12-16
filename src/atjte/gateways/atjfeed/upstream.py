@@ -50,6 +50,10 @@ DATASET = "ATJ spot aggregate"
 #: the history kept for read("history"): this long, a sample this often
 HISTORY_S = 900.0
 SAMPLE_S = 0.2
+#: ... and a coarser history for the long ranges: the last sample of each
+#: minute, kept this long (saved to the gateway's folder: a restart keeps it)
+MINUTES_S = 86400.0
+MINUTE_MS = 60_000
 #: the public trades kept per market
 TRADES_KEPT = 5000
 
@@ -86,6 +90,9 @@ class FeedUpstream:
         self._hist: dict[str, deque] = {b: deque(maxlen=int(HISTORY_S / SAMPLE_S))
                                         for b in self.bases}
         self._sample_t = 0.0
+        #: the same rows, one per minute (its last sample), for MINUTES_S
+        self._min: dict[str, deque] = {b: deque(maxlen=int(MINUTES_S * 1000 / MINUTE_MS) + 2)
+                                       for b in self.bases}
         #: (venue, symbol) -> deque of [t_ms, price, size, side] (native price, taker's side)
         self._trades: dict[tuple, deque] = {}
 
@@ -115,7 +122,8 @@ class FeedUpstream:
             return self.status()
         if what == "history":
             return self.history(str(args.get("venue") or ""), str(args.get("symbol") or ""),
-                                int(args.get("since_ms") or 0))
+                                int(args.get("since_ms") or 0),
+                                minutes=bool(args.get("minutes")))
         if what == "snapshot":
             base = str(args.get("base") or "BTC").upper()
             if base not in self.bases:
@@ -125,34 +133,83 @@ class FeedUpstream:
         raise ccxt.NotSupported(f"read {what!r}: this feed answers markets, snapshot, status, "
                                 f"history")
 
-    def history(self, venue: str, symbol: str, since_ms: int = 0) -> dict:
+    def history(self, venue: str, symbol: str, since_ms: int = 0, *,
+                minutes: bool = False) -> dict:
         """One market against the fair value, since *since_ms*: ``{"t", "fair",
         "bid", "ask", "trades": [[t_ms, price, size, side]], "quote", "n_used"}``,
         every price in the market's own quote currency (the fair value is the
-        USD aggregate over that currency's live rate)."""
+        USD aggregate over that currency's live rate).
+
+        A market listed the other way round (USDC/EUR, the feed's base as its
+        quote) is answered in its own terms: the feed keeps it as EUR/USDC,
+        and every price is turned back over (a trade's size back in USDC, its
+        side flipped). *minutes*: from the one-a-minute history (24 h)
+        instead of the fine one (15 min)."""
         venue = venue.lower()
         try:
             base, quote = symbol.split("/")
         except ValueError:
             raise ccxt.BadSymbol(f"{symbol!r}: BASE/QUOTE") from None
+        inv = base not in self.bases and quote in self.bases
+        if inv:
+            base, quote = quote, base
         if base not in self.bases:
             raise ccxt.BadSymbol(f"{base}: this feed aggregates {', '.join(self.bases)}")
-        key = f"{venue}|{symbol}"
-        out = {"venue": venue, "symbol": symbol, "quote": quote, "t": [], "fair": [],
-               "bid": [], "ask": [], "trades": []}
+        key = f"{venue}|{base}/{quote}"
+        out = {"venue": venue, "symbol": symbol, "quote": base if inv else quote, "t": [],
+               "fair": [], "bid": [], "ask": [], "trades": []}
         with self._lock:
-            rows = [r for r in self._hist[base] if r[0] >= since_ms]
-            trades = [list(x) for x in self._trades.get((venue, symbol), ()) if x[0] >= since_ms]
+            rows = [r for r in (self._min if minutes else self._hist)[base] if r[0] >= since_ms]
+            trades = [list(x) for x in self._trades.get((venue, f"{base}/{quote}"), ())
+                      if x[0] >= since_ms]
             last = self._hist[base][-1] if self._hist[base] else None
         for t, usd, rates, books, _n in rows:
             ba = books.get(key)
+            fair = usd / rates.get(quote, 1.0)
+            bid, ask = ba if ba else (None, None)
+            if inv:
+                fair = 1.0 / fair
+                bid, ask = (1.0 / ask if ask else None), (1.0 / bid if bid else None)
             out["t"].append(t)
-            out["fair"].append(usd / rates.get(quote, 1.0))
-            out["bid"].append(ba[0] if ba else None)
-            out["ask"].append(ba[1] if ba else None)
+            out["fair"].append(fair)
+            out["bid"].append(bid)
+            out["ask"].append(ask)
+        if inv:
+            flip = {"buy": "sell", "sell": "buy"}
+            trades = [[t, 1.0 / px, sz * px, flip.get(side, side)]
+                      for t, px, sz, side in trades]
         out["trades"] = trades
         out["n_used"] = last[4] if last else None
         return out
+
+    # ── the minute history on disk ───────────────────────────────────────────
+    def dump_minutes(self) -> dict:
+        with self._lock:
+            return {"v": 1, "rows": {b: [list(r) for r in q] for b, q in self._min.items()}}
+
+    def load_minutes(self, doc, now_ms: Optional[int] = None) -> int:
+        """Rows of a :meth:`dump_minutes` within the last MINUTES_S (older
+        ones, and coins this feed no longer serves, are dropped)."""
+        if not isinstance(doc, dict):
+            return 0
+        now_ms = int(self._clock() * 1000) if now_ms is None else now_ms
+        n = 0
+        with self._lock:
+            for b, rows in (doc.get("rows") or {}).items():
+                if b not in self._min:
+                    continue
+                for r in rows or ():
+                    try:
+                        t, px, rates, books, used = r
+                        row = (int(t), float(px), dict(rates),
+                               {k: tuple(v) for k, v in dict(books).items()}, used)
+                    except (TypeError, ValueError):
+                        continue
+                    if now_ms - MINUTES_S * 1000 <= row[0] <= now_ms and \
+                            (not self._min[b] or row[0] > self._min[b][-1][0]):
+                        self._min[b].append(row)
+                        n += 1
+        return n
 
     def status(self) -> dict:
         now = self._clock()
@@ -272,8 +329,13 @@ class FeedUpstream:
                                  for r in snap["markets"]
                                  if r["bid"] and r["ask"] and r["status"] not in
                                  ("disconnected", "stale", "no quote")}
-                        self._hist[b].append((snap["ts"], snap["price"], rates, books,
-                                              snap["n_used"]))
+                        row = (snap["ts"], snap["price"], rates, books, snap["n_used"])
+                        self._hist[b].append(row)
+                        mq = self._min[b]
+                        if mq and mq[-1][0] // MINUTE_MS == row[0] // MINUTE_MS:
+                            mq[-1] = row
+                        else:
+                            mq.append(row)
             for sym in sorted(subs):
                 base, quote = sym.split("/")
                 t = quote_of(snaps[base], sym, quote)

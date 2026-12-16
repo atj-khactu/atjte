@@ -60,6 +60,9 @@ READ_WHAT = ("fetch_balance", "fetch_positions", "fetch_open_orders",
              # public 1 m candles: a bot backfills its report bars and warms its
              # indicators from them at startup (no account involved)
              "fetch_ohlcv",
+             # the public book of a market: the Strategy Panel's order book
+             # (no account involved)
+             "fetch_order_book",
              # the account's funding payments: paid hourly as cash, never as a
              # fill and with no accrual on the position to watch
              "fetch_funding_history",

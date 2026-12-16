@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -215,9 +216,21 @@ class ReplayTest(Workspace):
 class AppsTest(Workspace):
     """(the Workspace base: a TEMPORARY workspace list, never the machine's)"""
 
+    def test_both_off_by_default(self):
+        """The Simulator and the Backtester are off: no dropdown, no paths."""
+        from atjte.panel import apps
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ATJTE_BACKTESTER", None)
+            os.environ.pop("ATJTE_SIMULATOR", None)
+            self.assertFalse(apps.has_switcher())
+            self.assertEqual(apps.title("panel"), "Strategy Panel")
+            self.assertEqual([k for k in apps.APPS if apps.enabled(k)], ["panel"])
+
     def test_the_dropdown_and_the_server(self):
         from atjte.panel import apps
         old = os.environ.pop("ATJTE_BACKTESTER", None)
+        old_sim = os.environ.get("ATJTE_SIMULATOR")
+        os.environ["ATJTE_SIMULATOR"] = "1"                 # switched on for this test
         try:
             self.assertTrue(apps.has_switcher())
             self.assertEqual(apps.title("panel"), "Strategy Panel ▾")
@@ -239,6 +252,10 @@ class AppsTest(Workspace):
         finally:
             if old is not None:
                 os.environ["ATJTE_BACKTESTER"] = old
+            if old_sim is None:
+                os.environ.pop("ATJTE_SIMULATOR", None)
+            else:
+                os.environ["ATJTE_SIMULATOR"] = old_sim
 
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONUTF8", "1")

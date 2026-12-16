@@ -1,0 +1,16 @@
+[Unit]
+Description=ATJTE Strategy Panel (localhost + tailnet)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/atjte/workspace
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/atjte/venv/bin/atjte panel --web --port 8069 --tailscale --allow-user you@example.com
+# stopping or restarting the panel must never take its bots and gateways down
+KillMode=process
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

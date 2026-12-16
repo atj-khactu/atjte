@@ -58,6 +58,14 @@ def gateway_token_from_env(name: str) -> str:
     return os.environ.get(name, "")
 
 
+def gateway_token_for(host: str, port: int, name: str) -> str:
+    """The handshake token for the gateway at *host*:*port*: a REMOTE
+    gateway's own when the workspace registered one there
+    (:mod:`atjte.gateways.remote`), else the local one by *name*."""
+    from atjte.gateways.remote import token_for
+    return token_for(host, port, name)
+
+
 def refuse_network(x, label: str) -> None:
     """Replace a CCXT instance's HTTP entry point with a refusal."""
     def _refuse(url, *_a, **_k):
@@ -127,7 +135,8 @@ class GatewayConnector(CCXTClient):
         self.gateway = gateway or self._make_lease(
             client_name or symbol, symbol, account, host=gateway_host,
             port=int(gateway_port or self.DEFAULT_GATEWAY_PORT),
-            token=gateway_token or gateway_token_from_env(self.TOKEN_NAME),
+            token=gateway_token or gateway_token_for(
+                gateway_host, int(gateway_port or self.DEFAULT_GATEWAY_PORT), self.TOKEN_NAME),
             dms_s=float(dms_s))
 
     def _make_lease(self, name: str, symbol: str, account: str, *, host: str, port: int,

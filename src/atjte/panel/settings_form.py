@@ -27,6 +27,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from textual import events, on
+from textual.css.query import NoMatches
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
@@ -152,6 +153,13 @@ class SettingsForm(Vertical):
             self.row_key, self.setting, self.value, self.cleared = (
                 row_key, setting, value, cleared)
 
+    class SaveAsked(Message):
+        """Enter in a row that applies at once (the NAME): save it now."""
+
+        def __init__(self, row_key: str) -> None:
+            super().__init__()
+            self.row_key = row_key
+
     def __init__(self, **kw) -> None:
         super().__init__(**kw)
         self.settings: dict[str, data.Setting] = {}
@@ -176,7 +184,18 @@ class SettingsForm(Vertical):
     def _wid(row_key: str) -> str:
         return "sf-" + "".join(c if c.isalnum() else "_" for c in row_key)
 
+    # ── finding a row's widgets ──────────────────────────────────────────────
+    # The form looks its boxes up by id on every refresh (each setting, its
+    # USD note). A query walks the DOM: about half a second for a strategy's
+    # ~40 settings, every 2 s. The widgets the form BUILT are kept here by id
+    # instead — the current rows exactly (while a rebuild runs, the old rows,
+    # still being removed, carry the same ids: a DOM walk could find those).
+    def _find(self, wid: str) -> list:
+        w = (self.__dict__.get("_wmap") or {}).get(wid)
+        return [w] if w is not None else []
+
     def clear(self) -> None:
+        self._wmap = {}
         self._signature = None
         self.settings, self.invalid, self.strategy = {}, {}, None
         self.query_one("#sf-rows").remove_children()
@@ -198,7 +217,7 @@ class SettingsForm(Vertical):
         for rk, st in fresh.items():
             if rk in pending or rk in self.invalid or st.kind == "symbol":
                 continue
-            for w in self.query(f"#{self._wid(rk)}"):
+            for w in self._find(self._wid(rk)):
                 if w is focused or w.has_focus_within:
                     continue
                 self._set_widget(w, st)
@@ -216,7 +235,7 @@ class SettingsForm(Vertical):
             elif st.kind == "symbol":
                 self._sym_rk = rk
                 self._sym_value = pending[rk][1] if rk in pending else st.value
-        rows, editors = [], []
+        rows, editors, made = [], [], {}
         for cat, items in sections:
             if not items:
                 continue
@@ -229,6 +248,7 @@ class SettingsForm(Vertical):
                 row = [name, ed]
                 if usd_note(st.name, 1, 1.0, "") is not None and st.editable:
                     row.append(Static("", classes="sf-usd", id=self._wid(rk) + "-usd"))
+                made.update({w.id: w for w in row if w.id})
                 rows.append(Horizontal(*row, classes="sf-row"))
         # every box of the form one width: what its widest value needs
         width = self._width = field_width(editors)
@@ -245,6 +265,7 @@ class SettingsForm(Vertical):
         self._loading = True
         box.remove_children()
         box.mount_all(rows)
+        self._wmap = made
         self.call_after_refresh(self._loaded, pending)
 
     def _loaded(self, pending: dict) -> None:
@@ -309,7 +330,7 @@ class SettingsForm(Vertical):
                 except (TypeError, ValueError):
                     order = None
         for rk, st in self.settings.items():
-            for w in self.query(f"#{self._wid(rk)}-usd").results(Static):
+            for w in (x for x in self._find(f"{self._wid(rk)}-usd") if isinstance(x, Static)):
                 note = usd_note(st.name, self._shown(rk), px, unit, order)
                 w.update(note or "")
                 w.tooltip = f"at {money(px)} ({src}), the quote taken as USD" if px else (
@@ -388,6 +409,8 @@ class SettingsForm(Vertical):
         self._loading = True
         await old.remove()
         await row.mount(new)
+        if new.id:
+            self.__dict__.setdefault("_wmap", {})[new.id] = new
         self._loading = False
         self._mark(rk, how)
 
@@ -411,7 +434,7 @@ class SettingsForm(Vertical):
             w.update("••••••••" if st.kind == "secret" else st.shown)
 
     def _mark(self, rk: str, how: Optional[str]) -> None:
-        for w in self.query(f"#{self._wid(rk)}, #{self._wid(rk)}-name"):
+        for w in self._find(self._wid(rk)) + self._find(f"{self._wid(rk)}-name"):
             w.set_class(how == "pending", "-pending")
             w.set_class(how == "invalid", "-invalid")
             if how and isinstance(w, Input):
@@ -428,7 +451,10 @@ class SettingsForm(Vertical):
         return None
 
     def _field(self, rk: str):
-        return self.query_one(f"#{self._wid(rk)}")
+        found = self._find(self._wid(rk))
+        if not found:
+            return self.query_one(f"#{self._wid(rk)}")    # raises as it always did
+        return found[0]
 
     # ── typing ───────────────────────────────────────────────────────────────
     def _check(self, widget) -> None:
@@ -528,6 +554,12 @@ class SettingsForm(Vertical):
     @on(Input.Submitted)
     def _submitted(self, event: Input.Submitted) -> None:
         event.stop()
+        rk = self._row_key(event.input)
+        st = self.settings.get(rk or "")
+        if st is not None and st.kind == "name":
+            # the name applies at once (a running bot keeps on): Enter saves it
+            self.post_message(self.SaveAsked(rk))
+            return
         self.screen.focus_next()
 
     def on_key(self, event: events.Key) -> None:
