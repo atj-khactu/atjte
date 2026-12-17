@@ -535,7 +535,9 @@ class CcxtUpstream:
             o = self._feed(account, symbol).amend_order(order_id, side, price, amount=amount,
                                                         post_only=post_only)
         else:
-            params = {"postOnly": True} if post_only else {}
+            from ...engines.arb.venue_feed import AMEND_KEEPS_POST_ONLY
+            params = {"postOnly": True} if post_only and \
+                self.exchange_id not in AMEND_KEEPS_POST_ONLY else {}
             o = self._rest_call(account, lambda x: x.edit_order(
                 order_id, symbol, "limit", side, amount, price, dict(params)))
         o = jsonable(o or {})

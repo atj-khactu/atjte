@@ -127,6 +127,35 @@ class OkxIndexTests(unittest.TestCase):
             self.assertIn("stale", why)
 
 
+    def test_takes_the_index_from_the_websocket(self):
+        """index-tickers pushes set the price and count each update; other
+        messages and other indexes are ignored; the socket is the REST
+        host's (2026-12-16)."""
+        clk = Clock()
+        woke = []
+        with mock.patch.object(OM, "_now", clk):
+            ix = OM.OkxIndex("XAU-USD", "www.okx.com", on_quote=lambda: woke.append(1))
+            self.assertEqual(ix.ws_url(), "wss://ws.okx.com:8443/ws/v5/public")
+            self.assertEqual(OM.OkxIndex("XAU-USD", "eea.okx.com").ws_url(),
+                             "wss://wseea.okx.com:8443/ws/v5/public")
+            self.assertEqual(OM.OkxIndex("XAU-USD", "my.okx.com").ws_url(),
+                             "wss://ws.okx.com:8443/ws/v5/public")
+            ix.take({"event": "subscribe", "arg": {"channel": "index-tickers",
+                                                    "instId": "XAU-USD"}})
+            self.assertIsNone(ix.price(5)[0])
+            push = lambda px, ts, inst="XAU-USD": ix.take({                # noqa: E731
+                "arg": {"channel": "index-tickers", "instId": inst},
+                "data": [{"instId": inst, "idxPx": px, "ts": ts}]})
+            push("3697.5", "1800000000000")
+            self.assertEqual((ix.price(5), ix.seq, ix.via, len(woke)), ((3697.5, ""), 1, "websocket", 1))
+            push("3697.5", "1800000000100")              # a new print, the same price
+            self.assertEqual((ix.seq, len(woke)), (2, 1))
+            push("3700", "1800000000200", inst="XAG-USD")   # not ours
+            self.assertEqual(ix.px, 3697.5)
+            push("3698.1", "1800000000300")
+            self.assertEqual((ix.px, ix.seq, len(woke)), (3698.1, 3, 2))
+
+
 class HyperliquidOracleTests(unittest.TestCase):
     def test_takes_the_oracle_of_its_coin_from_the_websocket(self):
         clk = Clock()
@@ -210,6 +239,20 @@ class BandTests(unittest.TestCase):
         self.assertEqual(bo(0.5, 1.0, -0.04), [("buy-exit-1", "buy", 0.0, 0.04, "exit")])
         self.assertEqual(OM.band_orders(-5.0, -2.5, None, 0.0, 0.001), [])     # no band yet
 
+    def test_always_quote_rests_the_entries_at_the_band(self):
+        """BB_ALWAYS_QUOTE: flat, a bid at the lower band and an ask at the
+        upper with the book inside; long, the exit and the next level's bid."""
+        band = (-2.0, 0.0, 2.0, 2.0)
+        bo = lambda bid, ask, pos: OM.band_orders(bid, ask, band, pos, 0.001, size=0.1,  # noqa: E731
+                                                  levels=[1.0, 2.0], capture=0.0,
+                                                  zero_rule=False, always=True)
+        self.assertEqual(bo(-0.5, 0.5, 0.0), [("buy-entry-1", "buy", -2.0, 0.1, "entry"),
+                                              ("sell-entry-1", "sell", 2.0, 0.1, "entry")])
+        self.assertEqual(bo(-0.5, 0.5, 0.1), [("sell-exit-1", "sell", 0.0, 0.1, "exit"),
+                                              ("buy-entry-2", "buy", -4.0, 0.1, "entry")])
+        self.assertEqual(OM.band_orders(-0.5, 0.5, band, 0.0, 0.001, size=0.1, levels=[1.0],
+                                        capture=0.0, zero_rule=False, always=False), [])
+
     def test_two_levels_each_capturing_two_sigma(self):
         """Levels 1 and 2 sigma (sigma 1 bp, mean 0), capture 2: lot 1 in at
         -1, out at +1; lot 2 in at -2 (only once lot 1 is full), out at 0."""
@@ -273,6 +316,9 @@ class OracleMakerTests(unittest.TestCase):
                                 ORACLE_BACKUP=False, CENTER_ON_PREMIUM=True)
         p.start()
         self.addCleanup(p.stop)
+        t = mock.patch.object(OM.OracleMakerBot, "tick_size", 0.01)
+        t.start()
+        self.addCleanup(t.stop)
         self.bot = OM.OracleMakerBot()
         self.bot.venue = T.FakeVenue()
         self.bot.feed = T.FakeFeed()                     # venue 99 / 101: mid 100
@@ -323,7 +369,58 @@ class OracleMakerTests(unittest.TestCase):
         self.assertAlmostEqual(q["sell"].price, 100 * (1 + 1e-4))
         with mock.patch.object(OM, "SKEW", 1e-4):              # 1 bp a unit against it
             q = {x.side: x for x in self.bot.quotes()}
-            self.assertAlmostEqual(q["sell"].price, 100 * (1 - 2e-4) * (1 + 1e-4))
+            self.assertAlmostEqual(q["sell"].price, 99.99)   # 99.98999 up to the tick
+
+    def test_a_post_only_quote_through_the_book_goes_a_tick_inside(self):
+        """The market falls under the centre: the exit sell would cross the
+        bid and be refused (ten refusals stop the bot); it rests one tick
+        over the bid. A buy through the ask one tick under the ask."""
+        self.run_for(122)
+        self.bot.pos_units = 2.0                               # long: the ask exits
+        self.bot.feed.ticker = SimpleNamespace(bid=100.5, ask=100.6)    # the book above the exit
+        q = {x.side: x for x in self.bot.quotes()}
+        self.assertAlmostEqual(q["buy"].price, 100 * (1 - 3e-4))   # inside: stays
+        self.bot.feed.ticker = SimpleNamespace(bid=99.0, ask=100.005)   # the sell at 100.01 is fine
+        self.assertAlmostEqual({x.side: x for x in self.bot.quotes()}["sell"].price,
+                               100 * (1 + 1e-4))
+        self.bot.feed.ticker = SimpleNamespace(bid=100.02, ask=100.06)  # 100.01 would cross the bid
+        q = {x.side: x for x in self.bot.quotes()}
+        self.assertAlmostEqual(q["sell"].price, 100.03)
+        self.bot.feed.ticker = SimpleNamespace(bid=99.90, ask=99.95)    # 99.97 would cross the ask
+        self.bot.pos_units = 0.0
+        q = {x.side: x for x in self.bot.quotes()}
+        self.assertAlmostEqual(q["buy"].price, 99.94)
+
+    def test_close_only_from_the_week_before_the_references_expiry_week(self):
+        """NIYH7: 2nd Friday of March 2027 = the 12th; close-only from Monday
+        1 March (UTC) until REF_SYMBOL is rolled (2026-12-17)."""
+        import datetime as dt
+        ts = lambda *d: dt.datetime(*d, tzinfo=dt.timezone.utc).timestamp()   # noqa: E731
+        self.assertEqual(OM.contract_expiry("NIYH7", 2, dt.date(2026, 12, 17)), dt.date(2027, 3, 12))
+        self.assertEqual(OM.contract_expiry("ESH7", 3, dt.date(2026, 12, 17)), dt.date(2027, 3, 19))
+        self.assertIsNone(OM.contract_expiry("XAU-USD", 2))
+        self.assertEqual(OM.expiry_close_only("NIYH7", 2, ts(2027, 2, 28, 23, 59)), "")
+        self.assertIn("close-only since 2027-03-01", OM.expiry_close_only("NIYH7", 2, ts(2027, 3, 1)))
+        self.assertTrue(OM.expiry_close_only("NIYH7", 2, ts(2027, 3, 20)))     # until rolled
+        self.assertEqual(OM.expiry_close_only("NIYM7", 2, ts(2027, 3, 20)), "")
+        self.assertEqual(OM.expiry_close_only("NIYH7", 0, ts(2027, 3, 5)), "")  # off
+
+    def test_close_only_keeps_the_exits_and_drops_the_entries(self):
+        self.run_for(122)
+        self.bot.pos_units = 2.0                                  # long: the sell exits
+        with mock.patch.object(OM, "expiry_close_only", lambda *a: "NIYH7 expires"):
+            qs = self.bot.quotes()
+        self.assertEqual([(q.side, q.purpose) for q in qs], [("sell", "exit")])
+
+    def test_a_post_only_price_is_rounded_away_from_the_book(self):
+        """Inside the spread, on the tick: a buy rounded down, a sell up, so
+        the venue's own rounding cannot put either through the book."""
+        self.bot.feed.ticker = SimpleNamespace(bid=99.90, ask=100.10)
+        self.assertAlmostEqual(self.bot.post_only_px("buy", 100.0951), 100.09)
+        self.assertAlmostEqual(self.bot.post_only_px("sell", 99.9049), 99.91)
+        self.assertAlmostEqual(self.bot.post_only_px("buy", 100.10), 100.09)
+        self.assertAlmostEqual(self.bot.post_only_px("sell", 99.90), 99.91)
+        self.assertAlmostEqual(self.bot.post_only_px("buy", 99.97), 99.97)
 
     def test_nothing_rests_while_the_future_is_closed(self):
         self.run_for(122)
@@ -387,10 +484,10 @@ class OracleMakerTests(unittest.TestCase):
         self.run_for(122)
         self.assertEqual(self.bot.centre()[0]["source"], "future")
 
-    def test_bollinger_mode_buys_at_the_band_held_at_the_touch(self):
+    def test_bollinger_mode_buys_at_the_band_a_tick_inside(self):
         """The ask (+102 bps over the 99.98 reference) under a lower band at
-        ~+120: a maker buy at the band, which is through the book, so held
-        at the best bid. Flat: no sell (the bid is not over the upper)."""
+        ~+120: a maker buy at the band, which is through the book, so one
+        tick under the best ask. Flat: no sell (the bid is not over the upper)."""
         with mock.patch.multiple(OM, BB=True, BB_MIN_MINUTES=2, BB_WINDOW_MIN=60,
                                  BB_STD_MULT=1.0, BB_MIN_STD_BPS=0.5):
             self.run_for(70)                                  # the offset measured
@@ -398,7 +495,7 @@ class OracleMakerTests(unittest.TestCase):
             m0 = int(self.clk.t // 60 * 60)
             self.bot.bstats.seed({m0 - 60 * k: 150.0 + (k % 2) for k in range(1, 30)})
             qs = self.bot.quotes()
-            self.assertEqual([(q.side, q.price, q.purpose) for q in qs], [("buy", 99.0, "entry")])
+            self.assertEqual([(q.side, q.price, q.purpose) for q in qs], [("buy", 100.99, "entry")])
             self.assertEqual(qs[0].key, "buy-entry-1")
             st = self.bot.state()
             self.assertGreater(st["bb_lower_bps"], st["ask_vs_ref_bps"])
@@ -406,8 +503,8 @@ class OracleMakerTests(unittest.TestCase):
             self.assertEqual(st["fair"], st["reference"])
 
     def test_bollinger_mode_exits_what_is_held_at_the_mean(self):
-        """Long 0.04 (a part fill): one sell of 0.04 at the band's mean, held
-        at the best ask; no entry buy (the ask is inside the band)."""
+        """Long 0.04 (a part fill): one sell of 0.04 at the band's mean,
+        inside the spread (it crosses nothing); no entry buy (the ask is inside the band)."""
         with mock.patch.multiple(OM, BB=True, BB_MIN_MINUTES=2, BB_WINDOW_MIN=60,
                                  BB_STD_MULT=1.0, BB_MIN_STD_BPS=0.5):
             self.run_for(70)
@@ -417,7 +514,7 @@ class OracleMakerTests(unittest.TestCase):
             with mock.patch.object(self.bot, "position", return_value=0.04):
                 qs = self.bot.quotes()
             self.assertEqual([(q.side, q.size, q.price, q.purpose) for q in qs],
-                             [("sell", 0.04, 101.0, "exit")])
+                             [("sell", 0.04, 100.0, "exit")])
 
     def test_one_offset_sample_per_oracle_update(self):
         """An oracle that counts its updates: the offset takes a sample only

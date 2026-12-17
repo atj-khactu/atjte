@@ -194,12 +194,13 @@ def deal_rate(d: dict, fx: Optional[FxSeries], spot: float) -> tuple[float, str]
     return float(spot), "spot"
 
 
-def local_date(ts: float) -> str:
+def local_date(ts: float, tz=...) -> str:
     """``YYYY-MM-DD`` of ``ts`` in ACP's timezone (:mod:`atjte.clock`; unset =
     the machine's) — the operator's day, the boundary the panel and the bots'
-    risk day use."""
+    risk day use. *tz*: that zone looked up once by a caller dating many
+    (:func:`atjte.clock.zone`; finding it reads the workspace marker)."""
     from . import clock
-    return clock.day_key(float(ts))
+    return clock.day_key(float(ts), tz)
 
 
 def inferred_fill(f: dict) -> bool:
@@ -284,12 +285,16 @@ def daily_pnl(fills: Iterable[dict], deals: Iterable[dict], magic: Optional[int]
                 and (until_ts is None or ts < until_ts))
 
     rows: dict[str, dict] = {}
+    # the timezone once, not once a fill (2026-12-16: 85% of this function's
+    # time on 15k fills went into finding it again for each)
+    from . import clock
+    tz = clock.zone()
 
     def days_rows(rs: dict) -> list:
         return [rs[k] for k in sorted(rs)]
 
     def row(ts: float) -> dict:
-        d = local_date(ts)
+        d = local_date(ts, tz)
         return rows.setdefault(d, {"date": d, "kr_fills": 0, "kr_vol": 0.0,
                                    "kr_vol_usd": 0.0, "mt5_vol_usd": 0.0,
                                    "kr_realized": 0.0, "kr_fees": 0.0,
@@ -347,7 +352,7 @@ def daily_pnl(fills: Iterable[dict], deals: Iterable[dict], magic: Optional[int]
                                 venue_magic)
             if venue_magic is not None else [])
     if vown:
-        first_day = local_date(float(vown[0]["ts"]))
+        first_day = local_date(float(vown[0]["ts"]), tz)
         booked: dict[str, list[float]] = {}
         for d in vown:
             ts = float(d["ts"])

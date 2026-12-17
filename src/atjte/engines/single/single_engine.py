@@ -166,6 +166,18 @@ REQUOTE_MIN_MOVE_BPS = float(_cfg("REQUOTE_MIN_MOVE_BPS") or 0.0)
 ORDER_OPS_PER_S = float(_cfg("ORDER_OPS_PER_S") or 2.0)
 VENUE_TICKER_STALE_S = float(_cfg("VENUE_TICKER_STALE_S"))
 POSITION_READ_S = float(_cfg("POSITION_READ_S"))
+#: the venue's funding payments of this market read this often (a thread of
+#: their own), each booked once in the report (2026-12-17: the panel's
+#: positions show them; no single-exchange bot recorded any before)
+FUNDING_READ_S = 600.0
+#: the start-up check for fills missed while the bot was down: this long
+#: after the start, from this long before the last fill on file
+CATCH_UP_AFTER_S = 20.0
+CATCH_UP_BACK_S = 120.0
+#: a fill booked within this long of its time carries the fair value of now
+FILL_FAIR_MAX_S = 5.0
+#: re-read this far back each time: a late payment is still booked
+FUNDING_OVERLAP_S = 3 * 3600.0
 REPORT_SNAPSHOT_S = float(_cfg("REPORT_SNAPSHOT_S"))
 STATE_WRITE_S = float(_cfg("STATE_WRITE_S"))
 _lease = _cfg("PANEL_LEASE_S")
@@ -289,6 +301,14 @@ def rate_limited(what) -> bool:
     return "ratelimitexceeded" in t or "rate limit exceeded" in t
 
 
+def stream_down(what) -> bool:
+    """An order op the GATEWAY refused because its own stream of the market
+    is down ("public market-data stream down", "private stream of account …
+    down"): not the order's fault, nor the venue's answer to it."""
+    t = str(what).lower()
+    return "market-data stream down" in t or ("private stream of account" in t and "down" in t)
+
+
 def order_gone(e: BaseException) -> bool:
     """The venue says it has no such order (CCXT OrderNotFound, or its text)."""
     names = {c.__name__ for c in type(e).__mro__}
@@ -345,6 +365,11 @@ AMEND_NONBLOCKING = bool(_cfg("AMEND_NONBLOCKING"))
 #: account's order-rate counter full: 10 refusals in a row stopped the bot.)
 _rlp = _cfg("RATE_LIMIT_PAUSE_S")
 RATE_LIMIT_PAUSE_S = float(15.0 if _rlp is None else _rlp)
+#: the gateway refused an order op because its stream of the market is down:
+#: no error (MAX_ORDER_ERRORS_IN_A_ROW), nothing new is sent for this long
+#: (2026-12-17: OKX's public websocket dropped and USDC/EUR retried its exit
+#: ten times in 0.2 s, each refused, and stopped)
+STREAM_DOWN_PAUSE_S = 5.0
 #: the venue's order-rate counter, tracked here (see RateCounter): amends and
 #: new orders wait while it is above max - reserve; cancels always go
 RATE_COUNTER_MAX = float(_cfg("RATE_COUNTER_MAX") or 0.0)
@@ -1083,6 +1108,7 @@ class SingleExchangeEngine:
         self._funds_read_t = 0.0
         #: RATE_LIMIT_PAUSE_S: no quoting until then (the venue's rate limit)
         self._rate_pause_until = 0.0
+        self._stream_pause_until = 0.0
         #: the venue's order-rate counter (RATE_COUNTER_MAX; 0 = not tracked)
         self.rate_counter = RateCounter(RATE_COUNTER_MAX, RATE_COUNTER_DECAY_PER_S,
                                         RATE_COUNTER_RESERVE)
@@ -1452,6 +1478,8 @@ class SingleExchangeEngine:
         self._roll_day(now)
         self._read_position()
         self._read_orders(now)
+        self._read_funding(now)
+        self._catch_up(now)
         for lg in self._legs():
             lg.read_position()
             lg.read_orders(now)
@@ -1472,6 +1500,10 @@ class SingleExchangeEngine:
         if left > 0:
             return (f"rate limited by the venue — orders pulled, quoting again in "
                     f"{left:.0f}s (RATE_LIMIT_PAUSE_S)")
+        left = self.__dict__.get("_stream_pause_until", 0.0) - time.time()
+        if left > 0:
+            return (f"the gateway's stream is down — orders held, trying again in "
+                    f"{left:.0f}s (STREAM_DOWN_PAUSE_S)")
         if getattr(self, "volume_stop", None):
             return f"TRADING DISABLED until restart — {self.volume_stop}"
         if getattr(self, "trading_disabled", None):
@@ -1614,7 +1646,7 @@ class SingleExchangeEngine:
     def _op_ok(self) -> bool:
         """The order-op budget (ORDER_OPS_PER_S over a 1 s window)."""
         now = time.time()
-        if now < self._rate_pause_until:
+        if now < max(self._rate_pause_until, self.__dict__.get("_stream_pause_until", 0.0)):
             return False
         rc = self.rate_counter
         if not rc.room(1.0):
@@ -1636,7 +1668,8 @@ class SingleExchangeEngine:
             self.reporter.record_order({"ts": time.time(), "action": action, **kw})
 
     def _place(self, q: Quote) -> None:
-        if time.time() < self._rate_pause_until:          # rate limited: nothing new goes
+        if time.time() < max(self._rate_pause_until,           # rate limited or the
+                             self.__dict__.get("_stream_pause_until", 0.0)):  # stream down
             return
         self.rate_counter.add(1.0)
         t0, t_send = time.perf_counter(), time.time()
@@ -1753,7 +1786,7 @@ class SingleExchangeEngine:
         return ok
 
     def _amend(self, lv: Live, q: Quote) -> None:
-        if time.time() < self._rate_pause_until:
+        if time.time() < max(self._rate_pause_until, self.__dict__.get("_stream_pause_until", 0.0)):
             return
         if not self.venue.can_amend:
             if self._cancel(lv, "re-price (no amend on this path)"):
@@ -1945,7 +1978,131 @@ class SingleExchangeEngine:
             self.log_once("pos_read", f"position read failed: {e}")
             return
         self._last_msgs.pop("pos_read", None)
-        self._keep_position(pos, force)
+        if force or self._confirmed(pos):
+            self._keep_position(pos, force)
+
+    def _confirmed(self, pos: float) -> bool:
+        """A read that differs from the booked position is taken only once
+        a later read differs by the same amount: the first may be ahead of
+        a fill still on its way, which would then be counted twice
+        (2026-12-16, SP500: a read of 0 taken, the exit's sell fill booked
+        on it, -0.005 booked while flat; ten reduce-only refusals stopped
+        the bot). A missed fill is still taken, a read later."""
+        diff = pos - self.pos_units
+        if abs(diff) <= 1e-9:
+            self._pos_unconfirmed = None
+            return True
+        seen = self.__dict__.get("_pos_unconfirmed")
+        if seen is not None and abs(seen - diff) <= 1e-9:
+            self._pos_unconfirmed = None
+            return True
+        self._pos_unconfirmed = diff
+        return False
+
+    def _catch_up(self, now: float) -> None:
+        """Once a run, LIVE, CATCH_UP_AFTER_S after the start: the venue's
+        fills from just before the last one on file to this run's start,
+        each one not on file recorded (2026-12-17: an SP500 exit filled a
+        second before a restart was never booked, the record then 0.01 off
+        the account). The record only: the day book took the move at the mid."""
+        if not LIVE_TRADING or self.reporter is None or self.__dict__.get("_caught_up") \
+                or now - self.start_ts < CATCH_UP_AFTER_S:
+            return
+        self._caught_up = True
+        x = getattr(self.venue, "exchange", None)
+        if x is None or not callable(getattr(x, "fetch_my_trades", None)):
+            return
+        threading.Thread(target=self._fetch_missed, args=(x,), name="catch-up",
+                         daemon=True).start()
+
+    def _fetch_missed(self, x) -> None:
+        try:
+            rep = _reporting.Report(STRATEGY_DIR)
+            fills = [f for f in rep.fills() if f.get("symbol") in (None, "", SYMBOL_VENUE)]
+            if not fills:
+                return                   # nothing on file: no record to complete
+            since = float(fills[-1]["ts"]) - CATCH_UP_BACK_S
+            rows = x.fetch_my_trades(SYMBOL_VENUE, since=int(since * 1000)) or []
+            n = 0
+            for r in rows:
+                ms, tid = r.get("timestamp"), r.get("id")
+                side = str(r.get("side") or "").lower()
+                if ms is None or tid is None or side not in ("buy", "sell") \
+                        or float(ms) / 1000.0 >= self.start_ts:
+                    continue             # this run's own fills come by the feed
+                price = float(r["price"])
+                fee = (r.get("fee") or {}).get("cost")
+                ccy = str((r.get("fee") or {}).get("currency") or "").upper()
+                if fee is not None and ccy == str(self.venue.base).upper():
+                    fee = float(fee) * price
+                rec = _reporting.fill_record(
+                    EXCHANGE_ID, trade_id=str(tid), ts=float(ms) / 1000.0, side=side,
+                    amount=float(self.venue.to_units(float(r["amount"]))), price=price,
+                    symbol=SYMBOL_VENUE, fee_usd=None if fee is None else float(fee),
+                    order_id=r.get("order"), source="catch-up",
+                    taker_or_maker=str(r.get("takerOrMaker") or ""))
+                if self.reporter.record_fill(rec):
+                    n += 1
+                    _log(f"catch-up: {side} {rec['amount']:g} @ {price:g} "
+                         f"({time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(rec['ts']))} UTC) "
+                         f"was not on file - recorded")
+            self._last_msgs.pop("catch-up", None)
+        except Exception as e:                               # noqa: BLE001
+            self.log_once("catch-up", f"missed-fill check failed: {type(e).__name__}: "
+                                      f"{str(e)[:160]}")
+
+    def _read_funding(self, now: float) -> None:
+        """Every FUNDING_READ_S, LIVE: the venue's funding payments of this
+        market since the last one on file (or the first fill), on a thread
+        (a gateway read must not hold the quoting loop). A venue without the
+        history is asked once, then left alone."""
+        if not LIVE_TRADING or self.reporter is None or self.__dict__.get("_funding_off") \
+                or self.__dict__.get("_funding_busy") \
+                or now - self.__dict__.get("_funding_t", 0.0) < FUNDING_READ_S:
+            return
+        x = getattr(self.venue, "exchange", None)
+        if x is None or not callable(getattr(x, "fetch_funding_history", None)):
+            self._funding_off = True
+            _log("funding: the venue client gives no funding history - not recorded")
+            return
+        self._funding_t, self._funding_busy = now, True
+        threading.Thread(target=self._fetch_funding, args=(x, now), name="funding",
+                         daemon=True).start()
+
+    def _fetch_funding(self, x, now: float) -> None:
+        try:
+            rep = _reporting.Report(STRATEGY_DIR)
+            last = [float(r.get("ts") or 0) for r in rep.funding()]
+            if last:
+                since = max(last) - FUNDING_OVERLAP_S
+            else:
+                fills = rep.fills()
+                since = float(fills[0]["ts"]) if fills else now - 86400.0
+            rows = x.fetch_funding_history(SYMBOL_VENUE, since=int(since * 1000)) or []
+            n = 0
+            for r in rows:
+                ms = r.get("timestamp")
+                usd = r.get("amount")
+                if ms is None or usd is None:
+                    continue
+                # the market and the time, not the venue's id: Hyperliquid
+                # gives every payment the same zero hash (2026-12-17: one
+                # booked, the rest dropped as already seen)
+                rid = f"funding:{SYMBOL_VENUE}:{int(ms)}"
+                n += self.reporter.record_funding(_reporting.funding_record(
+                    EXCHANGE_ID, ts=float(ms) / 1000.0, usd=float(usd), symbol=SYMBOL_VENUE,
+                    id=rid))
+            self._last_msgs.pop("funding", None)
+            if n:
+                _log(f"funding: {n} payment(s) booked")
+        except Exception as e:                               # noqa: BLE001
+            msg = str(e)
+            if "NotSupported" in type(e).__name__ or "not supported" in msg.lower():
+                self._funding_off = True
+            self.log_once("funding", f"funding history not read: {type(e).__name__}: "
+                                     f"{msg[:160]}")
+        finally:
+            self._funding_busy = False
 
     def _take_position(self) -> None:
         """The reads thread's latest position — dropped when it was sent
@@ -1961,7 +2118,8 @@ class SingleExchangeEngine:
             return
         self._pos_read_t = t0
         self._last_msgs.pop("pos_read", None)
-        self._keep_position(pos, False)
+        if self._confirmed(pos):
+            self._keep_position(pos, False)
 
     def _keep_position(self, pos: float, force: bool) -> None:
         diff = pos - self.pos_units
@@ -2062,6 +2220,11 @@ class SingleExchangeEngine:
                    taker_or_maker=getattr(tr, "taker_or_maker", "") or "", source="ws", lv=lv,
                    raw_fee=_raw_fee(tr), fee_ccy=str(tr.fee_currency or ""))
 
+    def fill_fair(self) -> Optional[float]:
+        """The strategy's fair value now, stamped on a fill booked live (the
+        panel's markers); None: the strategy has none."""
+        return None
+
     def _book(self, *, side: str, units: float, price: float, fee: Optional[float],
               trade_id: str, order_id, ts: float, key: str, purpose: str,
               taker_or_maker: str, source: str, lv: Optional[Live] = None,
@@ -2076,6 +2239,16 @@ class SingleExchangeEngine:
             return                       # a re-delivery of a fill already booked
         self._seen_fills.add(tid)
         self._last_fill_t = time.time()
+        # the strategy's fair value at the fill, booked live: the chart puts
+        # the fill against it (2026-12-17: a minute-old one from the history
+        # put JP225's fills 5 bps off where they traded)
+        if abs(self._last_fill_t - ts) <= FILL_FAIR_MAX_S:
+            try:
+                fair = self.fill_fair()
+            except Exception:                                # noqa: BLE001
+                fair = None
+            if fair:
+                rec["fair"] = float(fair)
         if self.reporter is not None:
             # best-effort: False is also "already on file" (a fill from before
             # this run is cut by the replay grace above) — a failed write must
@@ -2269,6 +2442,9 @@ class SingleExchangeEngine:
         if RATE_LIMIT_PAUSE_S > 0 and rate_limited(what):
             self.rate_limit_hit(what)
             return
+        if stream_down(what):
+            self.stream_down_hit(what)
+            return
         if not MAX_ORDER_ERRORS_IN_A_ROW:
             return
         self.errors_in_a_row = getattr(self, "errors_in_a_row", 0) + 1
@@ -2286,6 +2462,19 @@ class SingleExchangeEngine:
         costs more points, so the counter errs on the safe side)."""
         self._born.pop(old_id, None)
         self._born[new_id] = time.monotonic()
+
+    def stream_down_hit(self, what) -> None:
+        """The gateway's stream of the market is down: no error, and nothing
+        new is sent for STREAM_DOWN_PAUSE_S (the gate holds the quotes)."""
+        now = time.time()
+        first = now >= self.__dict__.get("_stream_pause_until", 0.0)
+        self._stream_pause_until = now + STREAM_DOWN_PAUSE_S
+        self.counters["stream_down"] = self.counters.get("stream_down", 0) + 1
+        if first:
+            _log(f"the gateway's stream is down ({str(what)[:200]}) — no new orders for "
+                 f"{STREAM_DOWN_PAUSE_S:g}s, not counted as an order error")
+            self._event("stream_down", result="paused", msg=str(what)[:300],
+                        pause_s=STREAM_DOWN_PAUSE_S)
 
     def rate_limit_hit(self, what) -> None:
         """The venue's rate limit: pull every order now (the gate keeps them

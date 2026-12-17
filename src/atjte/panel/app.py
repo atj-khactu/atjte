@@ -43,8 +43,8 @@ from .. import custom_types as ct
 from .. import presets
 from .. import settings_io
 from .. import workspace as _workspace
-from . import apps, data, edit, gateway_ctl, import_screen, importer, prefs, procs, system, workspaces
-from .edit_screen import ConfirmScreen, TextScreen, ask, open_menu
+from . import apps, data, edit, gateway_ctl, ibgw, import_screen, importer, prefs, procs, system, workspaces
+from .edit_screen import ConfirmScreen, TextScreen, _Prompt, ask, open_menu
 from .pickers import CSS as PICKER_CSS
 from .pickers import FilterSelect, Picker
 from .settings_form import CSS as FORM_CSS
@@ -80,6 +80,10 @@ URL_ENV = "ATJTE_PANEL_URL"
 #: how the app tells its browser page where the chart goes (web.py's page
 #: catches ``window.open`` of this scheme: panel_chart.js)
 CHART_SCHEME = "atjte-panel:"
+#: the Gateways list's IB Gateway row (atjte.panel.ibgw: on a Linux server)
+GW_IBGW = "_ib_gateway"
+#: where the browser page draws IB Gateway's screen (web_static/panel_ibgw.js)
+IBGW_SCHEME = "atjte-ibgw:"
 #: the text chart's PnL days (a terminal has no Lightweight chart)
 CHART_TEXT_DAYS = 14
 #: the right pane's tabs on Main
@@ -163,6 +167,61 @@ def _px(v) -> str:
     if v is None:
         return "—"
     return f"{v:,.2f}" if abs(v) >= 100 else f"{v:,.6g}"
+
+
+def ibgw_word(st: dict) -> tuple[str, str]:
+    """IB Gateway's state in a word or two, and its colour."""
+    if not st.get("supported") and not st.get("installed"):
+        return "not available here", DIM
+    if st.get("installing"):
+        return "installing…", AMBER
+    if not st.get("installed"):
+        return ("install failed", RED) if st.get("error") else ("not installed", DIM)
+    svc = st.get("service")
+    if svc in ("active", "activating"):
+        if st.get("api_up"):
+            return "● logged in", GREEN
+        return ("○ waiting for login", AMBER) if st.get("screen_up") else ("○ starting", AMBER)
+    if svc == "failed":
+        return "✕ failed", RED
+    return "○ stopped", DIM
+
+
+def ibgw_info(st: dict) -> Text:
+    """The Detail pane's lines for IB Gateway on this server."""
+    t = Text()
+    t.append("IB Gateway on this server\n", style=f"bold {GREEN}")
+    t.append("Interactive Brokers' own app, for the atjte IBKR gateway: run here, "
+             "logged in on its screen below\n\n", style=DIM)
+
+    def kv(k, v, style=""):
+        t.append(f"{k:<12}", style=DIM)
+        t.append(f"{v}\n", style=style)
+    if not st.get("supported") and not st.get("installed"):
+        kv("not here", st.get("why") or "—", AMBER)
+        return t
+    word, style = ibgw_word(st)
+    kv("status", word, style)
+    m = st.get("mode") or "paper"
+    kv("mode", f"{m}  (API on 127.0.0.1:{st.get('api_port')}, this machine only)",
+       RED if m == "live" else "")
+    if st.get("installed"):
+        kv("version", f"IB Gateway {st.get('version') or '—'}  ·  IBC {st.get('ibc') or '—'}")
+        kv("service", f"{ibgw.UNIT}: {st.get('service')}")
+    if st.get("mem_mb") is not None:
+        kv("memory", f"{st['mem_mb']} MB available", AMBER if st["mem_mb"] < 1000 else "")
+    if st.get("error"):
+        kv("error", st["error"], RED)
+    if not st.get("installed") and not st.get("installing"):
+        t.append("\nInstall sets up IB Gateway with a virtual screen, shown here in the "
+                 "browser. You log in on that screen; no password is stored on the server. "
+                 "IBKR's two-factor approval comes to your phone.\n", style=DIM)
+    elif st.get("installed"):
+        t.append(f"\nPoint an IBKR gateway (New gateway, venue ibkr) at port "
+                 f"{st.get('api_port')}. IB Gateway restarts daily at {ibgw.RESTART_AT} New York "
+                 f"time and stays logged in; IBKR asks for a full login about once a week.\n",
+                 style=DIM)
+    return t
 
 
 def account_view(row: dict, nav: list[dict], tz=None):
@@ -318,7 +377,8 @@ class Model:
         data.record_nav(self.ws, accounts, _clock.day_key(tz=tz))
         out = {"strategies": strats, "status": status, "gateways": gws,
                "accounts": accounts, "tz": tz,
-               "strategy_gateway": sgw}
+               "strategy_gateway": sgw,
+               "ibgw": ibgw.status() if ibgw.shown() else None}
         if self.account:
             out["account_nav"] = (self.account, data.nav_history(self.ws, self.account))
         if self.pnl_now or time.time() - self._pnl_t > PNL_REFRESH_S \
@@ -441,6 +501,12 @@ Tree:focus > .tree--guides, Tree:focus > .tree--guides-hover {{ color: #555555; 
 #gw-msg {{ height: auto; }}
 #gw-scroll {{ height: auto; max-height: 30%; margin: 1 0 0 0; }}
 #gw-log {{ min-height: 4; }}
+#ib-ctl, #ib-screen {{ display: none; }}
+#ib-screen {{ height: 3fr; min-height: 14; margin: 1 0 0 0; border: round #555555;
+              border-title-color: #b3b3b3; }}
+#ib-screen-text {{ color: {DIM}; }}
+.ctl Button.-seg {{ background: #262626; color: #9e9e9e; text-style: none; min-width: 7; }}
+.ctl Button.-seg.-on {{ background: #11463a; color: {GREEN}; text-style: bold; }}
 #st-left {{ width: 1fr; }}
 #pnl-chart {{ height: 9; }}
 #pnl-chart Sparkline {{ height: 6; margin: 1 0 0 0; }}
@@ -716,7 +782,15 @@ class StrategyPanelApp(App):
                     yield DataTable(id="t-gw", cursor_type="row")
                 with Vertical(id="gw-detail", classes="pane") as gd:
                     gd.border_title = "Detail"
-                    with Horizontal(classes="ctl"):
+                    with Horizontal(classes="ctl", id="ib-ctl"):
+                        yield Static(id="ib-state", classes="ctl-spacer")
+                        yield Button("Paper", id="ib-paper", compact=True, classes="-seg")
+                        yield Button("Live", id="ib-live", compact=True, classes="-seg")
+                        yield Button("Install", id="ib-install", compact=True)
+                        yield Button("Start", id="ib-start", compact=True)
+                        yield Button("Stop", id="ib-stop", compact=True)
+                        yield Button("Restart", id="ib-restart", compact=True)
+                    with Horizontal(classes="ctl", id="gw-ctl"):
                         yield Static(id="gw-state", classes="ctl-spacer")
                         yield Button("Start", id="gw-start", compact=True)
                         yield Button("Stop", id="gw-stop", compact=True)
@@ -729,6 +803,10 @@ class StrategyPanelApp(App):
                             yield Button("Cancel", id="gw-delete-cancel", compact=True)
                     yield Static(id="gw-msg")
                     yield VerticalScroll(Static(id="gw-info"), id="gw-scroll")
+                    # IB Gateway's screen: the browser page draws it over this
+                    with Vertical(id="ib-screen") as ibs:
+                        ibs.border_title = "IB Gateway screen"
+                        yield Static(id="ib-screen-text")
                     yield GatewayForm(id="gw-form")
                     yield Static("CONSOLE", id="gw-log-head")
                     yield VerticalScroll(Static(id="gw-logtext"), id="gw-log")
@@ -767,7 +845,9 @@ class StrategyPanelApp(App):
             # the highlighted row keeps each cell's own colour
             table.cursor_foreground_priority = "renderable"
         self.query_one("#t-strat", DataTable).add_columns(
-            "STRATEGY", "STATUS", "MODE", Text("TODAY", justify="right"))
+            "STRATEGY", "STATUS", "MODE",
+            # over the figures, not their currency: each cell ends in " USDC"
+            Text("TODAY" + " " * (CCY_W + 1), justify="right"))
         # two lines an account: name and equity, then its figures (dim)
         acct_t = self.query_one("#t-acct", DataTable)
         acct_t.add_columns("ACCOUNT", Text("EQUITY", justify="right"))
@@ -786,6 +866,7 @@ class StrategyPanelApp(App):
         self.set_interval(1.0, self.render_nav)
         self.set_interval(SYSTEM_EVERY_S, self.render_system)
         self.set_interval(0.5, self.sync_chart)
+        self.set_interval(0.5, self.sync_ibgw)
         if WEB:
             self.set_interval(2.0, self.exit_if_server_gone)
         self.call_after_refresh(self.place_add_button)
@@ -1476,6 +1557,13 @@ class StrategyPanelApp(App):
                 right(g.state.get("pid") if g.running else "—", DIM),
                 right(g.clients if g.clients is not None else "—"),
                 right(age(g.state_age_s), DIM)]))
+        ib = self.data.get("ibgw")
+        if ib is not None:
+            word, style = ibgw_word(ib)
+            rows.append((GW_IBGW, [
+                "IB Gateway", "ibkr app", "Interactive Brokers",
+                right(ib["api_port"] if ib.get("installed") else "—"),
+                ib.get("mode") or "—", Text(word, style=style), "—", "—", "—"]))
         d = self._gw_draft
         if d is not None:
             rows.append((GW_DRAFT, [
@@ -1509,15 +1597,46 @@ class StrategyPanelApp(App):
             self._gw_draft = new_draft()
         self.render_gateways()
         table = self.query_one("#t-gw", DataTable)
-        table.move_cursor(row=table.row_count - 1)
+        table.move_cursor(row=self.draft_row())            # the last row
         self.render_gateway_detail()
         self.call_after_refresh(lambda: self.query_one("#gf-kind").focus())
+
+    def draft_row(self) -> int:
+        """The New gateway draft's row: last, after the IB Gateway row."""
+        return len((self.data or {}).get("gateways") or []) + (self.ibgw_row() is not None)
+
+    def ibgw_row(self) -> Optional[int]:
+        """The IB Gateway row's index in the list (None: not listed)."""
+        if not self.data or self.data.get("ibgw") is None:
+            return None
+        return len(self.data.get("gateways") or [])
+
+    def ibgw_selected(self) -> bool:
+        i = self.ibgw_row()
+        return i is not None and self.query_one("#t-gw", DataTable).cursor_row == i
+
+    def ibgw_layout(self, on: bool) -> None:
+        """The Detail pane for IB Gateway (its controls and screen) or for a
+        gateway of the workspace (its own)."""
+        self.query_one("#ib-ctl").display = on
+        self.query_one("#gw-ctl").display = not on
+        if on:
+            self.query_one("#gw-confirm").display = False
+            self._gw_confirm = None
 
     def render_gateway_detail(self) -> None:
         table = self.query_one("#t-gw", DataTable)
         gws = self.data.get("gateways") or []
         form = self.query_one("#gw-form", GatewayForm)
-        if self._gw_draft is not None and table.cursor_row == len(gws):
+        if self.ibgw_selected():
+            if form.pending and form.g is not None:
+                self.ask_save_gateway(form)
+                return
+            self.render_ibgw_detail()
+            return
+        self.ibgw_layout(False)
+        self.query_one("#ib-screen").display = False
+        if self._gw_draft is not None and table.cursor_row == self.draft_row():
             if form.pending and form.g is not None:
                 self.ask_save_gateway(form)
                 return
@@ -1588,6 +1707,122 @@ class StrategyPanelApp(App):
         if box.scroll_y >= box.max_scroll_y - 1 or getattr(self, "_gw_log_of", None) != g.name:
             self._gw_log_of = g.name
             box.call_after_refresh(box.scroll_end, animate=False)
+
+    # ── IB Gateway on this server (atjte.panel.ibgw) ─────────────────────────
+    def render_ibgw_detail(self) -> None:
+        st = (self.data or {}).get("ibgw") or {}
+        self.ibgw_layout(True)
+        self.query_one("#gw-form", GatewayForm).load(self.ws, None)
+        ok, inst, busy = bool(st.get("supported")), bool(st.get("installed")), \
+            bool(st.get("installing"))
+        running = st.get("service") in ("active", "activating")
+        word, style = ibgw_word(st)
+        badge = Text("IB Gateway", style=f"bold {GREEN}")
+        badge.append(f"  {word}", style=style)
+        self.query_one("#ib-state", Static).update(badge)
+        btn = lambda i: self.query_one(i, Button)              # noqa: E731
+        btn("#ib-install").disabled = not ok or busy or inst
+        btn("#ib-start").disabled = not inst or busy or running
+        btn("#ib-stop").disabled = not inst or not running
+        btn("#ib-restart").disabled = not inst or not running
+        for m in ibgw.MODES:
+            b = btn(f"#ib-{m}")
+            b.disabled = not ok or busy
+            b.set_class(st.get("mode") == m, "-on")
+        self.query_one("#gw-info", Static).update(ibgw_info(st))
+        screen = self.query_one("#ib-screen")
+        screen.display = inst
+        self.query_one("#ib-screen-text", Static).update(Text(
+            "IB Gateway's screen shows here in the browser version of the panel."
+            if not WEB else "" if st.get("screen_up") else
+            "The screen is not up: Start IB Gateway.", style=DIM))
+        log = st.get("log") or ""
+        shown = (GW_IBGW, log)
+        if shown != getattr(self, "_gw_log_shown", None):
+            self._gw_log_shown = shown
+            self.query_one("#gw-logtext", Static).update(
+                Text(log) if log else Text("no output yet", style=DIM))
+            box = self.query_one("#gw-log", VerticalScroll)
+            box.call_after_refresh(box.scroll_end, animate=False)
+
+    def ibgw_action(self, bid: str) -> None:
+        st = (self.data or {}).get("ibgw") or {}
+        try:
+            if bid in ("ib-paper", "ib-live"):
+                m = bid[3:]
+                if m == st.get("mode"):
+                    return
+                if st.get("installed") and st.get("service") in ("active", "activating"):
+                    def done(choice: Optional[str]) -> None:
+                        if choice == "go":
+                            self._ibgw_do(lambda: ibgw.set_mode(m))
+                    ask(self, ConfirmScreen(
+                        f"IB Gateway: {m}",
+                        f"Switch IB Gateway to {m}? It restarts and waits for a {m} login on "
+                        f"its screen. Its API moves to port {ibgw.API_PORTS[m]}: point the "
+                        f"atjte IBKR gateway there.",
+                        [("go", f"Switch to {m}", m == "live"), ("cancel", "Cancel", False)]), done)
+                    return
+                self._ibgw_do(lambda: ibgw.set_mode(m))
+            elif bid == "ib-install":
+                m = st.get("mode") or "paper"
+                mem = st.get("mem_mb")
+
+                def go(choice: Optional[str]) -> None:
+                    if choice == "go":
+                        self._ibgw_do(lambda: ibgw.start_install(m))
+                ask(self, ConfirmScreen(
+                    "Install IB Gateway",
+                    f"Install on this server: Ubuntu's Xvfb, x11vnc and noVNC packages, IBKR's "
+                    f"stable IB Gateway (about 300 MB from interactivebrokers.com) and IBC (from "
+                    f"github.com/IbcAlpha/IBC), as the atjte-ibgw service started at boot. It "
+                    f"uses about 0.5-1 GB of memory"
+                    + (f" ({mem} MB available now)" if mem is not None else "") +
+                    f". No password is stored: you log in on its screen here ({m}).",
+                    [("go", "Install", False), ("cancel", "Cancel", False)]), go)
+            elif bid in ("ib-start", "ib-stop", "ib-restart"):
+                self._ibgw_do(lambda: ibgw.control(bid[3:]))
+        except (RuntimeError, ValueError, OSError) as e:
+            self.gateway_message(f"✗ {e}", RED)
+
+    def _ibgw_do(self, fn) -> None:
+        """An IB Gateway action off the UI thread (systemctl can take seconds)."""
+        def work() -> None:
+            try:
+                msg, style = fn(), GREEN
+            except (RuntimeError, ValueError, OSError) as e:
+                msg, style = f"✗ {e}", RED
+            self.call_from_thread(self.gateway_message, msg, style)
+            self.call_from_thread(self.action_refresh)
+        self.gateway_message("working…", AMBER)
+        self.run_worker(work, thread=True, group="ibgw")
+
+    def ibgw_state(self) -> dict:
+        """Where the browser page draws IB Gateway's screen: the screen pane's
+        content, in terminal cells, while the Gateways page shows it."""
+        st = (self.data or {}).get("ibgw") or {}
+        show = (self.main_shown and st.get("installed")
+                and self.query_one("#main", ContentSwitcher).current == "gateways"
+                and self.ibgw_selected() and not self.screen.query(_Prompt))
+        if not show:
+            return {"v": 1, "show": False}
+        r = self.query_one("#ib-screen").content_region
+        return {"v": 1, "show": r.width > 10 and r.height > 4, "up": bool(st.get("screen_up")),
+                "x": r.x, "y": r.y, "w": r.width, "h": r.height,
+                "cols": self.size.width, "rows": self.size.height}
+
+    def sync_ibgw(self) -> None:
+        if not WEB or not self.is_running:
+            return
+        try:
+            state = self.ibgw_state()
+        except Exception:                                    # noqa: BLE001 (mid-layout)
+            return
+        if state == getattr(self, "_ibgw_sent", None):
+            return
+        self._ibgw_sent = state
+        self.open_url(IBGW_SCHEME + quote(json.dumps(state, separators=(",", ":"))),
+                      new_tab=False)
 
     # ── the gateway controls ─────────────────────────────────────────────────
     def selected_gateway(self) -> Optional[data.Gateway]:
@@ -2226,6 +2461,9 @@ class StrategyPanelApp(App):
         elif bid.startswith("gw-"):
             event.stop()
             self.gateway_action(bid)
+        elif bid.startswith("ib-"):
+            event.stop()
+            self.ibgw_action(bid)
         elif bid.startswith("bot-"):
             event.stop()
             self.bot_action(bid)

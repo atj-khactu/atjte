@@ -43,6 +43,14 @@
   };
 
   function el(id) { return document.getElementById(id); }
+  // the spinner over the chart while a new strategy's data loads: on while
+  // any of the scripts (this one, panel_chart.js / panel_feed.js) waits
+  const spinning = window.atjChartBusy || (window.atjChartBusy = new Set());
+  function spin(who, on) {
+    if (on) spinning.add(who); else spinning.delete(who);
+    const s = document.getElementById("ch-spin");
+    if (s) s.hidden = !spinning.size;
+  }
 
   function onMessage(m) {
     const was = msg && msg.view;
@@ -50,7 +58,18 @@
     place();
     if (m.show && m.view !== was) viewChanged();
     if (!m.show) { stop(); return; }
-    if (m.key !== shownKey) { shownKey = null; load(); }
+    if (m.key !== shownKey) {
+      shownKey = null;
+      // the key at once, so the fair value charts (panel_feed.js) fetch theirs
+      // beside this one's, not after it (2026-12-16: one after the other)
+      if (m.key) {
+        spin("chart", true);
+        const ws = m.ws || "";
+        if (el("ch").dataset.ws !== ws) el("ch").dataset.ws = ws;
+        if (el("ch").dataset.key !== m.key) el("ch").dataset.key = m.key;
+      }
+      load();
+    }
     // shown again after a hide (a dialog, another screen): the hide stopped
     // the polling, and the same strategy is no reason for a reload: restart it
     else if (!timer && !loading) load();
@@ -293,16 +312,23 @@
     const fee = (v) => (v === null || v === undefined) ? money(v) : money(-v);
     const size = (v) => '<span class="' + (v > 0 ? "long" : v < 0 ? "short" : "dim") + '">'
       + (v > 0 ? "+" : v < 0 ? "−" : "") + n(Math.abs(v), 6) + "</span>";
+    // realized, fees and funding cover every fill on file, not the day: say
+    // since when (2026-12-17: read against the header's day PnL)
+    const t0 = (p.totals || {}).since;
+    const since = t0 ? new Date(t0 * 1000) : null;
+    const sinceTxt = since ? ' <span class="dim">· realized, fees, funding since '
+      + since.toLocaleDateString(undefined, { day: "numeric", month: "short" }) + " "
+      + since.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) + "</span>" : "";
     head.innerHTML = "POSITIONS · " + (p.live ? '<span class="live">live</span>'
-      : '<span class="stale">bot stopped: sizes from the fills on file, no mark</span>');
+      : '<span class="stale">bot stopped: sizes from the fills on file, no mark</span>') + sinceTxt;
     let h = "<tr><th>Market</th><th>Symbol</th><th>Size " + esc(unit) + "</th><th>Avg entry</th>"
-      + "<th>Mark</th><th>Value</th><th>uPnL</th><th>Realized</th><th>Fees</th></tr>";
+      + "<th>Mark</th><th>Value</th><th>uPnL</th><th>Realized</th><th>Fees</th><th>Funding</th></tr>";
     for (const r of p.rows) {
       const pr = precision(r.mark || r.avg || 1);
       h += "<tr><td>" + esc(r.leg) + "</td><td>" + esc(r.symbol) + "</td><td>" + size(r.size)
         + "</td><td>" + num(r.avg, pr) + "</td><td>" + num(r.mark, pr) + "</td><td>"
         + num(r.value, 2) + "</td><td>" + money(r.upnl) + "</td><td>" + money(r.realized)
-        + "</td><td>" + fee(r.fees) + "</td></tr>";
+        + "</td><td>" + fee(r.fees) + "</td><td>" + money(r.funding) + "</td></tr>";
     }
     const t = p.totals || {};
     h += '<tr class="total"><td>Total</td><td></td><td>'
@@ -311,7 +337,7 @@
       + (t.gross !== null && t.gross !== undefined && p.rows.length > 1
          ? ' <span class="dim">(gross ' + n(t.gross, 2) + ")</span>" : "")
       + "</td><td>" + money(t.upnl) + "</td><td>" + money(t.realized) + "</td><td>"
-      + fee(t.fees) + "</td></tr>";
+      + fee(t.fees) + "</td><td>" + money(t.funding) + "</td></tr>";
     table.innerHTML = h;
     alignSoon();
   }
@@ -657,7 +683,7 @@
     paintTools();
     const want = { key: msg.key, ws: msg.ws || "", tf: cur.tf, days: String(cur.days) };
     const fresh = want.key !== shownKey || want.tf !== shownTf || want.days !== shownDays;
-    if (fresh) el("ch-status").textContent = "loading…";
+    if (fresh) { el("ch-status").textContent = "loading…"; spin("chart", true); }
     const mine = ++seq;
     let doc;
     try {
@@ -666,10 +692,11 @@
       doc = await r.json();
       if (!r.ok) throw new Error(doc.error || ("HTTP " + r.status));
     } catch (e) {
-      if (mine === seq) { el("ch-status").textContent = "chart: " + e.message; el("ch-status").className = "err"; later(15000); }
+      if (mine === seq) { spin("chart", false); el("ch-status").textContent = "chart: " + e.message; el("ch-status").className = "err"; later(15000); }
       return;
     }
     if (mine !== seq || !msg || msg.key !== want.key) return;   // overtaken
+    spin("chart", false);
     shownKey = want.key; shownTf = want.tf; shownDays = want.days;
     try {
       render(doc, fresh);

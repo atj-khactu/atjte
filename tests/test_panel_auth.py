@@ -303,23 +303,76 @@ class PinFlow(Flow):
         self.assertTrue(any("PIN accepted" in m for m in self.logs))
         self.assertFalse(any(PIN in m for m in self.logs))      # never logged
 
-    def test_a_wrong_pin_is_refused_and_five_lock_the_page(self):
-        g = self.pin_gate()
+    def test_five_wrong_pins_lock_until_the_unlock_value_changes(self):
+        """2026-12-17: no time limit; the open sessions closed too; a restart
+        under the same ATJTE_PANEL_PIN_UNLOCK keeps it; a new value lifts it."""
+        g = self.pin_gate(pin_unlock="a")
 
         async def script(c):
+            await c.post("/auth/pin", data={"pin": PIN}, allow_redirects=False)
+            self.assertEqual((await c.get("/")).status, 200)          # a session open
             for i in range(auth.MAX_FAILURES):
                 r = await c.post("/auth/pin", data={"pin": "000000"}, allow_redirects=False)
                 self.assertEqual(r.status, 403)
-            self.assertIn("locked", await r.text())
+            self.assertIn("administrator", await r.text())
             r = await c.post("/auth/pin", data={"pin": PIN}, allow_redirects=False)
             self.assertEqual(r.status, 429)                     # even the right one, now
-            self.assertEqual((await c.get("/", allow_redirects=False)).status, 302)
-            self.now[0] += auth.PIN_LOCK_S + 1
+            self.assertEqual((await c.get("/", allow_redirects=False)).status, 302)  # the session too
+            self.now[0] += 30 * 86400                           # no time limit
+            r = await c.post("/auth/pin", data={"pin": PIN}, allow_redirects=False)
+            self.assertEqual(r.status, 429)
+        self.run_client(g, script)
+        self.assertEqual(sum("wrong PIN" in m for m in self.logs), auth.MAX_FAILURES)
+        self.assertTrue(self.pin_gate(pin_unlock="a").pin_locked)      # restarted: still
+        self.assertTrue(self.pin_gate(pin_unlock="a").pin_locked)
+        g = self.pin_gate(pin_unlock="b")                                # a new value
+        self.assertFalse(g.pin_locked)
+        self.assertTrue(any("lock lifted" in m for m in self.logs))
+        self.assertFalse(self.pin_gate(pin_unlock="b").pin_locked)
+
+        async def again(c):
             r = await c.post("/auth/pin", data={"pin": PIN}, allow_redirects=False)
             self.assertEqual(r.status, 302)
             self.assertEqual((await c.get("/")).status, 200)
+        self.run_client(g, again)
+
+    def test_the_pin_page_lets_its_form_post_carry_the_origin(self):
+        """no-referrer made Chrome post the form with "Origin: null", refused
+        by the tailnet's own-address check (2026-12-17); and the field is
+        kept from password managers' menus."""
+        g = self.pin_gate()
+
+        async def script(c):
+            r = await c.get("/auth/pin")
+            self.assertEqual(r.headers["Referrer-Policy"], "same-origin")
+            page = await r.text()
+            self.assertIn('data-bwignore="true"', page)
+            self.assertIn('autocomplete="off"', page)
         self.run_client(g, script)
-        self.assertEqual(sum("wrong PIN" in m for m in self.logs), auth.MAX_FAILURES)
+
+    def test_wrong_pins_count_across_a_restart_and_a_right_one_clears_them(self):
+        g = self.pin_gate()
+
+        async def three(c):
+            for i in range(3):
+                await c.post("/auth/pin", data={"pin": "000000"}, allow_redirects=False)
+        self.run_client(g, three)
+        g = self.pin_gate()
+        self.assertEqual(g.pin_failures, 3)
+
+        async def right(c):
+            await c.post("/auth/pin", data={"pin": PIN}, allow_redirects=False)
+        self.run_client(g, right)
+        self.assertEqual(self.pin_gate().pin_failures, 0)
+        self.assertFalse(auth.Store(Path(self.tmp.name)).pin_lock_file.exists())
+
+    def test_the_unlock_value_is_read_with_the_pin_and_kept_from_the_bots(self):
+        os.environ[auth.PIN_ENV] = PIN
+        os.environ[auth.PIN_UNLOCK_ENV] = "2026-12-17"
+        cfg = auth.make_config(pin=True)
+        self.assertEqual(cfg.pin_unlock, "2026-12-17")
+        self.assertNotIn(auth.PIN_UNLOCK_ENV, os.environ)
+        self.assertNotIn("2026-12-17", repr(cfg))
 
     def test_a_session_ends_after_its_hours_and_with_a_new_pin(self):
         g = self.pin_gate(session_h=1.0)

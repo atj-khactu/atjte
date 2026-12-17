@@ -47,7 +47,7 @@ been read, nor once the last good read is older than BALANCE_MAX_AGE_S
 (no fallback cap). No order under MIN_ORDER_UNITS (an exit
 closing the whole position still goes); each trimmed to the free balance
 (a buy to the free quote / (price × SPOT_FUNDS_SAFETY), a sell to the free
-base).
+base less KEEP_FREE_BASE_UNITS).
 
 **When.** SESSION_MON..SUN ranges in SESSION_TZ ("HH:MM-HH:MM, ..."; None
 = all day, "closed" = none): outside them nothing is quoted or sampled, and
@@ -64,6 +64,9 @@ offset is the median of feed − CME), so the band goes on without a jump: its
 samples are taken off the feed then. Orders are FEED_BACKUP_ORDER_SIZE_UNITS
 (empty: ORDER_SIZE_UNITS) and σ is never under FEED_BACKUP_MIN_STD (empty:
 BB_MIN_STD). The feed stale, or MAX_FAIR_GAP_BPS from the venue: nothing.
+FEED_BACKUP_ONLY_CLOSED (2026-12-16): the backup only outside the sessions
+(the daily break, the weekend); CME stale or down, the offset measuring or
+the reopen blackout inside a session then rest nothing.
 
 The offset samples, the 1 s spread samples and the 1-min closes are saved in
 the strategy folder, so a restart within the windows quotes at once.
@@ -117,6 +120,9 @@ MIN_ORDER_UNITS = float(setting("MIN_ORDER_UNITS") or 0.0)
 ALLOW_TAKER_ENTRY = bool(setting("ALLOW_TAKER_ENTRY", False))
 ALLOW_TAKER_EXIT = bool(setting("ALLOW_TAKER_EXIT", False))
 SPOT_FUNDS_SAFETY = float(setting("SPOT_FUNDS_SAFETY") or 1.0)
+#: base units no sell may dip into: left available on the account for others
+#: (2026-12-16: 1000 USDC kept for the XAU X-Perp's margin, same OKX account)
+KEEP_FREE_BASE_UNITS = max(float(setting("KEEP_FREE_BASE_UNITS") or 0.0), 0.0)
 #: a fill booked this long before a balance read is still taken off it
 FILL_READ_SLACK_S = 5.0
 _ap = setting("ALLOCATION_PCT")
@@ -124,6 +130,14 @@ ALLOCATION_PCT = None if _ap in (None, "") else float(_ap)
 MAX_POSITION_UNITS = setting("MAX_POSITION_UNITS")
 
 FEED_BACKUP = bool(setting("FEED_BACKUP", False))
+#: the backup only while the sessions are closed (the break, the weekend)
+FEED_BACKUP_ONLY_CLOSED = bool(setting("FEED_BACKUP_ONLY_CLOSED", False))
+
+
+def backup_allowed(is_open: bool) -> bool:
+    """Whether the ATJ Feed backup may quote now (FEED_BACKUP, and with
+    FEED_BACKUP_ONLY_CLOSED only outside the sessions)."""
+    return FEED_BACKUP and not (FEED_BACKUP_ONLY_CLOSED and is_open)
 _bs = setting("FEED_BACKUP_ORDER_SIZE_UNITS")
 BACKUP_SIZE = SIZE if _bs in (None, "") else float(_bs)
 _bm = setting("FEED_BACKUP_MIN_STD")
@@ -737,7 +751,11 @@ class CmeMakerBot(SingleExchangeBot):
             return
         band = self.band
         since = band.cutoff(now)
-        first = band.bars[0][0] if band.bars else now
+        # every minute of the window but the one running: the bot's own closes
+        # win where it has one (2026-12-17: up to its OLDEST saved close only,
+        # and after a 2 h stop that close was older than the window - 0 filled,
+        # an hour's warm-up)
+        until = (now // 60) * 60
         try:
             candles = self.venue.exchange.fetch_ohlcv(SYMBOL_VENUE, "1m",
                                                       since=int(since * 1000), limit=300)
@@ -746,7 +764,7 @@ class CmeMakerBot(SingleExchangeBot):
                 f"warming up from live samples")
             return
         base, quote = (x.split(":")[0] for x in FEED_SYMBOL.split("/"))
-        rows = backfill_closes(doc, base.upper(), quote.upper(), candles, since, first)
+        rows = backfill_closes(doc, base.upper(), quote.upper(), candles, since, until)
         merged = {t: x for t, x in rows}
         merged.update({t: x for t, x in band.bars})
         band.bars.clear()
@@ -846,17 +864,18 @@ class CmeMakerBot(SingleExchangeBot):
         out = {"bid": None, "ask": None, "mid": None, "problem": "", "session": is_open,
                "cme": cme, "anchor": anc, "cme_problem": cme_why, "feed_problem": anc_why}
         live = is_open and cme is not None
+        backup = backup_allowed(is_open)
         if live and self.__dict__.get("_was_live", True) is False and SESSION_REOPEN_BLACKOUT_S:
             self._blackout_until = now + SESSION_REOPEN_BLACKOUT_S
             log(f"reopen: no quotes off CME for {SESSION_REOPEN_BLACKOUT_S / 60:g} min "
                 f"(SESSION_REOPEN_BLACKOUT_MIN)"
-                + ("; the ATJ Feed backup meanwhile" if FEED_BACKUP else ""))
+                + ("; the ATJ Feed backup meanwhile" if backup else ""))
         self._was_live = live
         out["mode"] = None
         # why CME cannot price now ("" = it can)
         no_cme = (f"outside the trading sessions ({SESSION_TZ})" if not is_open
                   else cme_why if cme is None else "")
-        if no_cme and not FEED_BACKUP:
+        if no_cme and not backup:
             out["problem"] = no_cme
             return out
         if anc is None:
@@ -873,7 +892,7 @@ class CmeMakerBot(SingleExchangeBot):
                 self._save()
             if off.offset is None:
                 no_cme = off.problem()
-            elif FEED_BACKUP and now < self.__dict__.get("_blackout_until", 0.0):
+            elif backup and now < self.__dict__.get("_blackout_until", 0.0):
                 no_cme = "the CME reopen blackout"
             else:
                 mid = src_mid + off.offset
@@ -882,7 +901,7 @@ class CmeMakerBot(SingleExchangeBot):
                     out["problem"] = (f"the CME reference is more than {MAX_BASIS * 1e4:g} "
                                       f"bps from the ATJ Feed (state: basis_bps)")
                 return out
-            if not FEED_BACKUP:
+            if not backup:
                 out["problem"] = no_cme
                 return out
         # the backup: the feed's own mid, the level the CME reference is held to
@@ -997,7 +1016,7 @@ class CmeMakerBot(SingleExchangeBot):
             return None
         spent = sum(u for t, sd, u, px in fills if sd == "sell")
         locked = sum(lv.size for lv in others)
-        return max(float(total) - spent - locked, 0.0)
+        return max(float(total) - spent - locked - KEEP_FREE_BASE_UNITS, 0.0)
 
     def on_fill(self, side: str, units: float, price: float, key: str) -> None:
         """Each fill, for :meth:`_free` (kept until the next balance read

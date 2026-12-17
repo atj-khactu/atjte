@@ -379,6 +379,71 @@ class PanelServer(Server):
         st["error"] = None if rc == 0 else (lines[-1][:240] if lines else f"exit {rc}")
         st["t"] = time.time()
 
+    async def handle_ibgw_vnc(self, request: web.Request):
+        """IB Gateway's screen: this websocket relays the VNC server on this
+        machine's loopback (:data:`atjte.panel.ibgw.VNC_PORT`) to the page's
+        viewer, byte for byte. Who opened it is written to the panel's log."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        from . import ibgw
+        if not ibgw.installed():
+            raise web.HTTPNotFound(text="IB Gateway is not installed on this server")
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", ibgw.VNC_PORT)
+        except OSError:
+            raise web.HTTPServiceUnavailable(text="IB Gateway's screen is not up: start it")
+        sock = web.WebSocketResponse(protocols=("binary",), max_msg_size=0, heartbeat=30)
+        await sock.prepare(request)
+        who = (request.headers.get(TS_USER_HEADER) or "").strip() or "this machine"
+        self.console.print(f"IB Gateway screen opened by {who}")
+
+        async def up() -> None:
+            async for msg in sock:
+                if msg.type == web.WSMsgType.BINARY:
+                    writer.write(msg.data)
+                elif msg.type == web.WSMsgType.TEXT:
+                    writer.write(msg.data.encode("latin-1", "replace"))
+                else:
+                    break
+                await writer.drain()
+
+        async def down() -> None:
+            while True:
+                chunk = await reader.read(1 << 16)
+                if not chunk:
+                    break
+                await sock.send_bytes(chunk)
+
+        tasks = [asyncio.ensure_future(up()), asyncio.ensure_future(down())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in tasks:
+                t.cancel()
+            writer.close()
+            await sock.close()
+            self.console.print(f"IB Gateway screen closed ({who})")
+        return sock
+
+    async def handle_ibgw_novnc(self, request: web.Request):
+        """The noVNC viewer's files, from the novnc package (never a path
+        outside its folder)."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        from . import ibgw
+        base = ibgw.NOVNC_DIR.resolve()
+        try:
+            f = (base / request.match_info["path"]).resolve()
+            f.relative_to(base)
+        except (ValueError, OSError):
+            raise web.HTTPNotFound()
+        if not f.is_file():
+            raise web.HTTPNotFound()
+        headers = {"Cache-Control": "max-age=3600"}
+        if f.suffix == ".js":
+            headers["Content-Type"] = "text/javascript"
+        return web.FileResponse(f, headers=headers)
+
     async def handle_download(self, request: web.Request):
         if not self._own(request):
             raise web.HTTPForbidden(text=REFUSED)
@@ -408,6 +473,11 @@ class PanelServer(Server):
         app.router.add_get("/api/chart", self.handle_chart)
         app.router.add_get("/api/feed", self.handle_feed)
         app.router.add_get("/api/book", self.handle_book)
+        # IB Gateway's screen on the Gateways page (atjte.panel.ibgw): the
+        # VNC stream over this server's websocket, the viewer from the novnc
+        # package; both behind the same sign-in as everything else
+        app.router.add_get("/ibgw/vnc", self.handle_ibgw_vnc)
+        app.router.add_get("/ibgw-novnc/{path:.*}", self.handle_ibgw_novnc)
         if apps.enabled("simulator"):             # off for now: atjte.panel.apps
             app.router.add_get(apps.APPS["simulator"][1], self.handle_simulator_index)
             app.router.add_get("/ws/simulator", self.handle_simulator_websocket)
@@ -446,8 +516,8 @@ class PanelServer(Server):
                 self.console.print(f"  redirect URI (the Google client's): {base}/auth/callback")
         if cfg is not None and cfg.pin:
             self.console.print(f"sign-in: PIN ({auth.PIN_ENV}) first; a session lasts "
-                               f"{cfg.session_h:g} h; {auth.MAX_FAILURES} wrong PINs lock "
-                               f"it for {auth.PIN_LOCK_S // 60} min")
+                               f"{cfg.session_h:g} h; {auth.MAX_FAILURES} wrong PINs in a row "
+                               f"lock it until {auth.PIN_UNLOCK_ENV} changes (and a restart)")
         if cfg is not None and cfg.networks:
             self.console.print("only from: " + ", ".join(str(n) for n in cfg.networks)
                                + " (and this machine)")

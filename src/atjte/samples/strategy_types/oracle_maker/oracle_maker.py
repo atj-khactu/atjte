@@ -1,4 +1,4 @@
-"""Oracle maker (Single-Exchange): a template market maker for a perp (an
+"""Market Maker (Futures reference) (Single-Exchange; the oracle_maker type): a template market maker for a perp (an
 OKX X-Perp or swap) quoted around a reference held to an ORACLE and moved by
 a FUTURE: e.g. OKX's XAU-USD_UM_XPERP around its XAU-USD index and COMEX gold
 (GCG7); silver (XAG-USD, SI), the S&P (ES), BTC (MBT), EUR (EUR-USD, 6E) the
@@ -6,8 +6,8 @@ same way, by settings only.
 
 **The oracle** (ORACLE_SOURCE): 'okx_index', an OKX index price
 (ORACLE_SYMBOL, e.g. XAU-USD: the 'Index' on the perp's page, the price it is
-marked to), read once a second from ORACLE_HOST, no keys; 'atj_feed', the
-ATJ Feed gateway's fair value of ORACLE_SYMBOL (e.g. BTC/USD) on
+marked to), pushed by ORACLE_HOST's public websocket (index-tickers; the
+REST index once a second while it is down), no keys; 'atj_feed', the ATJ Feed gateway's fair value of ORACLE_SYMBOL (e.g. BTC/USD) on
 FEED_GATEWAY_PORT; or 'hyperliquid', a Hyperliquid perp's own oracle price
 (ORACLE_SYMBOL, e.g. xyz:SP500 for a HIP-3 market, BTC on the main dex),
 pushed by its public websocket (activeAssetCtx, about every 3 s; no keys and
@@ -49,6 +49,7 @@ loss and volume.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import urllib.request
@@ -116,6 +117,15 @@ BB_CAPTURE_STD = float(setting("BB_CAPTURE_STD") or 0.0)
 #: on: a buy entry only at a level below 0 bps (the perp cheap to the
 #: reference), a sell entry only above 0; exits are never filtered
 BB_ZERO_RULE = bool(setting("BB_ZERO_RULE", False))
+#: on: the next entry rests at its band level all the time (a maker bid at
+#: the lower band, an ask at the upper), not only once the book has crossed
+#: it (2026-12-16)
+BB_ALWAYS_QUOTE = bool(setting("BB_ALWAYS_QUOTE", False))
+#: close-only (exits only) from the Monday, UTC, of the week BEFORE the
+#: reference future's expiry week, until REF_SYMBOL names a later contract.
+#: The future expires on this Friday of its month: 2 = CME Nikkei (NIY / NKD),
+#: 3 = CME S&P 500 / Nasdaq (ES / NQ); 0 = off (2026-12-17)
+EXPIRY_CLOSE_ONLY_FRIDAY = int(setting("EXPIRY_CLOSE_ONLY_FRIDAY", 0) or 0)
 
 ENTRY = float(setting("ENTRY_BPS")) / 1e4
 EXIT = float(setting("EXIT_BPS")) / 1e4
@@ -283,7 +293,7 @@ def band_of(closes: dict, minute: int, window_min: int, mult: float, min_std: fl
 
 def band_orders(bid_bps: Optional[float], ask_bps: Optional[float], band, pos: float,
                 flat: float, size: float = 0.0, levels=None, capture: Optional[float] = None,
-                zero_rule: Optional[bool] = None) -> list[tuple]:
+                zero_rule: Optional[bool] = None, always: Optional[bool] = None) -> list[tuple]:
     """What the band ladder wants: ``[(key, side, bps, size, purpose)]``,
     from the book's spreads over the reference now (*bid_bps*, *ask_bps*).
 
@@ -295,8 +305,9 @@ def band_orders(bid_bps: Optional[float], ask_bps: Optional[float], band, pos: f
       (lot 1 of levels 1 / 2 with capture 2: +1 sigma; lot 2: the mean);
       capture 0: every lot at the mean;
     - the entry of the next level (the rest of a part-filled lot first): a
-      buy at mean - level sigma, only while the ASK is below that level and
-      (*zero_rule*) the level is below 0 bps.
+      buy at mean - level sigma, only while the ASK is below that level
+      (*always*: at all times, resting there) and (*zero_rule*) the level is
+      below 0 bps.
 
     Short: the mirror. Flat: the first level on both sides. No entry on the
     side opposite the position. Nothing before the band is known."""
@@ -306,6 +317,7 @@ def band_orders(bid_bps: Optional[float], ask_bps: Optional[float], band, pos: f
     levels = list(levels) if levels else list(BB_LEVELS)
     capture = BB_CAPTURE_STD if capture is None else float(capture)
     zero_rule = BB_ZERO_RULE if zero_rule is None else bool(zero_rule)
+    always = BB_ALWAYS_QUOTE if always is None else bool(always)
     _lo, mean, _up, sd = band
     out = []
     for sign, side, back, book in ((1, "buy", "sell", ask_bps), (-1, "sell", "buy", bid_bps)):
@@ -329,7 +341,7 @@ def band_orders(bid_bps: Optional[float], ask_bps: Optional[float], band, pos: f
             lvl = level_bps[full]
             crossed = book is not None and (book < lvl if sign > 0 else book > lvl)
             allowed = not zero_rule or (lvl < 0 if sign > 0 else lvl > 0)
-            if crossed and allowed and want > flat:
+            if (crossed or always) and allowed and want > flat:
                 out.append((f"{side}-entry-{full + 1}", side, lvl, want, "entry"))
     return out
 
@@ -377,9 +389,57 @@ def annotate_band(rows: list, window_min: int = 0, mult: float = 0.0, min_std: f
     return n
 
 
+MONTH_CODES = "FGHJKMNQUVXZ"
+
+
+def contract_expiry(symbol: str, nth_friday: int, today=None):
+    """The *nth_friday* Friday of *symbol*'s contract month (``NIYH7``:
+    March 2027), a date; None when the symbol carries no month code. A
+    one-digit year is the nearest one not more than a year back."""
+    import datetime as dt
+    import re
+    m = re.search(r"([FGHJKMNQUVXZ])(\d{1,2})$", str(symbol or "").strip().upper())
+    if not m or not nth_friday:
+        return None
+    today = today or dt.datetime.now(dt.timezone.utc).date()
+    month, d = MONTH_CODES.index(m.group(1)) + 1, int(m.group(2))
+    if len(m.group(2)) == 2:
+        year = 2000 + d
+    else:
+        year = today.year // 10 * 10 + d
+        if year < today.year - 1:
+            year += 10
+    first = dt.date(year, month, 1)
+    friday = first + dt.timedelta(days=(4 - first.weekday()) % 7)
+    return friday + dt.timedelta(weeks=int(nth_friday) - 1)
+
+
+def expiry_close_only(symbol: str, nth_friday: int, now_ts: float) -> str:
+    """Why the bot is close-only for its reference's expiry ("" = it is
+    not): from the Monday (UTC) of the week before the expiry week on, until
+    the symbol is rolled to a later contract."""
+    import datetime as dt
+    today = dt.datetime.fromtimestamp(float(now_ts), dt.timezone.utc).date()
+    exp = contract_expiry(symbol, nth_friday, today)
+    if exp is None:
+        return ""
+    start = exp - dt.timedelta(days=11)          # expiry Friday - 4 = its week's Monday; - 7 more
+    if today < start:
+        return ""
+    return (f"{symbol} expires {exp.isoformat()}: close-only since {start.isoformat()} "
+            f"(roll REF_SYMBOL to the next contract)")
+
+
 class OkxIndex:
-    """An OKX index price (``/api/v5/market/index-tickers``), read once a
-    second on a thread of its own: public, no keys."""
+    """An OKX index price, pushed by the public websocket's ``index-tickers``
+    channel on a thread of its own, sampled on arrival (2026-12-16: it was
+    read over REST once a second). While the socket is down the REST
+    ``/api/v5/market/index-tickers`` is read instead, once a second, until
+    it is back. Public, no keys."""
+
+    #: a quiet socket is pinged this often (OKX drops one idle 30 s)
+    PING_S = 20.0
+    RECONNECT_S = 1.0
 
     def __init__(self, inst_id: str, host: str = "www.okx.com", on_quote=None,
                  poll_s: float = ORACLE_POLL_S) -> None:
@@ -393,17 +453,24 @@ class OkxIndex:
         #: offset takes one sample per update (OracleMakerBot.model)
         self.seq = 0
         self.error = ""
+        #: "websocket" or "rest": where the last price came from
+        self.via = ""
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     def url(self) -> str:
         return f"https://{self.host}/api/v5/market/index-tickers?instId={self.inst_id}"
 
-    def read_once(self) -> None:
-        req = urllib.request.Request(self.url(), headers={"User-Agent": "atjte-oracle-maker"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            doc = json.load(r)
-        row = (doc.get("data") or [{}])[0]
+    #: the public websocket of each OKX site; any other REST host (my.okx.com,
+    #: say: no websocket of its own) takes the global one, whose index is
+    #: the same public price
+    WS_HOSTS = {"www.okx.com": "ws.okx.com", "eea.okx.com": "wseea.okx.com",
+                "us.okx.com": "wsus.okx.com"}
+
+    def ws_url(self) -> str:
+        return f"wss://{self.WS_HOSTS.get(self.host, 'ws.okx.com')}:8443/ws/v5/public"
+
+    def _apply(self, row: dict, via: str) -> None:
         px = float(row["idxPx"])
         if not px > 0:
             raise ValueError(f"index price {px}")
@@ -411,18 +478,74 @@ class OkxIndex:
         ts = float(row.get("ts") or 0) / 1000.0
         if ts != self.venue_ts or changed:
             self.seq += 1
-        self.px, self.venue_ts, self.recv_t = px, ts, _now()
+        self.px, self.venue_ts, self.recv_t, self.via = px, ts, _now(), via
         self.error = ""
         if changed and self.on_quote is not None:
             self.on_quote()
 
-    def _run(self) -> None:
+    def read_once(self) -> None:
+        req = urllib.request.Request(self.url(), headers={"User-Agent": "atjte-oracle-maker"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            doc = json.load(r)
+        self._apply((doc.get("data") or [{}])[0], "rest")
+
+    def take(self, msg: dict) -> None:
+        """One websocket message: an ``index-tickers`` push of this index
+        sets the price; anything else (the subscribe answer) is ignored."""
+        arg = msg.get("arg") or {}
+        if arg.get("channel") != "index-tickers" or arg.get("instId") not in (None, self.inst_id):
+            return
+        for row in msg.get("data") or []:
+            try:
+                self._apply(row, "websocket")
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    async def _session(self) -> None:
+        import aiohttp
+        async with aiohttp.ClientSession() as s:
+            async with s.ws_connect(self.ws_url(), heartbeat=None) as ws:
+                await ws.send_json({"op": "subscribe", "args": [
+                    {"channel": "index-tickers", "instId": self.inst_id}]})
+                while not self._stop.is_set():
+                    try:
+                        m = await ws.receive(timeout=self.PING_S)
+                    except TimeoutError:
+                        await ws.send_str("ping")
+                        continue
+                    if m.type != aiohttp.WSMsgType.TEXT:
+                        raise ConnectionError(f"socket {m.type.name.lower()}")
+                    if m.data == "pong":
+                        continue
+                    try:
+                        doc = json.loads(m.data)
+                    except ValueError:
+                        continue
+                    if doc.get("event") == "error":
+                        raise ConnectionError(f"OKX: {doc.get('msg') or doc}")
+                    self.take(doc)
+
+    def _poll_while_down(self, seconds: float) -> None:
+        """The socket is down: the REST index once a second meanwhile."""
+        end = _now() + seconds
         while not self._stop.is_set():
             try:
                 self.read_once()
             except Exception as e:                             # noqa: BLE001
                 self.error = f"{type(e).__name__}: {e}"[:160]
+            if _now() >= end:
+                return
             self._stop.wait(self.poll_s)
+
+    def _run(self) -> None:
+        import asyncio
+        while not self._stop.is_set():
+            try:
+                asyncio.run(self._session())
+            except Exception as e:                             # noqa: BLE001
+                self.error = f"websocket: {type(e).__name__}: {e}"[:160]
+            if not self._stop.is_set():
+                self._poll_while_down(self.RECONNECT_S)
 
     def connect(self) -> None:
         self._thread = threading.Thread(target=self._run, name="oracle", daemon=True)
@@ -982,8 +1105,14 @@ class OracleMakerBot(SingleExchangeBot):
 
     # ── quoting ──────────────────────────────────────────────────────────────
     def quotes(self):
-        if BB:
-            return self.band_quotes()
+        qs = self.band_quotes() if BB else self.fixed_quotes()
+        why = expiry_close_only(REF_SYMBOL, EXPIRY_CLOSE_ONLY_FRIDAY, _now())
+        if why:
+            self.log_once("expiry", f"CLOSE-ONLY: {why}")
+            qs = [q for q in qs if q.purpose == "exit"]
+        return qs
+
+    def fixed_quotes(self):
         c, why = self.centre()
         if c is None:
             self.log_once("fair", f"not quoting: {why.split(' (')[0]}")
@@ -996,10 +1125,35 @@ class OracleMakerBot(SingleExchangeBot):
         pos = self.position()
         fair = c["centre"] * (1.0 - SKEW * pos)
         buy_exit, sell_exit = pos < -FLAT, pos > FLAT
-        return [self.quote("buy", fair * (1.0 - (EXIT if buy_exit else ENTRY)), SIZE,
+        buy = fair * (1.0 - (EXIT if buy_exit else ENTRY))
+        sell = fair * (1.0 + (EXIT if sell_exit else ENTRY))
+        if POST_ONLY:
+            # a post-only price through the book is refused, and ten refusals
+            # in a row stop the bot (2026-12-16: every exit sell refused,
+            # "would have immediately matched"): see post_only_px
+            buy, sell = self.post_only_px("buy", buy), self.post_only_px("sell", sell)
+        return [self.quote("buy", buy, SIZE,
                            purpose="exit" if buy_exit else "entry", post_only=POST_ONLY),
-                self.quote("sell", fair * (1.0 + (EXIT if sell_exit else ENTRY)), SIZE,
+                self.quote("sell", sell, SIZE,
                            purpose="exit" if sell_exit else "entry", post_only=POST_ONLY)]
+
+    def post_only_px(self, side: str, px: float) -> float:
+        """A post-only price that would cross put one tick inside the other
+        side (a buy at or over the best ask at the ask less a tick, a sell
+        at or under the best bid at the bid plus a tick); one that would not
+        cross kept, inside the spread too. On the tick: a buy rounded down,
+        a sell up, so the rounding cannot cross either (2026-12-16: it
+        joined the bid / the ask)."""
+        bid, ask, t = self.best_bid(), self.best_ask(), self.tick_size or 0.0
+        if side == "buy" and ask and px >= ask:
+            px = ask - t if t and ask - t > 0 else (bid or px)
+        elif side == "sell" and bid and px <= bid:
+            px = bid + t if t else (ask or px)
+        if t:
+            n = px / t
+            px = (math.floor(n + 1e-6) if side == "buy" else math.ceil(n - 1e-6)) * t
+            px = round(px, 12)
+        return px
 
     def band_now(self) -> dict:
         """The band's inputs now (samples the spread): ``ref``, ``mid``,
@@ -1032,9 +1186,9 @@ class OracleMakerBot(SingleExchangeBot):
 
     def band_quotes(self):
         """QUOTE_MODE bollinger: maker orders at the band's levels, only
-        when :func:`band_orders` wants one. A level through the book is held
-        at the touch (a buy no higher than the best bid, a sell no lower
-        than the best ask): post-only, never crossing."""
+        when :func:`band_orders` wants one. A level through the book goes one
+        tick inside the other side (:meth:`post_only_px`): post-only, never
+        crossing."""
         b = self.band_now()
         if b["why"]:
             self.log_once("fair", f"not quoting: {str(b['why']).split(' (')[0]}")
@@ -1042,11 +1196,11 @@ class OracleMakerBot(SingleExchangeBot):
         self.log_once("fair", f"band live ({REF_SYMBOL}): watching the book against it")
         pos = self.position()
         want = band_orders(b["bid_bps"], b["ask_bps"], b["band"], pos, FLAT)
-        bid, ask, out = self.best_bid(), self.best_ask(), []
+        out = []
         for key, side, bps, size, purpose in want:
             px = b["ref"] * (1.0 + bps / 1e4)
             if POST_ONLY:
-                px = min(px, bid) if side == "buy" else max(px, ask)
+                px = self.post_only_px(side, px)
             out.append(self.quote(side, px, size, key=key, purpose=purpose,
                                   post_only=POST_ONLY))
         return out
@@ -1055,16 +1209,26 @@ class OracleMakerBot(SingleExchangeBot):
         oracle = self.__dict__.get("oracle")
         return oracle.age_s() if oracle is not None else None
 
+    def _centre(self, ref):
+        """The fair value the bot quotes around: the reference, plus the
+        premium when it centres on it (never with the band)."""
+        prem = self.__dict__.get("premium")
+        p = prem.value if prem is not None and prem.value is not None and CENTER_ON_PREMIUM else 0.0
+        if BB:
+            p = 0.0                                 # the band is over the reference itself
+        return ref * (1.0 + p) if ref else None
+
+    def fill_fair(self):
+        """The fair value at a fill (the panel's markers, 2026-12-17)."""
+        return self._centre(self.model()["ref"])
+
     def state(self):
         self._fill_when_ready()
         m = self.model()
         off, prem = self.__dict__.get("offset"), self.__dict__.get("premium")
         mid = self.mid()
         ref, ora = m["ref"], m["oracle"]
-        p = prem.value if prem is not None and prem.value is not None and CENTER_ON_PREMIUM else 0.0
-        if BB:
-            p = 0.0                                 # the band is over the reference itself
-        centre = ref * (1.0 + p) if ref else None
+        centre = self._centre(ref)
         bps = lambda a, b: (a / b - 1.0) * 1e4 if a and b else None   # noqa: E731
         return {"fair": centre, "reference": ref, "source": m["source"],
                 "problem": m["problem"], "backup_reason": m["backup_reason"] or None,
@@ -1095,6 +1259,8 @@ class OracleMakerBot(SingleExchangeBot):
                 "bb_upper_bps": band[2] if band else None,
                 "bb_std_bps": band[3] if band else None,
                 "bb_levels": BB_LEVELS, "bb_capture_std": BB_CAPTURE_STD,
+                "expiry_close_only": expiry_close_only(REF_SYMBOL, EXPIRY_CLOSE_ONLY_FRIDAY,
+                                                       _now()) or None,
                 "bb_zero_rule": BB_ZERO_RULE,
                 "bb_minutes": len(self.bstats.closes) if self.__dict__.get("bstats") else 0,
                 "bid_vs_ref_bps": b["bid_bps"], "ask_vs_ref_bps": b["ask_bps"]}

@@ -132,6 +132,12 @@ BARS_PRUNE_EVERY_S = 3600.0
 #: fill recovered later, or a mid gone quiet, carries no mark rather than a
 #: wrong one
 MARK_AT_FILL_MAX_S = 10.0
+#: each live fill is also stamped with the venue's mid this long AFTER it
+#: (``mark_venue_1s``, written to :data:`FILL_MARKS_FILE` by the first
+#: :meth:`Reporter.mark` call past it): the fill against the market a moment
+#: later, the markout the panel draws
+MARK_AFTER_S = 1.0
+FILL_MARKS_FILE = "fill_marks.jsonl"
 DEALS_OVERLAP_S = 3600.0       # re-read this much before the last deal: a
                                # deal booked late (a close-by, a swap) lands
                                # with an older timestamp than the newest one
@@ -745,6 +751,8 @@ class Reporter:
         #: when each leg's mid was last fed (:meth:`mark`), for the fill stamp
         self._mark_venue_t: Optional[float] = None
         self._mark_mt5_t: Optional[float] = None
+        #: live fills waiting for their mid MARK_AFTER_S later: (ts, venue, id)
+        self._pending_marks: list[tuple[float, str, str]] = []
         self._bars_pruned_t = 0.0
         self._orders_pruned_t = 0.0
         #: the order log is written from the loop AND the hedger's thread
@@ -925,6 +933,9 @@ class Reporter:
             if self._append([record]):
                 self._seen.add(k)
                 self._note_order_fill(record)
+                ts = _f(record.get("ts"))
+                if ts is not None and abs(time.time() - ts) <= MARK_AT_FILL_MAX_S:
+                    self._pending_marks.append((ts, k[0], k[1]))
                 return True
             return False
 
@@ -1060,12 +1071,34 @@ class Reporter:
         elif venue_mid is not None:
             self._bar_venue = float(venue_mid)
             self._mark_venue_t = now
+            if self._pending_marks:
+                self._mark_after(now, float(venue_mid))
         if not mt5_live:
             self._bar_mt5 = self._mark_mt5_t = None
         elif mt5_mid is not None:
             self._bar_mt5 = float(mt5_mid)
             self._mark_mt5_t = now
         self._prune_bars(now)
+
+    def _mark_after(self, now: float, mid: float) -> None:
+        """Write the venue mid for each pending fill MARK_AFTER_S old (one
+        past MARK_AT_FILL_MAX_S without a live mid is dropped, never guessed)."""
+        with self._lock:
+            due, keep = [], []
+            for p in self._pending_marks:
+                if now - p[0] > MARK_AT_FILL_MAX_S:
+                    continue
+                (due if now >= p[0] + MARK_AFTER_S else keep).append(p)
+            self._pending_marks = keep
+            if not due or not self.ok:
+                return
+            try:
+                with (self.dir / FILL_MARKS_FILE).open("a", encoding="utf-8") as fh:
+                    for ts, venue, fid in due:
+                        fh.write(json.dumps({"venue": venue, "id": fid, "ts": ts,
+                                             "t": round(now, 3), "mark_venue_1s": mid}) + "\n")
+            except OSError as e:
+                self._warn("marks_io", f"cannot append {FILL_MARKS_FILE}: {e}")
 
     def stamp_marks(self, record: dict) -> None:
         """Stamp a fill's marks NOW, for a record written later (its fee
@@ -1439,7 +1472,30 @@ class Report:
         return [r for r in self._trades if float(r.get("ts") or 0.0) >= since_ts]
 
     def fills(self, since_ts: Optional[float] = None) -> list[dict]:
-        return [r for r in self.trades(since_ts) if r.get("kind") == "fill"]
+        """The fills, each with ``mark_venue_1s`` (and its time,
+        ``mark_venue_1s_t``) where :data:`FILL_MARKS_FILE` has one."""
+        out = [r for r in self.trades(since_ts) if r.get("kind") == "fill"]
+        marks = self._fill_marks()
+        if not marks:
+            return out
+        for i, r in enumerate(out):
+            m = marks.get((str(r.get("venue")), str(r.get("id"))))
+            if m is not None:
+                out[i] = {**r, "mark_venue_1s": m[0], "mark_venue_1s_t": m[1]}
+        return out
+
+    def _fill_marks(self) -> dict:
+        f = self.dir / FILL_MARKS_FILE
+        try:
+            size = f.stat().st_size
+        except OSError:
+            return {}
+        if size != getattr(self, "_marks_size", -1):
+            self._marks = {(str(r.get("venue")), str(r.get("id"))):
+                           (_f(r.get("mark_venue_1s")), _f(r.get("t")))
+                           for r in read_jsonl(f)}
+            self._marks_size = size
+        return self._marks
 
     def deals(self, since_ts: Optional[float] = None) -> list[dict]:
         return [r for r in self.trades(since_ts) if r.get("kind") == "deal"]

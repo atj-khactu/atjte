@@ -326,6 +326,14 @@ def _ws_class(exchange_id: str, tap: Callable[[str, dict], None]):
 
             def __init__(self, config: dict, tag: str) -> None:
                 super().__init__(config, tag)
+                # no private currency list in load_markets: with keys set,
+                # CCXT asks GET /api/v5/asset/currencies first, and an EEA
+                # account on www.okx.com is refused that one endpoint with
+                # 50067 ("not supported by this URL"; measured 2026-12-16),
+                # failing the markets, hence watch_my_trades and every
+                # order op, though its login, channels and orders work
+                # there. The currencies are built from the markets instead.
+                self.has = {**self.has, "fetchCurrencies": False}
                 # the entity's websocket hosts follow its REST host
                 # (atjte.venues.OKX_REGIONS: an EEA key logs in only on
                 # wseea.okx.com)
@@ -464,6 +472,13 @@ def _ws_send_cost(x, cost: float = WS_SEND_COST) -> None:
     ws = dict(opts.get("ws") or {})
     ws["cost"] = max(0.0, float(cost))
     opts["ws"] = ws
+
+
+#: venues whose amend keeps an order's own type (a post-only order stays
+#: post-only) and REFUSE a post-only flag on the amend: OKX answers
+#: ``amend-order`` with ``postOnly`` with 60012 "Illegal request" (measured
+#: 2026-12-16 on XAU/USD:USD-310502: every amend of the maker quote refused)
+AMEND_KEEPS_POST_ONLY = frozenset({"okx"})
 
 class VenueFeed:
     _PRIVATE_WHERE = ("authenticate", "watch_my_trades", "on_fill")
@@ -677,8 +692,10 @@ class VenueFeed:
         :attr:`supports_ws_amend`). *post_only*: the amended order stays
         post-only — the venue refuses an amend that would take (without it
         Kraken's amend_order let a maker quote cross and fill as a TAKER,
-        measured 2026-12-12)."""
-        params = {"postOnly": True} if post_only else {}
+        measured 2026-12-12). A venue in :data:`AMEND_KEEPS_POST_ONLY` is
+        sent no such flag: it keeps the order's own type through an amend."""
+        params = {"postOnly": True} if post_only and \
+            self.exchange_id not in AMEND_KEEPS_POST_ONLY else {}
         return self._run_private(
             lambda x: x.edit_order_ws(order_id, self.symbol, "limit", side, amount, price,
                                       dict(params)),

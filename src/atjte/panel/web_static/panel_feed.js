@@ -28,6 +28,14 @@
                 trades: localStorage.getItem("atjFeedTrades") !== "0" };
   const tfOf = () => cur.window > FINE_S ? Math.max(cur.tf, 60) : cur.tf;
   let doc = null, timer = null, busy = false, built = false, mouse = null;
+  // the spinner over the chart while a new strategy's data loads: on while
+  // any of the scripts (this one, panel_chart.js / panel_feed.js) waits
+  const spinning = window.atjChartBusy || (window.atjChartBusy = new Set());
+  function spin(who, on) {
+    if (on) spinning.add(who); else spinning.delete(who);
+    const s = document.getElementById("ch-spin");
+    if (s) s.hidden = !spinning.size;
+  }
   // zoom / pan, the two charts together: null = the whole range; else the
   // span shown (ms) and its right edge, or live: the right edge follows the
   // newest data. ext: the data's own [first, last] time, set by draw()
@@ -412,6 +420,11 @@
     ext = rows.length > 1 ? [rows[0].t, last.t] : null;
     if (!ext) view = null;
     const range = viewRange();
+    // the fill markers' bucket: a minute, or wider when the span shown would
+    // put them closer than ~10 px (2026-12-17: 6 h of 1 min markers, 1.4 px apart)
+    const spanMs = range ? range[1] - range[0] : ext ? ext[1] - ext[0] : cur.window * 1000;
+    const plotW = Math.max(100, (el("chf-price").clientWidth || 600) - 70);
+    const bucketMin = [1, 2, 5, 10, 15, 30, 60].find((k) => k * 60000 >= spanMs / (plotW / 10)) || 60;
     const shown = cur.trades ? d.trades.filter((x) => x[0] >= t0) : [];
     const bubbles = shown.map(([t, px, sz, side]) => ({
       t, v: px, color: side === "buy" ? C.green : C.red,
@@ -441,6 +454,7 @@
       '<span><i class="dash" style="border-color:' + C.red + '"></i>our ask</span>' +
       '<span class="faint">dashed: entry · dotted: exit</span>' +
       '<span><b style="color:' + C.green + '">▲</b> we bought</span><span><b style="color:' + C.red + '">▼</b> we sold</span>' +
+      '<span class="faint">(one marker per ' + bucketMin + " min a side)</span>" +
       (cur.trades ? "<span>" + ring(C.green) + "buy taker</span><span>" + ring(C.red) + "sell taker</span>" +
         '<span class="faint">' + (shown.length ? shown.length + " trades" : "no trades in the window") + "</span>" : "");
     // the bot's own orders: entry dashed, exit dotted; a gap while it quotes nothing
@@ -473,12 +487,26 @@
       while (lo <= hi) { const m = (lo + hi) >> 1; if (rows[m].t <= t) { at = m; lo = m + 1; } else hi = m - 1; }
       return at >= 0 ? rows[at].f : null;
     };
-    const own = (d.fills || []).map(([t, side, px, sz, fee, liq, fair1, prem]) => {
+    // the venue's mid 1 s after a fill, from the page's own samples: the
+    // first at or after t + 1 s, within 2 s of it
+    const midAfter = (t) => {
+      let lo = 0, hi = rows.length - 1, at = -1;
+      while (lo <= hi) { const m = (lo + hi) >> 1; if (rows[m].t >= t) { at = m; hi = m - 1; } else lo = m + 1; }
+      return at >= 0 && rows[at].t - t <= 2000 ? rows[at].m : null;
+    };
+    const own = (d.fills || []).map(([t, side, px, sz, fee, liq, fair1, prem, mid1, mid0]) => {
       // the server's, from the full history (fixed); the page's own only as a fallback
       const f1 = fair1 != null ? fair1 : fairAfter(t + 1000);
-      // markout: how far the fill is on our side of the fair value 1 s later
-      const markout = f1 ? (side === "buy" ? (f1 / px - 1) : (px / f1 - 1)) * 1e4 : null;
-      return { t, side, px, f1, prem, info: { own: true, t, px, sz, side, fee, liq, markout } };
+      // the venue's mid 1 s later: the bot's own record of it, else the
+      // page's samples; else (an older fill) the mid it was booked with
+      const pm = mid1 != null ? null : midAfter(t + 1000);
+      const ref = mid1 != null ? mid1 : pm != null ? pm : mid0;
+      const refKind = mid1 != null || pm != null ? "mid +1s" : mid0 != null ? "mid at fill" : null;
+      // the fill against that mid (bps): a buy below it is negative
+      const bps = ref ? (px / ref - 1) * 1e4 : null;
+      // markout: how far the fill is on our side of that mid (+ = in our favour)
+      const markout = bps == null ? null : side === "buy" ? -bps : bps;
+      return { t, side, px, f1, prem, bps, info: { own: true, t, px, sz, side, fee, liq, markout, refKind } };
     });
     // the premium chart's reference: the bot's OWN fair value where it draws
     // its band (the band is a premium over that one: over the feed's it
@@ -506,12 +534,13 @@
       while (lo <= hi) { const m = (lo + hi) >> 1; if (rows[m].t <= t) { at = m; lo = m + 1; } else hi = m - 1; }
       return at >= 0 ? rows[at].m : (rows.length ? rows[0].m : null);
     };
-    // our fills, one marker a minute a side: at the minute's size-weighted
-    // time and level, its tooltip the minute's count, size, VWAP and fees
+    // our fills, one marker a bucket a side (bucketMin, above): at the
+    // bucket's size-weighted time and level, its tooltip the bucket's count,
+    // size, VWAP and fees
     const perMinute = (marks) => {
       const g = new Map();
       for (const m of marks) {
-        const k = Math.floor(m.info.t / 60000) + m.side;
+        const k = Math.floor(m.info.t / (bucketMin * 60000)) + m.side;
         let b = g.get(k);
         if (!b) {
           b = { side: m.side, w: 0, tw: 0, vw: 0, pxw: 0, fee: 0, feeN: 0, mo: 0, moW: 0, n: 0,
@@ -531,15 +560,22 @@
         liq: Object.entries(b.liq).map(([k, c]) => (b.n > 1 ? c + " " : "") + k).join(", ") } }));
     };
     const priceMarks = perMinute(own.map((o) => ({ t: o.t, v: o.px, side: o.side, info: o.info })));
+    // our fills on the premium chart: where they were against the band (the
+    // bot's premium then plus the fill's distance from the mid); how each
+    // did against the venue's mid 1 s later is in its tooltip (2026-12-16)
     const premMarks = perMinute(PR
       ? own.map((o) => {                  // the server's, at the fill's own second; else the bar's
           if (o.prem != null) return { t: o.t, v: o.prem, side: o.side, info: o.info };
           const p = premAt(o.t), m = midAt(o.t);
           return p == null || !m ? null : { t: o.t, v: p + (o.px / m - 1) * 1e4, side: o.side, info: o.info };
         }).filter(Boolean)
-      : own.map((o) => ({ o, f: bandOn ? botFair(o.t + 1000) : o.f1 }))
-        .filter((x) => x.f).map(({ o, f }) => ({
-          t: o.t + 1000, v: (o.px / f - 1) * 1e4, side: o.side, info: o.info })));
+      : own.map((o) => {
+        // the fill over the fair value the bot booked with it (exact); else
+        // over the nearest one the page has (a minute apart from history)
+        if (o.prem != null) return { t: o.t, v: o.prem, side: o.side, info: o.info };
+        const f = bandOn ? botFair(o.t + 1000) : o.f1;
+        return f ? { t: o.t + 1000, v: (o.px / f - 1) * 1e4, side: o.side, info: o.info } : null;
+      }).filter(Boolean));
     // the band: in price on the first chart; on the second, the bot's own
     // figures (premium over its fair value: that chart's frame then)
     const band = [], bandBps = [], bandArea = [];
@@ -608,9 +644,7 @@
       const t = (v * perBp).toFixed(pd);
       return Number(t) === 0 ? (0).toFixed(pd) : (Number(t) > 0 ? "+" : "") + minus(t);
     };
-    el("chf-p2-title").textContent = bandOn
-      ? "premium vs the bot's fair value (bps): market / bot fair − 1"
-      : "premium vs fair value (bps): market / fair − 1";
+    el("chf-p2-title").textContent = "Spread";
     el("chf-legend2").innerHTML = "<span>" + i(C.amber) + (PR ? "mid (the bot's 1 s samples, mean per bar)" : "mid") +
       "</span><span>" + i(C.faint) + "bid, ask</span>" +
       (bandOn && boll ? '<span><i class="dash" style="border-color:' + C.blue + '"></i>Bollinger band (mean, ±σ' +
@@ -619,7 +653,10 @@
         '<span><i class="dash" style="border-color:' + C.red + '"></i>our ask</span>' : "") +
       (premMarks.length ? '<span class="faint">▲▼ our fills, ' + (PR
         ? "the bot's premium then plus the fill's distance from the mid"
-        : "priced against the " + (bandOn ? "bot's " : "") + "fair value 1 s later") + "</span>" : "") +
+        : own.some((o) => o.prem != null)
+          ? "priced against the bot's fair value at the fill (older fills: the nearest one on file)"
+          : "priced against the " + (bandOn ? "bot's " : "") + "fair value 1 s later") +
+        "; the tooltip: vs the " + V + " mid 1 s later</span>" : "") +
       '<span class="faint">1 bp ≈ ' + money(perBp) + " " + q + " at " + num(plast ? plast.f : null, pd) + "</span>";
     const side = (k) => PR
       ? rows.map((r) => { const p = premAt(r.t); return [r.t, p == null ? null : p + (r[k] / r.m - 1) * 1e4]; })
@@ -671,7 +708,7 @@
         '<span class="k">' + (many ? "VWAP" : "price") + "</span>" + num(x.px, pd) + " " + q + "<br>" +
         '<span class="k">size</span>' + num(x.sz, szd) + " " + unit + "<br>" +
         '<span class="k">fee</span>' + (x.fee == null ? "—" : num(x.fee, 3) + " USD") + "<br>" +
-        '<span class="k">vs fair +1s</span>' + (mo == null ? "—" : '<span style="color:' + (mo >= 0 ? C.green : C.red) + '">' +
+        '<span class="k">vs ' + (x.refKind || "mid +1s") + "</span>" + (mo == null ? "—" : '<span style="color:' + (mo >= 0 ? C.green : C.red) + '">' +
           (mo >= 0 ? "+" : "−") + Math.abs(mo).toFixed(2) + " bps</span> (in our favour when +)");
     } else
     t.innerHTML = '<b style="color:' + (buy ? C.green : C.red) + '">' + (buy ? "buy taker" : "sell taker") +
@@ -690,11 +727,12 @@
   async function poll(now) {
     clearTimeout(timer);
     timer = setTimeout(poll, cur.window > FINE_S ? 5000 : 1000);
-    if (!active() || busy) return;
+    if (!active()) { spin("feed", false); return; }
+    if (busy) return;
     build();
     const b = box(), want = { key: b.dataset.key || "", ws: b.dataset.ws || "", window: String(cur.window), tf: String(tfOf()) };
     if (!want.key) return;
-    if (now) { doc = null; view = null; draw(); }
+    if (now) { doc = null; view = null; spin("feed", true); draw(); }
     busy = true;
     try {
       const r = await fetch("api/feed?" + new URLSearchParams(want), { cache: "no-store" });
@@ -707,14 +745,21 @@
     } finally {
       busy = false;
     }
+    if ((box().dataset.key || "") === want.key) spin("feed", false);
     draw();
   }
   // a strategy change: forget the last one's data at once (a write of the
   // same key is not one)
+  // ... and these charts switched on (the chart's -feed class: a strategy
+  // without them left for one with them): at once, not at the next poll
   new MutationObserver((recs) => {
-    if (!recs.some((r) => r.oldValue !== r.target.getAttribute("data-key"))) return;
+    const key = recs.some((r) => r.attributeName === "data-key"
+      && r.oldValue !== r.target.getAttribute("data-key"));
+    const on = recs.some((r) => r.attributeName === "class" && r.target.id === "ch"
+      && !/(^|\s)-feed(\s|$)/.test(r.oldValue || "") && r.target.classList.contains("-feed"));
+    if (!key && !on) return;
     doc = null; poll(true);
   }).observe(document.documentElement,
-             { subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ["data-key"] });
+             { subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ["data-key", "class"] });
   poll();
 })();

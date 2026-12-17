@@ -26,9 +26,13 @@ factor and an IP allowlist, each switched on at deployment (``atjte panel
   ``ATJTE_PANEL_PIN`` — the environment (a deployment's env file), else the
   workspace's ``env/.env``. At least :data:`PIN_MIN` digits. It is kept in
   memory only as a scrypt hash, and taken out of the environment once read,
-  so the bots the panel starts do not inherit it. :data:`MAX_FAILURES` wrong
-  PINs lock the PIN page for everyone for :data:`PIN_LOCK_S`, each one
-  logged with its address. A new PIN (and a restart) ends every PIN session.
+  so the bots the panel starts do not inherit it. Each wrong PIN is logged
+  with its address; :data:`MAX_FAILURES` in a row LOCK the panel for
+  everyone, its open PIN sessions too, with no time limit, kept on disk
+  (``auth/pin_lock.json``: a restart does not lift it). Only a new value of
+  ``ATJTE_PANEL_PIN_UNLOCK`` (the deployment's env file) and a restart lift
+  it: the lock remembers the value it was set under (2026-12-17; it was
+  15 min, in memory). A new PIN (and a restart) ends every PIN session.
   With ``--google-login`` too, both are asked for.
 - **IP allowlist** (``--allow-ip``, addresses or networks, repeatable): any
   other address is refused before anything else, the sign-in pages included.
@@ -84,8 +88,9 @@ SECRET_ENV = "ATJTE_PANEL_GOOGLE_CLIENT_SECRET"
 #: the PIN's variable (the environment, else the workspace's env/.env)
 PIN_ENV = "ATJTE_PANEL_PIN"
 PIN_MIN = 6
-#: the PIN page's lock after MAX_FAILURES wrong PINs (for every address)
-PIN_LOCK_S = 900
+#: a new value lifts the PIN lock (MAX_FAILURES wrong PINs in a row), at the
+#: panel's next start; the same value as when it locked does not
+PIN_UNLOCK_ENV = "ATJTE_PANEL_PIN_UNLOCK"
 #: cookie names
 C_FLOW, C_PENDING, C_SESSION = "atjte_flow", "atjte_pending", "atjte_session"
 C_PIN = "atjte_pin"
@@ -111,6 +116,8 @@ class Config:
     session_h: float = SESSION_H
     #: the PIN (--pin): hashed by the Gate, never shown
     pin: str = field(default="", repr=False)
+    #: ATJTE_PANEL_PIN_UNLOCK now: a value other than the lock's lifts it
+    pin_unlock: str = field(default="", repr=False)
 
     @property
     def any(self) -> bool:
@@ -130,15 +137,15 @@ def load_client(path: Optional[Path]) -> tuple[str, str]:
     return os.environ.get(ID_ENV, ""), os.environ.get(SECRET_ENV, "")
 
 
-def load_pin(env_file: Optional[Path] = None) -> str:
-    """``ATJTE_PANEL_PIN``: the environment's, else *env_file*'s (only that
-    line is read). Taken out of the environment: the processes the panel
-    starts do not inherit it."""
-    raw = os.environ.pop(PIN_ENV, None)
+def load_pin(env_file: Optional[Path] = None, name: str = PIN_ENV) -> str:
+    """``ATJTE_PANEL_PIN`` (or *name*): the environment's, else *env_file*'s
+    (only that line is read). Taken out of the environment: the processes
+    the panel starts do not inherit it."""
+    raw = os.environ.pop(name, None)
     if raw is None and env_file is not None:
         try:
             from atjte.credentials import parse_env_text
-            raw = parse_env_text(Path(env_file).read_text(encoding="utf-8")).get(PIN_ENV)
+            raw = parse_env_text(Path(env_file).read_text(encoding="utf-8")).get(name)
         except OSError:
             raw = None
     return (raw or "").strip()
@@ -177,12 +184,14 @@ def make_config(*, google: bool = False, emails: Iterable[str] = (), totp: bool 
             raise AuthConfigError(f"--allow-ip {raw!r}: {e}") from e
     if not 0 < session_h <= 24 * 30:
         raise AuthConfigError("--session-hours: between 0 and 720")
-    pin_s = ""
+    pin_s = unlock = ""
     if pin:
         pin_s = (pin_value if pin_value is not None else load_pin(env_file)).strip()
         check_pin(pin_s)
+        unlock = load_pin(env_file, PIN_UNLOCK_ENV)
     return Config(google=google, client_id=cid, client_secret=secret, emails=emails,
-                  totp=totp, networks=tuple(nets), session_h=float(session_h), pin=pin_s)
+                  totp=totp, networks=tuple(nets), session_h=float(session_h), pin=pin_s,
+                  pin_unlock=unlock)
 
 
 # ── TOTP (RFC 6238 over RFC 4226) ────────────────────────────────────────────
@@ -237,6 +246,25 @@ class Store:
         self.dir = Path(root) / AUTH_DIR
         self.users_file = self.dir / "users.json"
         self.key_file = self.dir / "secret.key"
+        self.pin_lock_file = self.dir / "pin_lock.json"
+
+    def pin_lock(self) -> dict:
+        """``{"failures": n, "locked": bool, "unlock": <hash>, "t": ts}``;
+        {} = none kept."""
+        try:
+            d = json.loads(self.pin_lock_file.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_pin_lock(self, d: dict) -> None:
+        if d.get("failures") or d.get("locked"):
+            self._write(self.pin_lock_file, json.dumps(d))
+        else:
+            try:
+                self.pin_lock_file.unlink()
+            except OSError:
+                pass
 
     def _write(self, path: Path, text: str) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -370,8 +398,9 @@ class Gate:
     failures: dict = field(default_factory=dict)
     #: address -> the secret being set up (before its first valid code)
     enrolling: dict = field(default_factory=dict)
-    #: the PIN page's wrong tries: (count, locked until) — for every address
-    pin_failures: tuple = (0, 0.0)
+    #: the PIN page's wrong tries in a row, and the lock (for every address)
+    pin_failures: int = 0
+    pin_locked: bool = False
 
     def __post_init__(self) -> None:
         self.key = self.store.key() if (self.cfg.google or self.cfg.pin) else b""
@@ -381,6 +410,21 @@ class Gate:
             #: in each PIN session: a new PIN ends them all
             self.pin_v = hmac.new(self.key, b"pin-v:" + self._pin_hash,
                                   hashlib.sha256).hexdigest()[:24]
+            st = self.store.pin_lock()
+            self.pin_failures = int(st.get("failures") or 0)
+            self.pin_locked = bool(st.get("locked"))
+            if self.pin_locked and self._unlock_tag() != st.get("unlock"):
+                self.pin_locked, self.pin_failures = False, 0
+                self.store.save_pin_lock({})
+                self.log(f"PIN lock lifted: {PIN_UNLOCK_ENV} changed")
+            elif self.pin_locked:
+                self.log(f"PIN LOCKED ({MAX_FAILURES} wrong PINs): set a new "
+                         f"{PIN_UNLOCK_ENV} and restart the panel to lift it")
+
+    def _unlock_tag(self) -> str:
+        """ATJTE_PANEL_PIN_UNLOCK's value, as kept in the lock file (a hash)."""
+        return hmac.new(self.key, b"pin-unlock:" + self.cfg.pin_unlock.encode(),
+                        hashlib.sha256).hexdigest()[:24]
 
     def _hash_pin(self, pin: str) -> bytes:
         salt = hmac.new(self.key, b"atjte-panel-pin-salt", hashlib.sha256).digest()[:16]
@@ -391,6 +435,8 @@ class Gate:
                                                             self._pin_hash)
 
     def pin_session(self, request: web.Request) -> Optional[dict]:
+        if self.pin_locked:                      # locked: no session holds
+            return None
         s = unsign(self.key, "pin", request.cookies.get(C_PIN), self.clock())
         if s is None or not hmac.compare_digest(str(s.get("pv") or ""), self.pin_v):
             return None
@@ -686,23 +732,25 @@ class Gate:
                                         f"too many wrong codes: locked for {LOCK_S} s")
 
     # ── the PIN ─────────────────────────────────────────────────────────────
-    def _pin_locked(self) -> float:
-        n, until = self.pin_failures
-        return max(0.0, until - self.clock())
+    LOCKED_TEXT = "locked after too many wrong PINs: the administrator must unlock it"
 
     async def pin_page(self, request: web.Request, error: str = "", status: int = 200):
         self._guard(request)
         nxt = _safe_next(request.query.get("next"))
         if not error and self.pin_session(request) is not None:
             return _go(f"{self.base_url(request)}{nxt}")
-        wait = self._pin_locked()
-        if wait and not error:
-            error = f"too many wrong PINs: try again in {_wait_text(wait)}"
+        if self.pin_locked and not error:
+            error = self.LOCKED_TEXT
         err = f'<p class="err">{html.escape(error)}</p>' if error else ""
-        form = (f'<form method="post" action="{self.base_url(request)}/auth/pin?'
+        form = (f'<form method="post" data-bwignore="true" autocomplete="off" '
+                f'action="{self.base_url(request)}/auth/pin?'
                 f'{urlencode({"next": nxt})}">'
+                # no password manager's menu on it: Bitwarden (data-bwignore),
+                # 1Password, LastPass (2026-12-17: Bitwarden's unlock prompt)
                 f'<input name="pin" type="password" inputmode="numeric" '
-                f'autocomplete="current-password" autofocus required placeholder="PIN">'
+                f'autocomplete="off" data-bwignore="true" data-1p-ignore="true" '
+                f'data-lpignore="true" data-form-type="other" '
+                f'autofocus required placeholder="PIN">'
                 f'<button class="btn">Unlock</button></form>')
         resp = _page("Strategy Panel PIN", f'{err}{form}<p class="dim">The session lasts '
                                            f'{self.cfg.session_h:g} hours.</p>')
@@ -712,23 +760,24 @@ class Gate:
     async def pin_post(self, request: web.Request):
         self._guard(request)
         who = self.client_ip(request) or "no address"
-        wait = self._pin_locked()
-        if wait:
+        if self.pin_locked:
             self.log(f"PIN refused (locked): {who}")
-            return await self.pin_page(request, f"too many wrong PINs: try again in "
-                                                f"{_wait_text(wait)}", 429)
+            return await self.pin_page(request, self.LOCKED_TEXT, 429)
         pin = str((await request.post()).get("pin") or "")
         if not self.pin_ok(pin):
-            n = self.pin_failures[0] + 1
-            until = self.clock() + PIN_LOCK_S if n >= MAX_FAILURES else 0.0
-            self.pin_failures = (0 if until else n, until)
+            n = self.pin_failures = self.pin_failures + 1
+            self.pin_locked = n >= MAX_FAILURES
+            self.store.save_pin_lock({"failures": n, "locked": self.pin_locked,
+                                      "unlock": self._unlock_tag(), "t": self.clock()})
             self.log(f"wrong PIN from {who} ({n} of {MAX_FAILURES})"
-                     + (f" — PIN page locked for {PIN_LOCK_S // 60} min" if until else ""))
+                     + (f" — PIN LOCKED: set a new {PIN_UNLOCK_ENV} and restart the panel"
+                        if self.pin_locked else ""))
             await asyncio.sleep(SLOW_S)
-            return await self.pin_page(request, "wrong PIN" if not until else
-                                       f"too many wrong PINs: locked for "
-                                       f"{PIN_LOCK_S // 60} min", 403)
-        self.pin_failures = (0, 0.0)
+            return await self.pin_page(request, self.LOCKED_TEXT if self.pin_locked
+                                       else "wrong PIN", 403)
+        if self.pin_failures:
+            self.pin_failures = 0
+            self.store.save_pin_lock({})
         now = self.clock()
         ttl = self.cfg.session_h * 3600.0
         resp = _go(f"{self.base_url(request)}{_safe_next(request.query.get('next'))}")
@@ -787,4 +836,8 @@ input {{ background:#262626; color:#e6e6e6; border:1px solid #444; padding:8px;
     return web.Response(text=doc, content_type="text/html",
                         headers={"Cache-Control": "no-store",
                                  "X-Frame-Options": "DENY",
-                                 "Referrer-Policy": "no-referrer"})
+                                 # not no-referrer: under it Chrome posts a form with
+                                 # "Origin: null", which the tailnet check refuses
+                                 # (2026-12-17: no PIN could be sent over Tailscale);
+                                 # same-origin still sends nothing to other sites
+                                 "Referrer-Policy": "same-origin"})

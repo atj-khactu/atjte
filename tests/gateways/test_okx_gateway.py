@@ -178,6 +178,51 @@ class OkxRegionTest(unittest.TestCase):
         self.assertEqual(f._new_exchange(PUBLIC).urls["api"]["ws"],
                          "wss://wsus.okx.com:443/ws/v5")
 
+    def test_the_feeds_load_markets_without_the_private_currency_list(self):
+        """An EEA account on www.okx.com is refused GET /api/v5/asset/currencies
+        (50067), which CCXT calls first in load_markets when keys are set:
+        the feed's client never asks for it (2026-12-16)."""
+        import asyncio
+        from atjte.engines.arb import venue_feed as VF
+        x = VF._ws_class("okx", lambda *a: None)(
+            {"apiKey": "k", "secret": "s", "password": "p", "hostname": "www.okx.com"}, PRIVATE)
+        self.assertIs(x.has["fetchCurrencies"], False)
+        calls = []
+
+        async def no_currencies(*a, **k):
+            calls.append("currencies")
+            raise AssertionError("the private currency list was asked for")
+
+        async def markets(*a, **k):
+            return []
+        x.fetch_currencies, x.fetch_markets = no_currencies, markets
+
+        async def run():
+            try:
+                await x.load_markets()
+            finally:
+                await x.close()
+        asyncio.run(run())
+        self.assertEqual(calls, [])
+
+    def test_an_okx_amend_carries_no_post_only_flag(self):
+        """OKX refuses ``amend-order`` with postOnly (60012 "Illegal
+        request"); its post-only order stays post-only through an amend.
+        Kraken's amend still carries it (2026-12-16)."""
+        from atjte.engines.arb.venue_feed import VenueFeed
+        sent = []
+
+        class Ex:
+            def edit_order_ws(self, *a):
+                sent.append(a[-1])
+                return {"id": a[0]}
+
+        for venue, want in (("okx", {}), ("kraken", {"postOnly": True})):
+            f = VenueFeed(venue, "XAU/USD:USD-310502", "k", "s", password="p")
+            with mock.patch.object(f, "_run_private", lambda fn, *a, **k: fn(Ex())):
+                f.amend_order("1", "sell", 3644.8, amount=100, post_only=True)
+            self.assertEqual(sent[-1], want, venue)
+
     def test_a_refusal_at_start_says_what_to_change(self):
         from atjte.gateways.ccxt.daemon import key_hint
         self.assertIn("region", key_hint("okx", 'okx {"msg":"API key doesn\'t exist",'

@@ -856,6 +856,146 @@ class _Clock:
         return self.t
 
 
+class StreamDownTest(unittest.TestCase):
+    """2026-12-17: the gateway refused USDC/EUR's exit ten times in 0.2 s
+    (its OKX public stream down) and the bot stopped. Such a refusal is no
+    order error: nothing new is sent for STREAM_DOWN_PAUSE_S."""
+
+    MSG = "public market-data stream down (public websocket not connected)"
+
+    def test_the_refusals_pause_and_never_stop_the_bot(self):
+        bot = Maker()
+        with mock.patch.object(se, "MAX_ORDER_ERRORS_IN_A_ROW", 3):
+            for _ in range(10):
+                bot.order_error(f"place boll-exit-L1: {self.MSG}")
+        self.assertIsNone(getattr(bot, "error_stop", None))
+        self.assertEqual(getattr(bot, "errors_in_a_row", 0), 0)
+        self.assertGreater(bot._stream_pause_until, time.time())
+        self.assertIn("stream is down", bot._gate())
+        self.assertFalse(bot._op_ok())
+
+    def test_what_is_a_stream_down_refusal(self):
+        self.assertTrue(se.stream_down(self.MSG))
+        self.assertTrue(se.stream_down("private stream of account main down (no fills)"))
+        self.assertFalse(se.stream_down("InvalidOrder: post only would cross"))
+
+    def test_other_errors_still_count(self):
+        bot = Maker()
+        with mock.patch.object(se, "MAX_ORDER_ERRORS_IN_A_ROW", 3):
+            for _ in range(3):
+                bot.order_error("InvalidOrder: something else")
+        self.assertTrue(bot.error_stop)
+
+
+class CatchUpTest(unittest.TestCase):
+    """2026-12-17: a fill the last run never booked (it filled during the
+    shutdown) is recorded from the venue's history at the next start."""
+
+    def test_a_fill_missed_before_this_run_is_recorded_once(self):
+        bot = Maker()
+        bot.start_ts = 1_800_000_100.0
+        booked = []
+        bot.reporter = mock.Mock(record_fill=lambda rec: booked.append(rec) or True)
+        asked = {}
+
+        class X:
+            def fetch_my_trades(self, symbol, since=None):
+                asked["since"] = since
+                return [
+                    {"id": "known", "timestamp": 1_800_000_000_000, "side": "buy",
+                     "amount": 0.01, "price": 100.0},
+                    {"id": "missed", "timestamp": 1_800_000_050_000, "side": "sell",
+                     "amount": 0.01, "price": 101.0, "order": "o7", "takerOrMaker": "maker",
+                     "fee": {"cost": 0.002, "currency": "USDC"}},
+                    {"id": "this-run", "timestamp": 1_800_000_200_000, "side": "buy",
+                     "amount": 0.01, "price": 102.0}]
+
+        on_file = [{"ts": 1_800_000_000.0, "symbol": se.SYMBOL_VENUE, "id": "known"}]
+        rep = mock.Mock(fills=lambda: on_file)
+        with mock.patch.object(se._reporting, "Report", return_value=rep) as R:
+            bot._fetch_missed(X())
+        R.assert_called_once_with(se.STRATEGY_DIR)      # it adds report/ itself
+        self.assertEqual(asked["since"], int((1_800_000_000.0 - se.CATCH_UP_BACK_S) * 1000))
+        # the reporter skips the one on file; this run's own come by the feed
+        self.assertEqual([r["id"] for r in booked], ["known", "missed"])
+        miss = booked[1]
+        self.assertEqual((miss["side"], miss["price"], miss["fee_usd"], miss["source"]),
+                         ("sell", 101.0, 0.002, "catch-up"))
+
+    def test_asked_once_and_only_live(self):
+        bot = Maker()
+        bot.reporter = mock.Mock()
+        bot.venue = mock.Mock(exchange=object())
+        bot.start_ts = 0.0
+        with mock.patch.object(se, "LIVE_TRADING", False):
+            bot._catch_up(1e9)
+            self.assertFalse(bot.__dict__.get("_caught_up"))
+        with mock.patch.object(se, "LIVE_TRADING", True):
+            bot._catch_up(1e9)
+            self.assertTrue(bot._caught_up)
+
+
+class FillFairTest(unittest.TestCase):
+    """2026-12-17: a fill booked live carries the strategy's fair value of
+    that moment (the panel's markers); a late one does not."""
+
+    def _book(self, bot, ts):
+        bot.reporter = mock.Mock()
+        bot._book(side="buy", units=0.01, price=100.0, fee=0.0, trade_id=f"t{ts}",
+                  order_id="o", ts=ts, key="", purpose="", taker_or_maker="maker", source="ws")
+        return bot.reporter.record_fill.call_args[0][0]
+
+    def test_a_live_fill_carries_the_fair_value(self):
+        bot = Maker()
+        bot.fill_fair = lambda: 100.25
+        self.assertEqual(self._book(bot, time.time())["fair"], 100.25)
+
+    def test_a_late_or_fairless_fill_carries_none(self):
+        bot = Maker()
+        bot.fill_fair = lambda: 100.25
+        self.assertNotIn("fair", self._book(bot, time.time() - 60))
+        bot2 = Maker()
+        self.assertNotIn("fair", self._book(bot2, time.time()))
+
+
+class FundingReadTest(unittest.TestCase):
+    """2026-12-17: the venue's funding payments of the market, booked once
+    each in the report (the panel's positions show them)."""
+
+    def test_payments_are_booked_with_their_ids_from_the_last_one_on_file(self):
+        bot = Maker()
+        booked = []
+        bot.reporter = mock.Mock(record_funding=lambda rec: booked.append(rec) or True)
+        asked = {}
+
+        class X:
+            def fetch_funding_history(self, symbol, since=None):
+                asked["since"] = since
+                z = "0x" + "0" * 64
+                return [{"timestamp": 1_800_000_000_000, "amount": 0.12, "id": z},
+                        {"timestamp": 1_800_003_600_000, "amount": -0.05, "id": z},
+                        {"timestamp": None, "amount": 1.0}]
+
+        rep = mock.Mock(funding=lambda: [{"ts": 1_799_990_000.0}], fills=lambda: [])
+        with mock.patch.object(se._reporting, "Report", return_value=rep) as R:
+            bot._fetch_funding(X(), 1_800_010_000.0)
+        R.assert_called_once_with(se.STRATEGY_DIR)      # it adds report/ itself
+        self.assertEqual(asked["since"], int((1_799_990_000.0 - se.FUNDING_OVERLAP_S) * 1000))
+        # by market and time: Hyperliquid's ids are all the same zero hash
+        self.assertEqual([(r["usd"], r["id"]) for r in booked],
+                         [(0.12, f"funding:{se.SYMBOL_VENUE}:1800000000000"),
+                          (-0.05, f"funding:{se.SYMBOL_VENUE}:1800003600000")])
+        self.assertFalse(bot._funding_busy)
+
+    def test_a_venue_without_the_history_is_asked_once(self):
+        bot = Maker()
+        bot.reporter = mock.Mock()
+        bot.venue = mock.Mock(exchange=object())                    # no fetch_funding_history
+        with mock.patch.object(se, "LIVE_TRADING", True):
+            bot._read_funding(1e9)
+            self.assertTrue(bot._funding_off)
+
+
 class AccountReadsTest(unittest.TestCase):
     """2026-12-13: the position and open-orders reads moved off the quoting
     loop (an amend waited behind a REST read)."""
@@ -931,10 +1071,30 @@ class BackgroundReadLoopTests(unittest.TestCase):
                                          clock=self.clk)
 
     def test_the_loop_takes_the_threads_position(self):
+        """A read that differs is taken once a second read agrees."""
         self.bot.venue.position_units = 0.3
         self.bot.reads.read_once()
         self.bot._loop_once()
+        self.assertEqual(self.bot.pos_units, 0.0)          # one read: not yet
+        self.clk.t += 15.0
+        self.bot.reads.read_once()
+        self.bot._loop_once()
         self.assertEqual(self.bot.pos_units, 0.3)
+
+    def test_a_read_ahead_of_its_fill_is_not_counted_twice(self):
+        """2026-12-16, SP500: long 0.005, the exit sell fills; the read (0)
+        comes before the fill. The read waits, the fill books the 0, the
+        next read agrees: flat, not short 0.005."""
+        self.bot.pos_units = 0.005
+        self.bot.venue.position_units = 0.0
+        self.bot.reads.read_once()
+        self.bot._loop_once()
+        self.assertEqual(self.bot.pos_units, 0.005)        # not taken yet
+        self.bot.pos_units -= 0.005                         # the sell's fill arrives
+        self.clk.t += 15.0
+        self.bot.reads.read_once()
+        self.bot._loop_once()
+        self.assertAlmostEqual(self.bot.pos_units, 0.0)
 
     def test_a_position_read_sent_before_a_booked_fill_is_dropped(self):
         self.bot.venue.position_units = 0.3

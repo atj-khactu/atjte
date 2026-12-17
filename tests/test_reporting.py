@@ -840,3 +840,37 @@ class VenueSwapTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarkAfterFillTests(unittest.TestCase):
+    """Each live fill is stamped with the venue mid MARK_AFTER_S later."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_the_mid_a_second_after_is_recorded_and_read_back(self):
+        import time
+        rep = R.Reporter(self.tmp, {"strategy": "mm"})
+        t0 = time.time()
+        rep.mark(t0, 100.0, None)
+        self.assertTrue(rep.record_fill(R.fill_record(
+            "hyperliquid", trade_id="f1", ts=t0, side="buy", amount=1.0, price=99.9)))
+        rep.mark(t0 + 0.5, 100.1, None)            # too soon: nothing yet
+        self.assertEqual(R.Report(self.tmp).fills()[0].get("mark_venue_1s"), None)
+        rep.mark(t0 + 1.2, 100.4, None)            # the first mark past 1 s
+        rep.mark(t0 + 2.0, 101.0, None)            # written once only
+        f = R.Report(self.tmp).fills()[0]
+        self.assertEqual(f["mark_venue"], 100.0)
+        self.assertEqual(f["mark_venue_1s"], 100.4)
+        self.assertAlmostEqual(f["mark_venue_1s_t"], t0 + 1.2, places=2)
+
+    def test_an_old_fill_gets_no_late_mark(self):
+        import time
+        rep = R.Reporter(self.tmp, {"strategy": "mm"})
+        t0 = time.time() - 60.0                     # recovered later: no marks
+        rep.mark(time.time(), 100.0, None)
+        rep.record_fill(R.fill_record("hyperliquid", trade_id="f2", ts=t0, side="sell",
+                                      amount=1.0, price=100.2))
+        rep.mark(time.time() + 1.5, 100.3, None)
+        self.assertNotIn("mark_venue_1s", R.Report(self.tmp).fills()[0])

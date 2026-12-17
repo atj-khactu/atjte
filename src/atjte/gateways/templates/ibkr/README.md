@@ -30,6 +30,33 @@ there is no venue-side cancel-all — the gateway's per-bot reaper is the
 only dead man's switch, so if the GATEWAY dies its orders stay resting in
 TWS until you cancel them there.
 
+## IB Gateway on a Linux server, from the Strategy Panel
+
+On a Linux server the panel runs as root (a deployment), the Gateways page
+lists an **IB Gateway** row that installs and runs IB Gateway for you:
+
+1. Highlight **IB Gateway**, choose **Paper** or **Live**, press **Install**.
+   It installs Ubuntu's `xvfb`, `x11vnc` and `novnc` packages, IBKR's stable
+   IB Gateway (about 300 MB, with its own Java) and IBC
+   (github.com/IbcAlpha/IBC), all in `/opt/atjte-ibgw`, and the
+   `atjte-ibgw` systemd service, started at boot. Allow 0.5-1 GB of memory.
+2. **Log in on its screen**, drawn in the Detail pane of the browser version
+   of the panel: click into it and type.
+   Approve IBKR's two-factor prompt on your phone. Nothing on the server
+   holds your login.
+3. Point this gateway at it: `"port": 4002` (paper) or `4001` (live) in
+   `gateway.json`, `"host": "127.0.0.1"`.
+
+The screen reaches the browser over the panel's own websocket, behind its
+sign-in; the VNC server listens on the server's loopback only, and IB
+Gateway's API accepts this machine only. IB Gateway restarts itself daily at
+17:15 New York time (CME's break) and stays logged in; IBKR asks for a full
+login (and the phone approval) about once a week. Start / Stop / Restart are
+on the same row; switching Paper / Live restarts it for a new login.
+
+From a shell instead: `sudo python -m atjte.panel.ibgw install --mode paper`,
+`python -m atjte.panel.ibgw status`, `systemctl status atjte-ibgw`.
+
 ## CME futures priced from Databento (optional)
 
 With a `quote_source` in `gateway.json`, every CME Group future the gateway

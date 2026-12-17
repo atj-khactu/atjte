@@ -374,8 +374,9 @@ class ReaderTests(unittest.TestCase):
         with mock.patch("atjte.reporting.Report") as R:
             R.return_value.fills.return_value = rows
             out = feed.fills_since(self.s, 50.0)
-        self.assertEqual(out, [[100500, "buy", 48065.3, 0.001, 0.072, "maker", None],
-                               [101000, "sell", 48094.0, 0.001, None, "", None]])
+        # [.., mid at the fill, mid 1 s later, the bot's fair value at the fill]
+        self.assertEqual(out, [[100500, "buy", 48065.3, 0.001, 0.072, "maker", None, None, None],
+                               [101000, "sell", 48094.0, 0.001, None, "", None, None, None]])
 
     def test_a_fills_fair_value_one_second_later_is_fixed(self):
         doc = {"t": [0, 400, 800, 1200, 1600], "fair": [10.0, 11.0, 12.0, 13.0, 14.0]}

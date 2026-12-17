@@ -158,14 +158,48 @@ def markers(fills: list[dict], step_s: int, since_ts: float) -> list[dict]:
     return out
 
 
+#: one Report a folder, kept: its fills are read again only when the file
+#: grows (a new Report each request re-read every fill: 2026-12-16, 5 reads
+#: of 55k lines a chart request on the USDC/EUR bot)
+_REPORTS: dict = {}
+
+
+def _report(folder) -> "reporting.Report":
+    key = str(folder)
+    rep = _REPORTS.get(key)
+    if rep is None:
+        rep = _REPORTS[key] = reporting.Report(Path(folder))
+    return rep
+
+
+#: folder -> (signature, rows): the realized PnL by day replays every fill,
+#: so it is kept until the trades file changes or the day turns
+_DAILY: dict = {}
+
+
+def _daily_rows(folder, today: str) -> list:
+    f = Path(folder) / reporting.TRADES_FILE
+    try:
+        st = f.stat()
+        sig = (st.st_size, st.st_mtime_ns, today)
+    except OSError:
+        sig = (None, None, today)
+    hit = _DAILY.get(str(folder))
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    rows = _report(folder).daily_pnl().get("days") or []
+    _DAILY[str(folder)] = (sig, rows)
+    return rows
+
+
 def daily(s: data.Strategy, since_ts: float) -> list[dict]:
     """``[{date, net, cum}]``: realized PnL by day (the workspace's day), the
     cumulative counted from the strategy's first day, shown from *since_ts*."""
+    from .. import clock
     try:
-        rows = reporting.Report(s.dir).daily_pnl().get("days") or []
+        rows = _daily_rows(s.dir, clock.day_key())
     except Exception:                                        # noqa: BLE001
         return []
-    from .. import clock
     first = clock.day_key(since_ts)
     out, cum = [], 0.0
     for r in sorted((r for r in rows if r.get("date")), key=lambda r: r["date"]):
@@ -241,9 +275,16 @@ def positions(s: data.Strategy) -> dict:
         bid, ask = _num(bid), _num(ask)
         mark = (bid + ask) / 2.0 if live and bid and ask else None
         try:
-            rep = reporting.Report(folder).position(mark)
+            report = _report(folder)
+            rep = report.position(mark)
+            # the venue's funding payments the bot booked (the engine's
+            # _read_funding): + received, - paid; and when the record begins
+            fund_rows = report.funding()
+            funding = sum(float(f.get("usd") or 0.0) for f in fund_rows) if fund_rows else None
+            fills = report.fills()
+            since = float(fills[0]["ts"]) if fills else None
         except Exception:                                    # noqa: BLE001
-            rep = {}
+            rep, funding, since = {}, None, None
         size = _num(hb_pos) if live and _num(hb_pos) is not None else _num(rep.get("pos"))
         size = size or 0.0
         rep_pos = _num(rep.get("pos")) or 0.0
@@ -258,12 +299,16 @@ def positions(s: data.Strategy) -> dict:
                      "size": size, "avg": avg, "mark": mark,
                      "value": size * mark if mark is not None else None, "upnl": upnl,
                      "realized": _num(rep.get("realized")), "fees": _num(rep.get("fees")),
+                     "funding": funding, "since": since,
                      "fills": int(rep.get("fills") or 0)})
     bases = {r["symbol"].split("/")[0] for r in rows if r["symbol"]}
     tot = {"net_size": sum(r["size"] for r in rows) if len(bases) == 1 else None,
            "value": None, "gross": None, "upnl": None,
            "realized": sum(r["realized"] or 0.0 for r in rows),
-           "fees": sum(r["fees"] or 0.0 for r in rows)}
+           "fees": sum(r["fees"] or 0.0 for r in rows),
+           "funding": (sum(r["funding"] or 0.0 for r in rows)
+                       if any(r["funding"] is not None for r in rows) else None),
+           "since": min((r["since"] for r in rows if r["since"]), default=None)}
     if all(r["value"] is not None for r in rows):
         tot["value"] = sum(r["value"] for r in rows)
         tot["gross"] = sum(abs(r["value"]) for r in rows)
@@ -472,7 +517,7 @@ def fills_today(s: data.Strategy, now: Optional[float] = None) -> dict:
     rows: list[dict] = []
     for leg, folder in folders:
         try:
-            fills = reporting.Report(folder).fills(since)
+            fills = _report(folder).fills(since)
         except Exception:                                    # noqa: BLE001
             continue
         for f in fills:
@@ -559,7 +604,7 @@ def vwaps(s: data.Strategy, now: Optional[float] = None) -> dict:
     engine's day) and every fill on file, each as a :func:`vwap_row`."""
     now = time.time() if now is None else now
     try:
-        every = reporting.Report(s.dir).fills()
+        every = _report(s.dir).fills()
     except Exception:                                        # noqa: BLE001
         every = []
     every = [f for f in every if not f.get("symbol") or f.get("symbol") == s.symbol]
@@ -676,7 +721,7 @@ def payload(ws, s: data.Strategy, timeframe: str, days: int) -> dict:
     bars = [{"time": int(r[0] // 1000), "open": r[1], "high": r[2], "low": r[3],
              "close": r[4]} for r in doc.get("bars") or [] if r[0] / 1000.0 >= since]
     try:
-        fills = reporting.Report(s.dir).fills(since)
+        fills = _report(s.dir).fills(since)
     except Exception:                                        # noqa: BLE001
         fills = []
     fills = [f for f in fills if not f.get("symbol") or f.get("symbol") == s.symbol]

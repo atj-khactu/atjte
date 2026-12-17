@@ -302,6 +302,15 @@
       "min": 0
     },
     {
+      "name": "KEEP_FREE_BASE_UNITS",
+      "label": "Keep free (base units)",
+      "type": "number",
+      "default": 0.0,
+      "category": "Order specifications",
+      "help": "No sell dips into this much of the base coin: it stays available on the account (for example as margin for another bot).",
+      "min": 0
+    },
+    {
       "name": "SPOT_FUNDS_SAFETY",
       "label": "Funds safety factor",
       "type": "number",
@@ -399,6 +408,14 @@
       "default": false,
       "category": "Sessions",
       "help": "On: while CME cannot be used (the daily break, the weekend, CME stale, the reopen blackout) quote off the ATJ Feed's own mid. Off: no quotes then."
+    },
+    {
+      "name": "FEED_BACKUP_ONLY_CLOSED",
+      "label": "Backup only when closed",
+      "type": "boolean",
+      "default": false,
+      "category": "Sessions",
+      "help": "On: the ATJ Feed backup quotes only outside the sessions (the daily break, the weekend). CME stale, the offset measuring or the reopen blackout inside a session: no quotes."
     },
     {
       "name": "FEED_BACKUP_ORDER_SIZE_UNITS",

@@ -357,7 +357,8 @@ class FeedReader:
         # [t, side, px, size, fee, liq, fair 1 s later, premium over the bot's
         # fair value at the fill (bps, a band bot: its own 1 s sample of that
         # second plus the fill's distance from the mid it was booked against)]
-        out["fills"] = [f[:6] + [fair_at(doc, f[0] + 1000), self.fill_premium(s, f)]
+        out["fills"] = [f[:6] + [fair_at(doc, f[0] + 1000), self.fill_premium(s, f[:8]),
+                                 f[7], f[6]]
                         for f in out["fills"]]
         if tf_s > 0 and doc.get("t"):                       # the timeframe's bars
             keep = _bars(doc["t"], tf_s * 1000)
@@ -406,7 +407,11 @@ class FeedReader:
                     "trades": [], "quote": s.symbol.split("/")[-1].split(":")[0]
                     if "/" in s.symbol else None, "n_used": None})
         doc = {"t": out["t"], "fair": out["fair"]}
-        out["fills"] = [f[:6] + [fair_at(doc, f[0] + 1000), None]
+        # the bot's fair value at the fill, where it booked one (bps over it:
+        # the chart's frame); else the page estimates from its samples
+        out["fills"] = [f[:6] + [fair_at(doc, f[0] + 1000),
+                                 (f[2] / f[8] - 1.0) * 1e4 if len(f) > 8 and f[8] else None,
+                                 f[7], f[6]]
                         for f in fills_since(s, now - window_s)]
         out["premium"] = None
         return out
@@ -635,7 +640,8 @@ def fair_at(doc: dict, t_ms: int) -> Optional[float]:
 
 def fills_since(s: data.Strategy, since_ts: float) -> list:
     """The strategy's own fills on its market since *since_ts*:
-    ``[t_ms, side, price, amount, fee_usd, maker|taker]`` each."""
+    ``[t_ms, side, price, amount, fee_usd, maker|taker, venue mid at the fill,
+    venue mid 1 s later]`` each (either mid None where not recorded)."""
     from .. import reporting
     try:
         rows = reporting.Report(s.dir).fills(since_ts)
@@ -650,7 +656,8 @@ def fills_since(s: data.Strategy, since_ts: float) -> list:
         if f.get("symbol") and f.get("symbol") != s.symbol:
             continue
         out.append([int(ts * 1000), side, px, abs(amt), bars._num(f.get("fee_usd")),
-                    str(f.get("taker_or_maker") or ""), bars._num(f.get("mark_venue"))])
+                    str(f.get("taker_or_maker") or ""), bars._num(f.get("mark_venue")),
+                    bars._num(f.get("mark_venue_1s")), bars._num(f.get("fair"))])
     return out
 
 

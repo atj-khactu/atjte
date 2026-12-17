@@ -301,7 +301,9 @@ def status(s: Strategy) -> dict:
             "live": bool(hb.get("live_trading")) if running else s.live_setting,
             "position": _num(hb.get("pos_units")),
             "day_pnl": _num(risk.get("pnl")), "day": risk.get("day"),
-            **period_pnl(s),
+            # no month / year to date here: period_pnl replays every fill of
+            # the strategy, and status() runs for every bot every refresh
+            # (2026-12-16: 77% of a 3.5 s refresh, which runs every 2 s)
             # the strategy's own warnings (its state()'s "warnings": a perp
             # near expiry, say): shown over every tab while it runs
             "warnings": [str(w) for w in ((hb.get("custom") or {}).get("warnings") or [])

@@ -2,7 +2,7 @@
   "format": "atjte-strategy-type",
   "version": 1,
   "name": "oracle_maker",
-  "label": "Oracle maker",
+  "label": "Market Maker (Futures reference)",
   "description": "A Single-Exchange market maker template for a perp (an OKX X-Perp or swap): a bid and an ask around a reference held to an oracle (an OKX index or the ATJ Feed) and moved by a CME future, centred on the perp's premium over it and skewed against the position. E.g. gold: XAU-USD_UM_XPERP, the XAU-USD index and GC; silver, the S&P, BTC or EUR by settings. Nothing rests while the future is closed. Or (QUOTE_MODE bollinger) a Bollinger band of the perp's spread over the reference: a maker order at the band when the book crosses it, out at the mean. No hedge leg.",
   "panel": {
     "even_charts": true,
@@ -60,6 +60,16 @@
       "default": "GCG7",
       "category": "Reference",
       "help": "The CME future that moves the reference: e.g. GCG7 (gold, Feb 2027), SIH7 (silver), ESH7 (S&P 500), MBTF7 (micro bitcoin), 6EH7 (euro). Roll it before it stops being the most active."
+    },
+    {
+      "name": "EXPIRY_CLOSE_ONLY_FRIDAY",
+      "label": "Close-only before expiry (Friday)",
+      "type": "number",
+      "default": 0,
+      "category": "Reference",
+      "help": "Exits only from the Monday (UTC) of the week before the future's expiry week, until the Future is rolled to a later contract. The future expires on this Friday of its month: 2 = CME Nikkei (NIY, NKD), 3 = CME S&P 500 / Nasdaq (ES, NQ). 0 = off.",
+      "min": 0,
+      "max": 4
     },
     {
       "name": "REF_INVERT",
@@ -251,6 +261,15 @@
         ]
       },
       "help": "bollinger only: each level's lot exits this many sigma back from where it entered (levels 1 and 2 with 2: the first exits at +1 sigma, the second at the mean). 0 = every lot at the mean."
+    },
+    {
+      "name": "BB_ALWAYS_QUOTE",
+      "label": "Always quote the band",
+      "type": "boolean",
+      "default": false,
+      "category": "Signal Settings",
+      "when": {"QUOTE_MODE": ["bollinger"]},
+      "help": "bollinger only: on, the entries rest at the band all the time (a maker bid at the lower band, an ask at the upper, held at the touch). Off: an entry only once the book has crossed its level."
     },
     {
       "name": "BB_ZERO_RULE",

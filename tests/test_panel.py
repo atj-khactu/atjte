@@ -24,7 +24,7 @@ from atjte import custom_types as ct
 from atjte import workspace
 from atjte import reporting
 from atjte.literals import read_literals
-from atjte.panel import bars, data, edit, import_screen, importer, prefs
+from atjte.panel import bars, data, edit, feed, import_screen, importer, prefs
 from atjte.panel import app as app_mod
 
 SAMPLES = Path(ct.__file__).resolve().parent / "samples" / "strategy_types"
@@ -1248,6 +1248,27 @@ class GatewayIdentityTests(PanelBase):
                          [("hyperliquid", "hl_a")])
 
 
+
+class IbGatewayWordTests(unittest.TestCase):
+    """The Gateways page's IB Gateway row: its state in a word (2026-12-17)."""
+
+    def test_words(self):
+        base = {"supported": True, "installed": True, "installing": False, "service": "active",
+                "api_up": False, "screen_up": True, "mode": "paper", "api_port": 4002}
+        word = lambda **kw: app_mod.ibgw_word({**base, **kw})[0]          # noqa: E731
+        self.assertEqual(word(api_up=True), "● logged in")
+        self.assertEqual(word(), "○ waiting for login")
+        self.assertEqual(word(screen_up=False), "○ starting")
+        self.assertEqual(word(service="inactive"), "○ stopped")
+        self.assertEqual(word(service="failed"), "✕ failed")
+        self.assertEqual(word(installed=False), "not installed")
+        self.assertEqual(word(installed=False, error="x"), "install failed")
+        self.assertEqual(word(installing=True), "installing…")
+        self.assertEqual(word(supported=False, installed=False), "not available here")
+        info = app_mod.ibgw_info({**base, "version": "10.37.1l", "ibc": "3.23.0"}).plain
+        self.assertIn("127.0.0.1:4002", info)
+        self.assertIn("10.37.1l", info)
+
 class ChartTests(PanelBase):
     """The chart's data: the candle cache, the fills as arrows, PnL by day."""
 
@@ -1316,6 +1337,33 @@ class ChartTests(PanelBase):
         self.assertFalse(p["live"])
         self.assertEqual([r["mark"] for r in p["rows"]], [None, None])
         self.assertIsNone(p["totals"]["value"])
+
+    def test_fills_carry_the_fair_value_they_were_booked_with(self):
+        """fills_since: the bot's fair value at the fill last (2026-12-17)."""
+        rep = reporting.Reporter(self.s.dir, {})
+        rec = reporting.fill_record("hyperliquid", trade_id="f1", ts=time.time() - 30,
+                                    side="sell", amount=0.01, price=60223.0)
+        rec["fair"] = 60203.0
+        rep.record_fill(rec)
+        f = feed.fills_since(self.s, time.time() - 600)[0]
+        self.assertEqual(f[8], 60203.0)
+
+    def test_positions_carry_the_funding_and_since_when(self):
+        """The funding payments the bot booked, summed: + received, - paid;
+        and the first fill's time, the period of realized / fees / funding
+        (2026-12-17)."""
+        rep = reporting.Reporter(self.s.dir, {})
+        t0 = time.time() - 7200
+        rep.record_fill(reporting.fill_record("hyperliquid", trade_id="f1", ts=t0,
+                                              side="buy", amount=0.01, price=7000.0))
+        for i, usd in enumerate((0.12, -0.05)):
+            rep.record_funding(reporting.funding_record("hyperliquid", ts=t0 + 3600 * (i + 1),
+                                                        usd=usd, symbol=self.s.symbol,
+                                                        id=f"funding:{i}"))
+        p = bars.payload(self.ws, self.s, "1h", 30)["positions"]
+        self.assertAlmostEqual(p["rows"][0]["funding"], 0.07)
+        self.assertAlmostEqual(p["totals"]["funding"], 0.07)
+        self.assertAlmostEqual(p["totals"]["since"], t0, places=0)
 
     def test_avg_entry_when_the_fee_came_off_the_coin(self):
         """A spot buy whose fee the venue took in the coin: the position is a
