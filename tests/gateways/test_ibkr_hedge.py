@@ -630,7 +630,7 @@ class LimitHedgeTest(unittest.TestCase):
         o = rig.be.place_order("SPY", OrderSide.BUY, 109, magic=77021)
         order = rig.ib._trades[-1].order
         self.assertEqual(order.orderType, "LMT")
-        self.assertAlmostEqual(order.lmtPrice, 431.64)          # 431.20 x 1.001, up a tick
+        self.assertAlmostEqual(float(order.lmtPrice), 431.64)          # 431.20 x 1.001, up a tick
         self.assertTrue(order.outsideRth)
         self.assertEqual(o.raw["limit"], 431.64)
         self.assertEqual(o.filled, 109)
@@ -640,7 +640,7 @@ class LimitHedgeTest(unittest.TestCase):
         rig.quote("SPY", 431.10, 431.20)
         rig.be.place_order("SPY", OrderSide.SELL, 10, magic=77021)
         order = rig.ib._trades[-1].order
-        self.assertAlmostEqual(order.lmtPrice, 430.66)          # 431.10 x 0.999, down a tick
+        self.assertAlmostEqual(float(order.lmtPrice), 430.66)          # 431.10 x 0.999, down a tick
         self.assertFalse(order.outsideRth)
 
     def test_no_fresh_quote_sends_nothing(self):
