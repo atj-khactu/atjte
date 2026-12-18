@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<!-- The Strategy Panel's read-only phone page (/mobile): the strategies by gateway and the
+     accounts, as on Main, from /api/overview every few seconds. It carries no action token,
+     so nothing on it can change anything. Drawn by web_static/panel_mobile.js. -->
+<html lang="en" style="--fs: {{ font_size }}px">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#303030" />
+    <meta name="robots" content="noindex" />
+    <title>{{ title }}</title>
+    <link rel="icon" type="image/png" href="{{ favicon }}" />
+    <link rel="stylesheet" href="/panel-static/atj.css?v={{ v }}" />
+    <link rel="stylesheet" href="/panel-static/panel_mobile.css?v={{ v }}" />
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="name">Strategy Panel</span>
+      <span class="dim">read-only</span>
+      {% if lock %}
+      {# lock the page: this browser's PIN session ends and the PIN is asked again #}
+      <form class="lock" method="post" action="/auth/lock?next=/mobile">
+        <button type="submit" title="Lock: ask for the PIN again" aria-label="Lock the panel">
+          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+            <rect x="3" y="7" width="10" height="7.5" rx="1" fill="currentColor"/>
+            <path d="M5 7V5a3 3 0 0 1 6 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          </svg>
+        </button>
+      </form>
+      {% endif %}
+      <span class="credit">ATJ Research</span>
+    </header>
+    <div class="strip" id="strip"><span class="dim">reading the workspace…</span></div>
+    <main class="panes">
+      <section class="pane">
+        <div class="title">Strategies</div>
+        <div class="body" id="strat"></div>
+      </section>
+      <section class="pane">
+        <div class="title">Accounts</div>
+        <div class="body" id="acct"></div>
+      </section>
+    </main>
+    <script src="/panel-static/panel_mobile.js?v={{ v }}"></script>
+  </body>
+</html>

@@ -480,7 +480,7 @@ class ServerTest(Workspace):
 class PadlockTest(Workspace):
     """The page's padlock is shown only when a PIN guards it."""
 
-    def page(self, cfg):
+    def page(self, cfg, path="/"):
         from atjte.panel import web as pweb
         server = pweb.make_server(self.ws, 8099, auth_cfg=cfg)
         server._workspace_named = lambda raw: self.ws
@@ -491,8 +491,14 @@ class PadlockTest(Workspace):
             async with TestClient(ts) as c:
                 server.port = ts.port                    # the "local port" is this one
                 if cfg is not None and cfg.pin:
-                    await c.post("/auth/pin?next=/", data={"pin": PIN}, allow_redirects=False)
-                r = await c.get("/")
+                    # signed out, /mobile goes to the PIN page and back to /mobile
+                    r = await c.get(path, allow_redirects=False)
+                    self.assertEqual(r.status, 302)
+                    self.assertTrue(r.headers["Location"].endswith("/auth/pin?next=" + path))
+                    r = await c.post(f"/auth/pin?next={path}", data={"pin": PIN},
+                                     allow_redirects=False)
+                    self.assertTrue(r.headers["Location"].endswith(path))
+                r = await c.get(path)
                 self.assertEqual(r.status, 200)
                 return await r.text()
         auth.SLOW_S, old = 0.0, auth.SLOW_S
@@ -508,6 +514,10 @@ class PadlockTest(Workspace):
 
     def test_without_one_it_has_none(self):
         self.assertNotIn("/auth/lock", self.page(None))
+        self.assertNotIn("/auth/lock", self.page(None, "/mobile"))
+
+    def test_the_phone_page_locks_back_to_itself(self):
+        self.assertIn('action="/auth/lock?next=/mobile"', self.page(auth.Config(pin=PIN), "/mobile"))
 
 
 async def build_plain(server):

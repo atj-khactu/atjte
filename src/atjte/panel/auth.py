@@ -818,7 +818,7 @@ def _wait_text(s: float) -> str:
 
 
 #: the panel's pages (one page, at three addresses): where a sign-in may return to
-PAGES = ("/", "/web", "/m")
+PAGES = ("/", "/web", "/m", "/mobile")
 
 
 def _recovery_code() -> str:

@@ -104,6 +104,15 @@ class RouteTests(unittest.TestCase):
                     body = {"what": "strategy", "id": "p/s", "action": "stop"}
                     own = f"http://127.0.0.1:{ts.port}"
                     self.assertIn(tok, await (await c.get("/web")).text())
+                    # /mobile: the read-only phone page, with no action token on it
+                    page = await c.get("/mobile")
+                    self.assertEqual(page.status, 200)
+                    text = await page.text()
+                    self.assertIn("panel_mobile.js", text)
+                    self.assertNotIn(tok, text)
+                    self.assertNotIn("atj-token", text)
+                    for f in ("panel_mobile.js", "panel_mobile.css"):
+                        self.assertEqual((await c.get("/panel-static/" + f)).status, 200)
                     self.assertEqual((await c.get(url)).status, 405)
                     for headers in ({"X-ATJ-Token": tok},                     # no Origin
                                     {"X-ATJ-Token": tok, "Origin": "https://evil.example"},

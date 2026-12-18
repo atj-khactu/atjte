@@ -210,6 +210,21 @@ class PanelServer:
                 # the Settings tab's font size (prefs)
                 "font_size": prefs.font_size(workspaces.current() or self.ws)}
 
+    @aiohttp_jinja2.template("mobile.html")
+    async def handle_mobile(self, request: web.Request):
+        """The read-only phone page (/mobile): Main's strategies and accounts
+        from /api/overview. No action token on it: it can change nothing."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        try:
+            v = int(max((PANEL_STATIC / f).stat().st_mtime
+                        for f in ("panel_mobile.js", "panel_mobile.css", "atj.css")))
+        except OSError:
+            v = 0
+        return {"favicon": brand.FAVICON_DATA_URI, "v": v, "title": APP_NAME,
+                "lock": self.gate is not None and bool(self.auth_cfg.pin),
+                "font_size": prefs.font_size(workspaces.current() or self.ws)}
+
     def _web_workspace(self, request: web.Request):
         """The page's workspace: the one it names, else the Settings tab's."""
         raw = request.query.get("ws", "")
@@ -594,6 +609,7 @@ class PanelServer:
         # the page: / (and /web, /m: its addresses before it was the only one)
         for path in ("/", "/web", "/m"):
             app.router.add_get(path, self.handle_web_index)
+        app.router.add_get("/mobile", self.handle_mobile)
         app.router.add_get("/api/chart", self.handle_chart)
         app.router.add_get("/api/feed", self.handle_feed)
         app.router.add_get("/api/book", self.handle_book)

@@ -1,0 +1,34 @@
+/* The read-only phone page (/mobile): atj.css's look; --fs is the Settings tab's font size. */
+html, body { font-size: var(--fs, 14px); font-variant-numeric: tabular-nums; }
+body { padding-bottom: env(safe-area-inset-bottom); }
+.topbar { gap: 1ch; height: 2.4em; }
+.topbar .lock { margin-left: auto; display: flex; }
+.topbar .lock + .credit { margin-left: 1ch; }
+.topbar .lock button { background: none; color: var(--dim); border: none; padding: 0.3em 0.6ch;
+                       min-width: 0; display: flex; align-items: center; cursor: pointer; }
+.topbar .lock button:hover, .topbar .lock button:focus-visible { color: var(--green); }
+.strip { gap: 0.2em 2ch; white-space: nowrap; }
+.strip b { font-weight: 700; }
+.panes { grid-template-columns: minmax(0, 1fr); padding: 0.9em 0.6em 1em; gap: 1.4em; }
+.pane { padding: 1.1em 0.6em 0.6em; }
+.pane > .title { font-size: inherit; line-height: 1.2; top: -0.65em; }
+/* the strategies: gateway rows bold, a strategy's indented; a stopped one dim */
+table.st { table-layout: auto; }
+table.st th, table.st td { padding: 0.1em 0.5ch; white-space: nowrap; }
+table.st th { border-bottom: 1px solid var(--line); text-align: left; }
+table.st th.r, table.st td.r { text-align: right; }
+table.st td.nm { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; }
+table.st tr.grp td { font-weight: 700; padding-top: 0.35em; }
+table.st tr.grp .n { font-weight: 400; color: var(--dim); }
+table.st tr.row td.nm { padding-left: 2.5ch; font-weight: 700; }
+table.st tr.row.off td, table.st tr.row.off td * { color: var(--dim) !important; font-weight: 400 !important; }
+table.st .ccy { color: var(--dim); }
+/* narrow phones: the state's word, then MODE, go first */
+@media (max-width: 420px) { table.st .sw { display: none; } }
+@media (max-width: 340px) { table.st .o1 { display: none; } }
+/* the accounts: name left, NAV right; a rule; the total */
+.acct { display: flex; gap: 1ch; padding: 0.15em 0.5ch; }
+.acct .nm { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acct .eq { flex: none; white-space: nowrap; }
+.acct.tot { font-weight: 700; }
+#acct hr { border: none; border-top: 1px solid var(--border); margin: 0.35em 0.5ch; }
