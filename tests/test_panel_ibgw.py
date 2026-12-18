@@ -91,6 +91,25 @@ class WhereTests(unittest.TestCase):
         self.assertFalse(st["supported"])
         self.assertFalse(st["api_up"])
         self.assertEqual((st["mode"], st["api_port"]), ("paper", 4002))
+        self.assertIsNone(st["api_mode"])
+
+    def test_logged_in_is_its_api_port_open_in_either_mode(self):
+        """Logged in = the API port open; a login in the other mode (picked on
+        IB Gateway's own screen) is seen as api_mode, not as no login."""
+        def status(mode, open_ports):
+            with mock.patch.object(ibgw, "supported", return_value=(True, "")), \
+                    mock.patch.object(ibgw, "read_state", return_value={"mode": mode}), \
+                    mock.patch.object(ibgw, "mode", return_value=mode), \
+                    mock.patch.object(ibgw, "installed", return_value=True), \
+                    mock.patch.object(ibgw, "installing", return_value=False), \
+                    mock.patch.object(ibgw, "service_state", return_value="active"), \
+                    mock.patch.object(ibgw, "service_log", return_value=""), \
+                    mock.patch.object(ibgw, "port_open", side_effect=lambda p, *a, **k: p in open_ports):
+                st = ibgw.status()
+            return st["api_up"], st["api_mode"]
+        self.assertEqual(status("paper", {4002, ibgw.VNC_PORT}), (True, "paper"))
+        self.assertEqual(status("paper", {4001, ibgw.VNC_PORT}), (False, "live"))
+        self.assertEqual(status("live", {ibgw.VNC_PORT}), (False, None))
 
 
 if __name__ == "__main__":

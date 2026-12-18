@@ -56,7 +56,9 @@ UNIT_FILE = Path("/etc/systemd/system") / f"{UNIT}.service"
 
 #: the virtual display and its VNC server (loopback only)
 DISPLAY = ":99"
-SCREEN = "1024x768x24"
+#: the virtual screen: wide enough for IBKR's longest message boxes (a failed
+#: login's runs ~1450 px on one line), 16:9 to fill the panel's pane
+SCREEN = "1600x900x24"
 VNC_PORT = 5901
 #: IB Gateway's API port by trading mode
 API_PORTS = {"paper": 4002, "live": 4001}
@@ -206,7 +208,12 @@ def status() -> dict:
            "mode": m, "version": st.get("version"), "ibc": st.get("ibc_version"),
            "service": svc, "api_port": API_PORTS[m], "mem_mb": mem_available_mb(),
            "error": st.get("error")}
-    out["api_up"] = ok and out["installed"] and port_open(API_PORTS[m])
+    # logged in: its API port is open. Both are read, so a login in the
+    # other mode (chosen on its own screen) is seen too: api_mode
+    up = ({x: port_open(p) for x, p in API_PORTS.items()}
+          if ok and out["installed"] else {})
+    out["api_up"] = bool(up.get(m))
+    out["api_mode"] = m if out["api_up"] else next((x for x, u in up.items() if u), None)
     out["screen_up"] = ok and out["installed"] and port_open(VNC_PORT)
     out["log"] = tail(INSTALL_LOG) if busy or not out["installed"] else service_log()
     return out

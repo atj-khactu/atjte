@@ -698,11 +698,13 @@
     if (ib.installing) return '<span class="warn">installing…</span>';
     if (!ib.installed) return ib.error ? '<span class="err">install failed</span>' : D("not installed");
     if (ib.service === "active" || ib.service === "activating") {
-      if (ib.api_up) return '<span class="pos">● logged in</span>';
-      return ib.screen_up ? '<span class="warn">○ waiting for login</span>' : '<span class="warn">○ starting</span>';
+      // logged in: its API is up, as RUNNING as the other gateways
+      if (ib.api_up) return '<span class="pos">● RUNNING</span>';
+      if (ib.api_mode) return `<span class="warn" title="logged in to ${esc(ib.api_mode)} (API port ${ib.api_mode === "live" ? 4001 : 4002}) while the panel is set to ${esc(ib.mode)}: switch it here">● RUNNING ${esc(ib.api_mode)}, set to ${esc(ib.mode)}</span>`;
+      return ib.screen_up ? '<span class="warn">○ WAITING FOR LOGIN</span>' : '<span class="warn">○ STARTING</span>';
     }
-    if (ib.service === "failed") return '<span class="err">✕ failed</span>';
-    return D("○ stopped");
+    if (ib.service === "failed") return '<span class="err">✕ FAILED</span>';
+    return D("○ STOPPED");
   }
 
   function drawGateways() {
@@ -1064,6 +1066,26 @@
     rfbWanted = true;
     box.innerHTML = '<div class="title">IB Gateway screen</div><span class="dim" id="ib-status">connecting…</span><div id="ib-view"></div>';
     for (const t of ["keydown", "keyup", "keypress"]) box.addEventListener(t, (e) => e.stopPropagation());
+    if (!box.dataset.numpad) {
+      // the numpad: noVNC sends its keys as KP_1 …, which the virtual display (no NumLock)
+      // reads as End, Down … so nothing is typed. Sent as the plain keys instead (the
+      // character the browser made, so with NumLock off here they stay End, Down …),
+      // caught before noVNC (capture, on its parent).
+      box.dataset.numpad = "1";
+      const held = new Map();                   // code → the keysym sent at its keydown
+      const numpad = (e) => {
+        if (!rfb || !e.code.startsWith("Numpad")) return;
+        const down = e.type === "keydown";
+        const ks = down ? (e.key === "Enter" ? 0xff0d : e.key.length === 1 ? e.key.charCodeAt(0) : null)
+          : held.get(e.code);
+        if (ks == null) return;
+        e.preventDefault(); e.stopPropagation();
+        if (down) held.set(e.code, ks); else held.delete(e.code);
+        rfb.sendKey(ks, ks === 0xff0d ? "Enter" : "", down);
+      };
+      box.addEventListener("keydown", numpad, true);
+      box.addEventListener("keyup", numpad, true);
+    }
     const ready = RFB ? Promise.resolve(RFB) : import(new URL("ibgw-novnc/core/rfb.js", location.href).href).then((m) => (RFB = m.default));
     ready.then((R) => {
       if (!rfbWanted) return;
@@ -1707,16 +1729,16 @@
         const a = b.dataset.ib, ib = gwDoc.ibgw || {};
         const say = { install: [`Install IB Gateway (${esc(ib.mode || "paper")})?`, `<p>On this server: Ubuntu's Xvfb, x11vnc and noVNC packages, IBKR's stable IB Gateway (about 300 MB from interactivebrokers.com) and IBC (from github.com/IbcAlpha/IBC), as the atjte-ibgw service started at boot. It uses about 0.5–1 GB of memory${ib.mem_mb != null ? ` (${ib.mem_mb} MB available now)` : ""}. No password is stored: you log in on its screen.</p>`],
           start: ["Start IB Gateway?", "<p>It waits for a login on its screen.</p>"],
-          stop: ["Stop IB Gateway?", "<p>The atjte IBKR gateway loses its connection to it.</p>"],
-          restart: ["Restart IB Gateway?", "<p>It waits for a login on its screen again.</p>"] }[a];
-        openDlg({ title: say[0], html: say[1], go: a[0].toUpperCase() + a.slice(1), danger: a === "stop",
+          stop: ["Stop IB Gateway?", "<p><b>This logs you out of IBKR.</b> The atjte IBKR gateway loses its connection, and a Start needs a full login again (password and IBKR Mobile).</p>"],
+          restart: ["Restart IB Gateway?", "<p><b>This logs you out of IBKR.</b> IB Gateway starts again at its login screen: log in on it again (password and IBKR Mobile). Until then the atjte IBKR gateway has no connection.</p><p>Its own daily restart does not need this: it logs back in by itself.</p>"] }[a];
+        openDlg({ title: say[0], html: say[1], go: a[0].toUpperCase() + a.slice(1), danger: a === "stop" || a === "restart",
           run: () => send({ what: "ibgw", action: a, id: "ibgw", mode: ib.mode || "paper" }, () => loadGateways()) });
         break;
       }
       case "ib-mode": {
         const m = b.dataset.mode, ib = gwDoc.ibgw || {};
         if (m === ib.mode) break;
-        openDlg({ title: `Switch IB Gateway to ${m}?`, html: `<p>It restarts and waits for a ${m} login on its screen. Its API moves to port ${m === "live" ? 4001 : 4002}: point the atjte IBKR gateway there.</p>`,
+        openDlg({ title: `Switch IB Gateway to ${m}?`, html: `<p><b>This logs you out of IBKR.</b> It restarts and waits for a ${m} login on its screen. Its API moves to port ${m === "live" ? 4001 : 4002}: point the atjte IBKR gateway there.</p>`,
           go: `Switch to ${m}`, danger: m === "live", run: () => send({ what: "ibgw", action: m, id: "ibgw" }, () => loadGateways()) });
         break;
       }
