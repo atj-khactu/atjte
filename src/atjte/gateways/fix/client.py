@@ -62,6 +62,36 @@ class GatewayError(RuntimeError):
     """The gateway refused the request itself (bad token, not our order)."""
 
 
+#: the gateway's risk halt this process was told of (None: none) — one bot
+#: per process, so the engine reads it as its own (:func:`risk_halt`)
+_RISK_HALT: dict = {"text": None, "t": None}
+
+
+def risk_halt() -> Optional[str]:
+    """The text of the last ``risk_halt`` refusal a gateway sent this
+    process, None if none: the engines stop trading on it."""
+    return _RISK_HALT["text"]
+
+
+def clear_risk_halt() -> None:
+    _RISK_HALT.update(text=None, t=None)
+
+
+_RISK_HALT_CLASS: list = []
+
+
+def risk_halt_class() -> type:
+    """``GatewayRiskHalt`` (a ``ccxt.ExchangeError``): the gateway refused a
+    place or an amend for its own risk limit (:mod:`atjte.gateways.risk`).
+    Built on first use, so importing this module does not import ccxt."""
+    if not _RISK_HALT_CLASS:
+        import ccxt
+        _RISK_HALT_CLASS.append(type("GatewayRiskHalt", (ccxt.ExchangeError,), {
+            "__doc__": "The gateway's risk limit refused the order: none passes "
+                       "until the next day or a reset on the panel."}))
+    return _RISK_HALT_CLASS[0]
+
+
 class _Pending:
     __slots__ = ("event", "reply", "error", "error_type")
 
@@ -428,4 +458,7 @@ def _as_exception(text: str, kind: str) -> Exception:
         return ccxt.InvalidOrder(text)
     if kind == "not_supported":
         return ccxt.NotSupported(text)
+    if kind == "risk_halt":
+        _RISK_HALT.update(text=text, t=time.time())
+        return risk_halt_class()(text)
     return ccxt.ExchangeError(text)

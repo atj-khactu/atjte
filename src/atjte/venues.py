@@ -12,6 +12,7 @@ engine's math is the same)::
     binance        Binance spot                binanceusdm     Binance USDⓈ-M (perpetuals)
     okx            OKX (perpetuals + spot; one id, the gateway's default_type picks)
     hyperliquid    Hyperliquid (perpetuals + spot)
+    revolutx       Revolut X (spot; signs with an Ed25519 key pair the gateway makes)
     lighter        Lighter (perpetuals)
     okx            OKX (perpetual swaps; futures incl. the EEA's X-Perps)
     ibkr           Interactive Brokers (listed futures, through TWS / IB Gateway)
@@ -30,8 +31,8 @@ from dataclasses import dataclass
 from typing import Optional
 
 #: The exchanges, in the order the panel lists them.
-FAMILIES = ("kraken", "coinbase", "binance", "okx", "hyperliquid", "lighter", "ibkr",
-            "exante", "mt5")
+FAMILIES = ("kraken", "coinbase", "binance", "okx", "revolutx", "hyperliquid", "lighter",
+            "ibkr", "exante", "mt5")
 
 #: The ids that are NOT CCXT exchanges: their gateway speaks the platform's
 #: own API and hands the bot CCXT-SHAPED markets, tickers and fills, so the
@@ -71,6 +72,12 @@ class Venue:
                                # Mirrors CCXT's ``requiredCredentials``
                                # (hyperliquid: privateKey + walletAddress;
                                # lighter: privateKey alone)
+    keypair: str = ""          # signs with a KEY PAIR the user makes ("ed25519"):
+                               # the private key stays in the gateway's
+                               # gateway.env (``<id>_private_key``, made by the
+                               # panel's Generate keys), its PUBLIC half is what
+                               # the venue's API key is created from. Takes the
+                               # place of the API secret (CCXT: apiKey + privateKey)
     ws_orders: bool = False    # its CCXT Pro client places AND cancels over the
                                # socket (createOrderWs + cancelOrderWs)
     ws_amend: bool = False     # ... and amends there too (editOrderWs). Without
@@ -113,6 +120,10 @@ SUPPORTED: dict[str, Venue] = {
     # is the API passphrase set when the key is created (``okx_password``)
     "okx": Venue("okx", "okx", "OKX", "both", passphrase=True,
                  ws_orders=True, ws_amend=True),
+    # Revolut X: spot, REST only (CCXT has no Pro client for it). Its API key
+    # is made on the venue's site from an Ed25519 PUBLIC key; requests are
+    # signed with the private half, which the gateway generates and keeps
+    "revolutx": Venue("revolutx", "revolutx", "Revolut X (spot)", "spot", keypair="ed25519"),
     # not a CCXT exchange: the IBKR gateway (atjte.gateways.ibkr) speaks TWS's
     # API and hands the bot CCXT-shaped markets, tickers and fills. The keys
     # live in TWS itself (the gateway knows only the account id).

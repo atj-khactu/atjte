@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import threading
+from datetime import datetime
 import time
 import traceback
 from pathlib import Path
@@ -39,6 +40,7 @@ from textual.widgets import (Button, ContentSwitcher, DataTable, Input, Markdown
 from textual.widgets.option_list import Option
 
 from .. import clock as _clock
+from .. import notify
 from .. import custom_types as ct
 from .. import presets
 from .. import settings_io
@@ -84,6 +86,9 @@ CHART_SCHEME = "atjte-panel:"
 GW_IBGW = "_ib_gateway"
 #: where the browser page draws IB Gateway's screen (web_static/panel_ibgw.js)
 IBGW_SCHEME = "atjte-ibgw:"
+#: a text the browser page puts on the clipboard (panel_copy.js): the
+#: terminal's own clipboard does not reach the browser's
+COPY_SCHEME = "atjte-copy:"
 #: the text chart's PnL days (a terminal has no Lightweight chart)
 CHART_TEXT_DAYS = 14
 #: the right pane's tabs on Main
@@ -359,20 +364,8 @@ class Model:
         gws = data.gateways(self.ws)
         tz = _clock.zone(self.ws)
         sgw = data.strategy_gateways(strats, gws)
-        by_name = {g.name: g for g in gws}
-        # the account's NAV today, where kept: the figure of the account's ONE
-        # live bot; a dry-run bot, or one of several live on the account, has
-        # its own day PnL (the account's NAV moves with the others' trades)
-        live_on = {}
-        for k, s in strats.items():
-            if status[k].get("live"):
-                acct = (sgw.get(k, ""), s.account or "main")
-                live_on[acct] = live_on.get(acct, 0) + 1
-        for k, s in strats.items():
-            acct = (sgw.get(k, ""), s.account or "main")
-            status[k]["nav_today"] = (data.nav_today(s, by_name.get(acct[0]))
-                                      if status[k].get("live") and live_on.get(acct) == 1
-                                      else None)
+        # the account's NAV today, where kept (the account's ONE live bot)
+        data.attach_nav_today(strats, status, gws, sgw)
         accounts = data.account_rows(gws, data.spot_marks(strats, status, sgw))
         data.record_nav(self.ws, accounts, _clock.day_key(tz=tz))
         out = {"strategies": strats, "status": status, "gateways": gws,
@@ -540,6 +533,21 @@ Tree:focus > .tree--guides, Tree:focus > .tree--guides-hover {{ color: #555555; 
 #tz-select Input {{ background: #262626; }}
 #tz-select Input:focus {{ background: #11463a; }}
 #tz-note {{ padding: 1 3; color: {DIM}; }}
+#nt-head {{ padding: 1 3 0 3; }}
+.nt-row {{ height: 1; margin: 1 3 0 3; }}
+.nt-row .nt-label {{ width: 12; }}
+.nt-row Button {{ min-width: 6; margin: 0 1 0 0; background: #262626; color: #b3b3b3; }}
+.nt-row Button.-on {{ background: #11463a; color: {GREEN}; text-style: bold; }}
+.nt-row Button:focus {{ background: #00a37c; color: #1a1a1a; }}
+.nt-row Button.nt-level {{ min-width: 10; }}
+.nt-row Input {{ width: 1fr; max-width: 34; margin: 0 1 0 0; background: #262626; }}
+.nt-row Input:focus {{ background: #11463a; }}
+.nt-row .nt-ok {{ width: auto; margin: 0 0 0 1; }}
+#nt-save-row {{ height: 1; margin: 1 3 0 3; }}
+#nt-save-row Button {{ min-width: 9; margin: 0 1 0 0; background: #11463a; color: {GREEN};
+                       text-style: bold; }}
+#nt-save-row Button:focus {{ background: #00a37c; color: #1a1a1a; }}
+#nt-note {{ padding: 1 3; color: {DIM}; }}
 #error {{ height: auto; max-height: 6; color: {RED}; padding: 0 1; display: none; }}
 """
 
@@ -580,14 +588,73 @@ def _pct_style(pct) -> str:
 
 
 def _bar(pct, width: int = 24) -> Text:
-    """A use bar: filled in the level's colour, the rest #262626."""
+    """A use bar: filled in the level's colour, the rest #262626. Drawn in
+    ▇ (seven eighths of a cell), not █, so the pane's black shows as a thin
+    line between bars on adjacent rows."""
     t = Text()
     if pct is None:
         return t.append("─" * width, style="#262626")
     n = max(0, min(width, round(width * pct / 100.0)))
-    t.append("█" * n, style=_pct_style(pct))
-    t.append("█" * (width - n), style="#262626")
+    t.append("▇" * n, style=_pct_style(pct))
+    t.append("▇" * (width - n), style="#262626")
     return t
+
+
+def _risk_line(t: Text, label: str, value, limit, unit: str = "USD") -> None:
+    """One limit: its figure, its limit and the share used (amber from 80 %,
+    red at 100 %)."""
+    t.append(f"{label:<16}", style=DIM)
+    if limit is None:
+        t.append("off\n", style=DIM)
+        return
+    v = float(value or 0.0)
+    share = v / float(limit) if limit else 0.0
+    style = RED if share >= 1 else AMBER if share >= 0.8 else GREEN
+    t.append(f"{v:,.0f}", style=style)
+    t.append(f" of {float(limit):,.0f} {unit}  ", style="#d4d4d4")
+    t.append(f"{share:.0%}\n", style=style)
+
+
+def risk_text(t: Text, risk: Optional[dict], running: bool) -> None:
+    """The Detail pane's RISK LIMITS section (:mod:`atjte.gateways.risk`)."""
+    if not risk or not risk.get("on"):
+        return
+    lim = risk.get("limits") or {}
+    t.append("\nRISK LIMITS\n", style=f"bold {DIM}")
+    accounts = risk.get("accounts") or {}
+    if not running or not accounts:
+        t.append("Configured: ", style=DIM)
+        t.append(", ".join(f"{k.replace('_', ' ')} {v}" for k, v in lim.items()
+                           if v is not None) + "\n", style="#d4d4d4")
+        t.append("Checked while the gateway runs.\n", style=DIM)
+        return
+    for name, st in accounts.items():
+        t.append(f"{name}\n", style="bold")
+        if st.get("halted"):
+            t.append("HALTED  ", style=f"bold {RED}")
+            t.append(f"{st['halted']}\n", style=RED)
+            t.append("New orders refused until the next day or Reset risk halt.\n", style=DIM)
+        dd_lim = st.get("drawdown_limit_usd")
+        if st.get("max_daily_drawdown") is not None:
+            if dd_lim is None:
+                t.append(f"{'drawdown':<16}", style=DIM)
+                t.append("not checked yet (no day NAV)\n", style=AMBER)
+            else:
+                _risk_line(t, "drawdown", max(0.0, st.get("drawdown") or 0.0), dd_lim)
+                pnl, peak = st.get("pnl"), st.get("peak")
+                t.append(f"{'':<16}day PnL ", style=DIM)
+                t.append(signed(pnl) if pnl is not None else Text("—", style=DIM))
+                t.append("  ·  high ", style=DIM)
+                t.append(signed(peak) if peak is not None else Text("—", style=DIM))
+                if st.get("nav_age_s"):
+                    t.append(f"  ·  NAV {age(st['nav_age_s'])} old",
+                             style=AMBER if st["nav_age_s"] > 120 else DIM)
+                t.append("\n")
+        _risk_line(t, "daily volume", st.get("volume_usd"), st.get("max_daily_volume_usd"))
+        _risk_line(t, "hourly volume", st.get("hour_volume_usd"), st.get("max_hourly_volume_usd"))
+        if st.get("unpriced"):
+            t.append(f"No USD rate for {', '.join(st['unpriced'])}: counted at par.\n",
+                     style=AMBER)
 
 
 def system_text(snap: "system.Snapshot") -> Table:
@@ -794,6 +861,12 @@ class StrategyPanelApp(App):
                         yield Static(id="gw-state", classes="ctl-spacer")
                         yield Button("Start", id="gw-start", compact=True)
                         yield Button("Stop", id="gw-stop", compact=True)
+                        # a key pair venue's (Revolut X): shown for it alone
+                        yield Button("Generate keys", id="gw-keys", compact=True)
+                        yield Button("Copy public key", id="gw-copy", compact=True)
+                        # a gateway halted by its own risk limits (atjte.gateways.risk)
+                        yield Button("Reset risk halt", id="gw-risk-reset", compact=True,
+                                     classes="-danger")
                         yield Button("Delete", id="gw-delete", compact=True)
                     with Vertical(id="gw-confirm", classes="confirm"):
                         yield Static(id="gw-confirm-text")
@@ -833,6 +906,21 @@ class StrategyPanelApp(App):
                     yield FilterSelect(self.timezone_options(), _clock.zone_name(self.ws),
                                        placeholder="type a city to find it", id="tz-select")
                 yield Static(id="tz-note")
+                yield Static(Text("NOTIFICATIONS", style=f"bold {GREEN}"), id="nt-head")
+                for c in notify.CHANNELS:
+                    with Horizontal(classes="nt-row", id=f"nt-row-{c}"):
+                        yield Static(notify.LABELS[c], classes="nt-label")
+                        yield Button("Off", id=f"nt-on-{c}", compact=True)
+                        yield Button("critical", id=f"nt-lv-{c}", compact=True,
+                                     classes="nt-level")
+                        for n in notify.SECRETS[c]:
+                            yield Input(placeholder=n, id=f"nt-in-{n}", compact=True,
+                                        password=True)
+                        yield Button("Test", id=f"nt-test-{c}", compact=True)
+                        yield Static(id=f"nt-ok-{c}", classes="nt-ok")
+                with Horizontal(id="nt-save-row"):
+                    yield Button("Save", id="nt-save", compact=True)
+                yield Static(id="nt-note")
             with VerticalScroll(id="system-screen", classes="pane") as sy:
                 sy.border_title = "System"
                 yield Static(id="sys-body")
@@ -1549,6 +1637,8 @@ class StrategyPanelApp(App):
                 stat = Text("✕ " + g.error, style=RED)
             elif g.remote is not None and not g.running and g.remote.get("error"):
                 stat = Text("○ UNREACHABLE", style=AMBER)
+            elif g.running and gateway_ctl.risk_halted(g):
+                stat = Text("● RISK HALT", style=f"bold {RED}")
             else:
                 stat = Text("● RUNNING", style=GREEN) if g.running else Text("○ STOPPED", style=DIM)
             rows.append((f"{'remote' if g.remote is not None else g.kind}/{g.dir.name}", [
@@ -1687,6 +1777,22 @@ class StrategyPanelApp(App):
             kv("accounts", ", ".join(g.accounts))
         if g.error:
             kv("error", g.error, RED)
+        kp = self.gateway_keypair(g)
+        if kp is not None:
+            t.append(f"\nKEY PAIR  {kp['algorithm']}\n", style=f"bold {DIM}")
+            if kp["error"]:
+                t.append(f"{kp['name']} in gateway.env: {kp['error']}. Generate keys makes "
+                         f"a new one.\n", style=RED)
+            elif kp["public"]:
+                t.append("The public key: copy it to the venue where its API key is made, "
+                         "then save that API key below. The private key stays in this "
+                         "gateway's gateway.env.\n", style=DIM)
+                t.append(kp["public"], style=GREEN)
+            else:
+                t.append("None yet: Generate keys makes one. The venue's API key is made from "
+                         "its public key, shown here; the private key stays in this "
+                         "gateway's gateway.env.\n", style=AMBER)
+        risk_text(t, gateway_ctl.risk_of(g), g.running)
         for a in (g.accounts_doc or {}).get("accounts") or []:
             t.append(f"\nACCOUNT {a.get('account')}\n", style=f"bold {DIM}")
             kv("equity", num(a.get("equity")))
@@ -1843,9 +1949,90 @@ class StrategyPanelApp(App):
         self.query_one("#gw-stop", Button).disabled = far or state not in ("running", "starting")
         self.query_one("#gw-delete", Button).disabled = g is None or (not far and
                                                                      state != "stopped")
+        kp = self.gateway_keypair(g) if g is not None else None
+        self.query_one("#gw-keys", Button).display = kp is not None
+        copy = self.query_one("#gw-copy", Button)
+        copy.display = kp is not None
+        copy.disabled = not (kp or {}).get("public")
+        self.query_one("#gw-risk-reset", Button).display = bool(
+            g is not None and g.running and gateway_ctl.risk_halted(g))
         if self._gw_confirm is not None and (g is None or g.dir != self._gw_confirm):
             self.query_one("#gw-confirm").display = False
             self._gw_confirm = None
+
+    def gateway_keypair(self, g: data.Gateway) -> Optional[dict]:
+        """:func:`gateway_ctl.keypair_of`, read again only when the gateway's
+        files change (the Detail pane redraws every refresh)."""
+        def mtime(p: Path) -> int:
+            try:
+                return p.stat().st_mtime_ns
+            except OSError:
+                return 0
+        stamp = (mtime(g.dir / gateway_ctl.ENV), mtime(g.dir / gateway_ctl.CONFIG))
+        cache = self.__dict__.setdefault("_gw_kp_cache", {})
+        hit = cache.get(g.dir)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        try:
+            kp = gateway_ctl.keypair_of(g)
+        except Exception:                                    # noqa: BLE001 (a bad gateway.json)
+            kp = None
+        cache[g.dir] = (stamp, kp)
+        return kp
+
+    def copy_text(self, text: str) -> None:
+        """Onto the user's clipboard: the browser's (web), the terminal's."""
+        if WEB:
+            self.open_url(COPY_SCHEME + quote(text), new_tab=False)
+        else:
+            self.copy_to_clipboard(text)
+
+    def generate_keys(self, g: data.Gateway) -> None:
+        def go() -> None:
+            try:
+                msg = gateway_ctl.generate_keypair(g)
+            except (gateway_ctl.SetupError, OSError, ValueError) as e:
+                self.gateway_message(f"✗ {e}", RED)
+                return
+            self.gateway_message(msg, GREEN)
+            self.action_refresh()
+        kp = self.gateway_keypair(g) or {}
+        if not kp.get("public") and not kp.get("error"):
+            go()
+            return
+
+        def done(choice: Optional[str]) -> None:
+            if choice == "go":
+                go()
+        ask(self, ConfirmScreen(
+            "Replace the key pair",
+            f"Make a new key pair for {g.name}? Its private key replaces the one in "
+            f"gateway.env, which is gone for good: the venue's API key made from the current "
+            f"public key stops working, and a new API key has to be made from the new one.",
+            [("go", "Replace", True), ("cancel", "Cancel", False)]), done)
+
+    def reset_risk(self, g: data.Gateway) -> None:
+        halted = gateway_ctl.risk_halted(g)
+        if not halted:
+            return
+        st = ((gateway_ctl.risk_of(g) or {}).get("accounts") or {})
+
+        def done(choice: Optional[str]) -> None:
+            if choice != "go":
+                return
+            try:
+                self.gateway_message(gateway_ctl.reset_risk(g), AMBER)
+            except (gateway_ctl.SetupError, OSError) as e:
+                self.gateway_message(f"✗ {e}", RED)
+                return
+            self.action_refresh()
+        why = "; ".join(f"{a}: {st[a]['halted']}" for a in halted)
+        ask(self, ConfirmScreen(
+            "Reset the risk halt",
+            f"Let {g.name} accept orders again on {', '.join(halted)}? It halted for: "
+            f"{why}. The day's figures are kept, so a limit still reached halts it again "
+            f"at once. The bots it halted stay stopped until each is restarted.",
+            [("go", "Reset", True), ("cancel", "Cancel", False)]), done)
 
     def gateway_message(self, text: str, style: str = DIM) -> None:
         self.query_one("#gw-msg", Static).update(Text(text, style=style) if text else "")
@@ -1895,6 +2082,18 @@ class StrategyPanelApp(App):
                 self.gateway_message(f"Removed the remote gateway {g.name} (it runs on, on its "
                                      f"host)" if g.remote is not None else
                                      f"Deleted {g.name}: moved to {dest}", AMBER)
+            elif bid == "gw-keys":
+                self.generate_keys(g)
+                return
+            elif bid == "gw-risk-reset":
+                self.reset_risk(g)
+                return
+            elif bid == "gw-copy":
+                kp = self.gateway_keypair(g) or {}
+                if kp.get("public"):
+                    self.copy_text(kp["public"])
+                    self.gateway_message("✓ public key copied", GREEN)
+                return
             elif bid == "gw-delete-cancel":
                 self.query_one("#gw-confirm").display = False
                 self._gw_confirm = None
@@ -2364,6 +2563,7 @@ class StrategyPanelApp(App):
             "and volume limits roll at its midnight; a bot reads it when it starts). Type a "
             "city's name to find it in the list.")
         self.render_workspace()
+        self.render_notify()
 
     # ── the workspace ────────────────────────────────────────────────────────
     ADD_WORKSPACE = "__add__"
@@ -2431,6 +2631,9 @@ class StrategyPanelApp(App):
         elif event.input.id == "gw-remote-input":
             event.stop()
             self.add_remote_gateway()
+        elif (event.input.id or "").startswith("nt-in-"):
+            event.stop()
+            self.save_notify_secrets()
 
     def add_remote_gateway(self) -> None:
         """Register the gateway a pasted connection string names
@@ -2458,6 +2661,9 @@ class StrategyPanelApp(App):
         if bid == "ws-use":
             event.stop()
             self.add_workspace()
+        elif bid.startswith("nt-"):
+            event.stop()
+            self.notify_action(bid)
         elif bid.startswith("gw-"):
             event.stop()
             self.gateway_action(bid)
@@ -2508,6 +2714,119 @@ class StrategyPanelApp(App):
         if self._busy.locked():
             self._load_again = True                          # after the old one's load
         self.action_refresh()
+
+    # ── the Settings screen: notifications (atjte.notify) ────────────────────
+    def render_notify(self, note: Optional[Text] = None) -> None:
+        try:
+            st = notify.channel_state(self.ws)
+        except Exception as e:                               # noqa: BLE001
+            self.query_one("#nt-note", Static).update(Text(f"✗ {e}", style=RED))
+            return
+        for c, ch in st.items():
+            on = self.query_one(f"#nt-on-{c}", Button)
+            on.label = "On" if ch["on"] else "Off"
+            on.set_class(ch["on"], "-on")
+            self.query_one(f"#nt-lv-{c}", Button).label = ch["level"]
+            for n in notify.SECRETS[c]:
+                box = self.query_one(f"#nt-in-{n}", Input)
+                box.placeholder = (f"{n}: set — type to replace" if n in ch["set"]
+                                   else f"{n}" + (" (optional)" if n in notify.OPTIONAL else ""))
+            ok = self.query_one(f"#nt-ok-{c}", Static)
+            if ch["on"] and ch["missing"]:
+                ok.update(Text("needs " + ", ".join(ch["missing"]), style=AMBER))
+            elif ch["on"]:
+                ok.update(Text("● on", style=GREEN))
+            else:
+                ok.update(Text("○ off", style=DIM))
+        if note is None:
+            last = notify.recent(self.ws, 5)
+            note = Text("Alerts from the bots and gateways of this workspace: a bot that "
+                        "stops trading or reaches a daily limit, a gateway's risk halt. "
+                        "Each channel gets the alerts at its level or above (critical > "
+                        "warning > info); click a level to change it. The keys are saved "
+                        "to env/.env and never shown again. Save, then Test.", style=DIM)
+            if last:
+                note.append("\n\nLast sent\n", style=f"bold {DIM}")
+                for a in last:
+                    res = a.get("result") or {}
+                    ok = all(v == "ok" for v in res.values())
+                    note.append(f"{datetime.fromtimestamp(a['t'], self.tz):%m-%d %H:%M}  ",
+                                style=DIM)
+                    note.append(f"{a.get('level', ''):<9}",
+                                style=RED if a.get("level") == "critical" else
+                                AMBER if a.get("level") == "warning" else DIM)
+                    note.append(f"{str(a.get('title', ''))[:70]}  ", style="#d4d4d4")
+                    note.append(", ".join(f"{c} {v if v != 'ok' else '✓'}"[:60]
+                                          for c, v in res.items()) + "\n",
+                                style=GREEN if ok else RED)
+        self.query_one("#nt-note", Static).update(note)
+
+    def notify_action(self, bid: str) -> None:
+        cfg = notify.load_config(self.ws)
+        if bid == "nt-save":
+            self.save_notify_secrets()
+            return
+        kind, _, c = bid[3:].partition("-")
+        if c not in notify.CHANNELS:
+            return
+        if kind == "on":
+            cfg["channels"][c]["on"] = not cfg["channels"][c]["on"]
+        elif kind == "lv":
+            lv = cfg["channels"][c]["level"]
+            cfg["channels"][c]["level"] = notify.LEVELS[
+                (notify.LEVELS.index(lv) + 1) % len(notify.LEVELS) if lv in notify.LEVELS else 2]
+        elif kind == "test":
+            self.test_notify(c)
+            return
+        try:
+            notify.save_config(self.ws, cfg)
+        except OSError as e:
+            self.render_notify(Text(f"✗ not saved: {e}", style=RED))
+            return
+        self.render_notify()
+
+    def save_notify_secrets(self) -> None:
+        values = {}
+        for names in notify.SECRETS.values():
+            for n in names:
+                box = self.query_one(f"#nt-in-{n}", Input)
+                if box.value.strip():
+                    values[n] = box.value.strip()
+        if not values:
+            self.render_notify(Text("Nothing typed to save: type a key into its field "
+                                    "first.", style=AMBER))
+            return
+        try:
+            gateway_ctl.set_env(self.ws.env_file, values)
+        except OSError as e:
+            self.render_notify(Text(f"✗ not saved: {e}", style=RED))
+            return
+        for n in values:
+            self.query_one(f"#nt-in-{n}", Input).value = ""
+        self.render_notify(Text(f"✓ saved to env/.env: {', '.join(sorted(values))}. Bots "
+                                f"and gateways read them at their next alert.", style=GREEN))
+
+    def test_notify(self, channel: str) -> None:
+        self.query_one(f"#nt-ok-{channel}", Static).update(Text("sending…", style=AMBER))
+        ws = self.ws
+
+        def run() -> None:
+            try:
+                out = notify.deliver(ws, "warning", "atjte test alert",
+                                     f"A test from the Strategy Panel's Settings page "
+                                     f"({notify.LABELS[channel]}).", source="atjte panel",
+                                     only=channel)
+            except Exception as e:                           # noqa: BLE001
+                out = {channel: f"{type(e).__name__}: {e}"}
+            r = out.get(channel, "not sent")
+
+            def show() -> None:
+                ok = r == "ok"
+                self.render_notify(Text(f"{notify.LABELS[channel]} test: "
+                                        f"{'✓ sent — check the phone' if ok else r}",
+                                        style=GREEN if ok else RED))
+            self.call_from_thread(show)
+        threading.Thread(target=run, name="notify-test", daemon=True).start()
 
     def timezone_options(self) -> list[tuple[str, str]]:
         """Machine local first, then every IANA name (the workspace's own kept

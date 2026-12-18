@@ -64,10 +64,22 @@ def avg_cost(fills: Iterable[dict], pos0: float = 0.0,
     at its price and realizes nothing: a deposit adds to the basis like a
     buy, a withdrawal takes units out at the average cost.
 
+    A seeded position WITHOUT a price (``avg0`` None: a spot inventory has no
+    entry price, so the engine's seed carries none) takes its basis at the
+    first fill's price, the market when recording began: the inventory then
+    realizes only what the price moved since, not its whole value. It was 0
+    until 2026-12-18, and the USDC/EUR bot's seed of 73,893 USDC read as
+    +69,276 EUR realized on 2026-12-15 (its own day book: +26.50).
+
     Returns ``pos`` (signed units), ``avg_price`` (None when flat),
     ``realized_events`` — ``[(ts, usd)]``, one per position-reducing fill —
     ``realized`` (their sum) and ``fees`` (sum of ``fee_usd``)."""
+    fills = list(fills)
     pos = float(pos0 or 0.0)
+    if avg0 is None and abs(pos) > EPS:
+        avg0 = next((float(f["price"]) for f in fills
+                     if not inferred_fill(f) and not f.get("transfer")
+                     and float(f.get("price") or 0.0) > 0.0), None)
     avg = float(avg0 or 0.0)
     fees = 0.0
     events: list[tuple[float, float]] = []

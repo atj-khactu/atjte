@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<!-- The Strategy Panel as a web page (atjte.panel.webapp): /web, and /m on a phone. The
+     Textual panel's screens, pane for pane (atjte.panel.app's compose): every pane runs to
+     the bottom of the window and scrolls inside itself. Drawn by web_static/panel_web.js
+     from /api/overview and the tab's own reads; a strategy's chart by panel_chart.js
+     (/api/chart), panel_feed.js and panel_book.js, as on the Textual page. Every change goes
+     through POST /api/action (atjte.panel.webactions), with the page's token; a start, a
+     stop or a delete is confirmed in a dialog first. -->
+{# --fs: the Settings tab's font size (the panel's prefs), the Textual page's too #}
+<html lang="en" style="--fs: {{ font_size }}px">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#303030" />
+    <meta name="robots" content="noindex" />
+    {# asked of every change (POST /api/action); new at every start of the server #}
+    <meta name="atj-token" content="{{ token }}" />
+    <title>{{ title }}</title>
+    <link rel="icon" type="image/png" href="{{ favicon }}" />
+    <link rel="stylesheet" href="/panel-static/atj.css?v={{ v }}" />
+    <link rel="stylesheet" href="/panel-static/panel_chart.css?v={{ v }}" />
+    <link rel="stylesheet" href="/panel-static/panel_web.css?v={{ v }}" />
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="name">Strategy Panel</span>
+      <nav class="tabs">
+        <a data-go="main">1 Main</a>
+        <a data-go="str">2 Strategies</a>
+        <a data-go="gw">3 Gateways</a>
+        <a data-go="pnl">4 Reporting</a>
+        <a data-go="sys">5 System</a>
+        <a data-go="set">6 Settings</a>
+        <a data-go="about">7 About</a>
+      </nav>
+      <span class="clock" id="clock"></span>
+      <span class="credit">ATJ Research</span>
+    </header>
+    <div class="strip" id="strip"><span class="dim">reading the workspace…</span></div>
+    <div id="flash" hidden></div>
+    <div id="dlg" class="dlg-shade" hidden></div>
+    <main>
+      {# 1 Main: the strategies over the accounts on the left (a third), the highlighted
+         strategy (or account) on the right, full height #}
+      <div data-tab="main" class="screen" id="main">
+        <div class="col" id="ov-left">
+          <section class="pane" id="ov-strat" tabindex="-1">
+            <div class="title">Strategies</div>
+            <div class="ctl"><span class="sp"></span><button data-cmd="new-strategy" id="ov-add">New Strategy</button></div>
+            <div class="menu" id="ov-add-menu" hidden><div class="title">Add a strategy</div><div class="list" id="ov-add-list"></div></div>
+            <div class="body" id="ov-strat-body"></div>
+          </section>
+          <section class="pane" id="ov-low" tabindex="-1">
+            <div class="title">Accounts</div>
+            <div class="body" id="ov-acct-body"></div>
+          </section>
+        </div>
+        <section class="pane" id="ov-chart" tabindex="-1">
+          <div class="title" id="ov-title">Overview</div>
+          <div class="rtabs" id="ov-tabs"></div>
+          <div class="ctl" id="bot-ctl"></div>
+          <div class="ctl" id="bot-save-ctl" hidden></div>
+          {# the chart: built once, never redrawn by the page (panel_chart.js owns it) #}
+          <div class="host" id="ov-chart-host">{% include "_chart.html" %}</div>
+          <div class="host scroll" id="ov-text" hidden></div>
+          <div class="host scroll" id="ov-account" hidden></div>
+          <div class="host scroll md" id="ov-docs" hidden></div>
+          <div class="host" id="ov-settings" hidden>
+            {# the strategy's settings form: drawn when it changes, never by the refresh #}
+            <div class="scroll" id="side-form"></div>
+            <div class="ctl" id="bot-changes"></div>
+            <div class="loghead">CONSOLE</div>
+            <pre class="log" id="bot-log"></pre>
+          </div>
+        </section>
+      </div>
+      {# 2 Strategies: the templates and the saved strategies, and the chosen one's detail #}
+      <div data-tab="str" class="screen" id="str" hidden>
+        <section class="pane" id="ns-left" tabindex="-1">
+          <div class="title">Strategies</div>
+          <div class="ctl"><span class="sp"></span><button data-cmd="pkg-import">Import</button><button data-cmd="str-reload">Reload</button></div>
+          <div class="body" id="ns-tree"></div>
+        </section>
+        <section class="pane" id="ns-right" tabindex="-1">
+          <div class="title">Detail</div>
+          <div class="body" id="ns-detail"></div>
+        </section>
+      </div>
+      {# 3 Gateways: the list, and the chosen one's detail, settings and console #}
+      <div data-tab="gw" class="screen" id="gw" hidden>
+        <section class="pane" id="gw-list" tabindex="-1">
+          <div class="title">Gateways</div>
+          <div class="ctl"><span class="sp"></span><button data-cmd="gw-remote">Add remote</button><button data-cmd="gw-new">New gateway</button></div>
+          <div class="body" id="gw-table"></div>
+        </section>
+        <section class="pane" id="gw-detail" tabindex="-1">
+          <div class="title">Detail</div>
+          <div class="ctl" id="gw-ctl"></div>
+          <div class="scroll" id="gw-info"></div>
+          <div class="pane" id="ib-screen" hidden></div>
+          {# a gateway's settings form: drawn when it changes, never by the refresh #}
+          <div id="gw-form"></div>
+          <div class="loghead">CONSOLE</div>
+          <pre class="log" id="gw-log"></pre>
+        </section>
+      </div>
+      {# 4 Reporting: the daily realized PnL over the last 30 days, by date and by strategy #}
+      <div data-tab="pnl" class="screen" id="pnl" hidden>
+        <section class="pane" id="pnl-chart" tabindex="-1">
+          <div class="title">Daily realized PnL — last 30 days</div>
+          <div id="pnl-cap"></div>
+          <canvas id="pnl-spark"></canvas>
+        </section>
+        <section class="pane" id="pnl-days" tabindex="-1">
+          <div class="title">By date</div>
+          <div class="body" id="pnl-days-body"></div>
+        </section>
+        <section class="pane" id="pnl-totals" tabindex="-1">
+          <div class="title">Totals — 30 days</div>
+          <div class="body" id="pnl-totals-body"></div>
+        </section>
+      </div>
+      <div data-tab="sys" class="screen one" id="sys" hidden>
+        <section class="pane" tabindex="-1"><div class="title">System</div><div class="body page" id="sys-body"></div></section>
+      </div>
+      <div data-tab="set" class="screen one" id="set" hidden>
+        <section class="pane" tabindex="-1"><div class="title">Settings</div><div class="body page" id="set-body"></div></section>
+      </div>
+      <div data-tab="about" class="screen one" id="about" hidden>
+        <section class="pane" tabindex="-1"><div class="title">About</div><div class="body page" id="about-body"></div></section>
+      </div>
+    </main>
+    <script src="/panel-static/lightweight-charts/lightweight-charts.standalone.production.js"></script>
+    <script src="/panel-static/panel_chart.js?v={{ v }}"></script>
+    <script src="/panel-static/panel_feed.js?v={{ v }}"></script>
+    <script src="/panel-static/panel_book.js?v={{ v }}"></script>
+    <script src="/panel-static/panel_web.js?v={{ v }}"></script>
+  </body>
+</html>

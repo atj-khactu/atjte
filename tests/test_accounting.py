@@ -31,6 +31,21 @@ class AvgCostTest(unittest.TestCase):
         self.assertAlmostEqual(acc["realized"], 20.0)
         self.assertEqual(acc["pos"], 0.0)
 
+    def test_a_seed_without_a_price_starts_at_the_first_fill(self):
+        # a spot inventory's seed has no entry price: its basis is the market
+        # when recording began, so selling it realizes the move since, not its
+        # whole value (USDC/EUR, 2026-12-15: 73,893 USDC read as +69,276 EUR)
+        acc = A.avg_cost([fill(5, "sell", 1000.0, 0.931), fill(6, "sell", 1000.0, 0.932)],
+                         pos0=73892.7, avg0=None)
+        self.assertAlmostEqual(acc["realized"], 1000.0 * 0.001)
+        self.assertAlmostEqual(acc["avg_price"], 0.931)
+        # an inferred or a transfer record is not a market price
+        tr = dict(fill(4, "buy", 5.0, 0.5), transfer=True)
+        acc = A.avg_cost([tr, fill(5, "sell", 10.0, 0.93)], pos0=100.0, avg0=None)
+        self.assertAlmostEqual(acc["realized"], 10.0 * (0.93 - (100 * 0.93 + 5 * 0.5) / 105))
+        # no position, no seed price: as before
+        self.assertAlmostEqual(A.avg_cost([fill(1, "sell", 1.0, 2.0)])["realized"], 0.0)
+
     def test_short_and_crossing(self):
         acc = A.avg_cost([fill(1, "sell", 1, 100.0), fill(2, "buy", 2, 90.0)])
         self.assertAlmostEqual(acc["realized"], 10.0)     # short 1 @100 covered @90

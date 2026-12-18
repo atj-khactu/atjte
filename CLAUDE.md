@@ -10,6 +10,8 @@ Every page, dashboard, viewer or tool UI built for this repo, including throwawa
 
 For browser pages, link the shared stylesheet `private/research/_shared/atj.css` rather than writing a new
 palette. It mirrors the panel. If the panel's colours change, update it to match.
+The panel serves an identical copy at `src/atjte/panel/web_static/atj.css` (the web panel, `/web`, links it);
+change both together (`tests/test_panel_webapp.py` checks they are the same).
 
 **Palette**
 | Role | Colour |

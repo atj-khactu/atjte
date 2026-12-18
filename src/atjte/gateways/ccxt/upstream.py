@@ -175,7 +175,15 @@ class CcxtUpstream:
         return client_class_for(self.exchange_id)(
             api_key=creds.get("apiKey", ""), api_secret=creds.get("secret", ""),
             password=creds.get("password") or None, options=opts or None, nonce=nonce,
-            extra={"hostname": self.hostname} if self.hostname else None)
+            extra=self._extra(creds) or None)
+
+    def _extra(self, creds: dict) -> dict:
+        """The CCXT config beyond key / secret / password: the OKX region's
+        host, a key pair venue's private key (Revolut X)."""
+        out = {"hostname": self.hostname} if self.hostname else {}
+        if creds.get("privateKey"):
+            out["privateKey"] = creds["privateKey"]
+        return out
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     def start(self) -> None:
@@ -261,7 +269,7 @@ class CcxtUpstream:
                 on_raw_ticker=lambda t, s=symbol: self._ticker_in(s, t),
                 on_raw_fill=lambda t, a=account, s=symbol: self._fill_in(a, s, t),
                 nonce=self._nonces[account],
-                **({"extra": {"hostname": self.hostname}} if self.hostname else {}),
+                **({"extra": self._extra(creds)} if self._extra(creds) else {}),
                 **({"on_raw_book": lambda ob, s=symbol: self._book_in(s, ob)}
                    if self._h.get("book") is not None and not self._booked(symbol)
                    else {}),

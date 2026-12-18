@@ -1299,6 +1299,19 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _alert(level: str, title: str, text: str, key: str = "") -> None:
+    """An alert to the workspace's channels (:mod:`atjte.notify`): the
+    phone / PagerDuty. Sent on a thread of its own; never raises."""
+    try:
+        from atjte import notify
+        name = f"{PROJECT_DIR.name}/{STRATEGY_DIR.name}"
+        notify.send(level, f"{name}: {title}", text,
+                    key=f"bot:{name}:{key or title}", source=name,
+                    start=STRATEGY_DIR, log=_log)
+    except Exception as e:                                   # noqa: BLE001
+        _log(f"notify: not sent ({type(e).__name__}: {e})")
+
+
 def _log(msg: str) -> None:
     line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
     try:
@@ -5587,6 +5600,9 @@ class CrossExchangeEngine:
         if getattr(self, "_halt_reason", None):
             return
         self._halt_reason = why
+        _alert("critical", "TRADING HALTED",
+               f"{why}. Open orders cancelled, no order sent until a restart; the "
+               f"position and its hedge are left as they are.", "halt")
         _log(f"CRITICAL: TRADING HALTED — {why}. The bot keeps running but sends no order "
              f"(exits included); its open orders are cancelled, the position and its "
              f"{SYMBOL_MT5} hedge left as they are. Check {SYMBOL_VENUE} against the hedge "
@@ -5969,6 +5985,15 @@ class CrossExchangeEngine:
         the margin de-risk trigger. Runs on the slow tick; the figures are
         accumulated as the bot trades, so unlike ``sample_project``'s
         30 s ``get_daily_pnl_usd`` poll this costs no venue round-trip."""
+        try:
+            from atjte.gateways.fix.client import risk_halt
+            gw_halt = risk_halt()
+        except Exception:                                    # noqa: BLE001
+            gw_halt = None
+        if gw_halt:
+            # the gateway's own risk limit (atjte.gateways.risk) refused an
+            # order: none will pass until its next day or a reset — stop here too
+            self._halt(f"the gateway's risk limit — {gw_halt[:300]}")
         self._roll_day()
         self._accrue_funding()
         self._poll_funding_history(now)
@@ -6010,6 +6035,8 @@ class CrossExchangeEngine:
                 if r not in self.risk_reasons:
                     _log(f"RISK: {r} — CLOSE-ONLY for the rest of the day "
                          f"(exits keep quoting; the day roll clears it)")
+                    _alert("warning", "daily limit, close-only",
+                           f"{r} — close-only for the rest of the day", f"risk:{r[:40]}")
             self.risk_reasons = reasons
             self._persist_position()    # the latches survive a restart
         self.delivery_close_reason = self._delivery_close(now)

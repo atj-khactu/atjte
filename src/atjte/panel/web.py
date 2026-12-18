@@ -41,8 +41,10 @@ authenticator-app code and an IP allowlist (:mod:`atjte.panel.auth`).
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -124,6 +126,13 @@ class PanelServer(Server):
         #: the candle fetches: cache file -> {"task", "error", "t"}
         self._fetches: dict[str, dict] = {}
         self._fetch_lock = threading.Lock()
+        #: the web panel's snapshots (atjte.panel.webapp), made at first use
+        self._webapp = None
+        self._websys = None
+        #: the web panel's start / stop token: in its page, asked of every
+        #: POST /api/action (another site's page can neither read the page
+        #: nor send the header). New at every start of the server.
+        self._action_token = secrets.token_urlsafe(32)
 
     # ── who may in ───────────────────────────────────────────────────────────
     @staticmethod
@@ -197,7 +206,8 @@ class PanelServer(Server):
         # never runs a cached copy (its mtime changes with every edit)
         try:
             context["chart_v"] = int(max((PANEL_STATIC / f).stat().st_mtime
-                                         for f in ("panel_chart.js", "panel_feed.js", "panel_book.js")))
+                                         for f in ("panel_chart.js", "panel_chart.css", "panel_feed.js",
+                                                   "panel_book.js")))
         except OSError:
             context["chart_v"] = 0
         if self._via_tailscale(request):
@@ -249,6 +259,193 @@ class PanelServer(Server):
             if app_service is not None:
                 await app_service.stop()
         return websocket
+
+    # ── the web panel (read-only, so far) ────────────────────────────────────
+    @aiohttp_jinja2.template("web.html")
+    async def handle_web_index(self, request: web.Request):
+        """The panel as a web page (:mod:`atjte.panel.webapp`): on a phone and
+        on a desktop; figures only, no controls yet. ``/m`` is the same page."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        try:
+            v = int(max((PANEL_STATIC / f).stat().st_mtime
+                        for f in ("panel_web.js", "panel_web.css", "atj.css", "panel_chart.js",
+                                  "panel_chart.css", "panel_feed.js", "panel_book.js")))
+        except OSError:
+            v = 0
+        return {"favicon": brand.FAVICON_DATA_URI, "v": v, "title": APP_NAME,
+                "token": self._action_token,
+                # the Settings tab's font size, the Textual page's too (prefs)
+                "font_size": prefs.font_size(workspaces.current() or self.ws)}
+
+    def _web_workspace(self, request: web.Request):
+        """The page's workspace: the one it names, else the Settings tab's."""
+        raw = request.query.get("ws", "")
+        return self._workspace_named(raw) if raw else (workspaces.current() or self.ws)
+
+    async def handle_overview(self, request: web.Request):
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        from . import webapp
+        ws = self._web_workspace(request)
+        if ws is None:
+            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+        if self._webapp is None:
+            self._webapp = webapp.Snapshots()
+        loop = asyncio.get_running_loop()
+        doc = await loop.run_in_executor(None, self._webapp.snapshot, ws)
+        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+
+    async def handle_strategy(self, request: web.Request):
+        """One strategy's page: its state, its settings (secrets masked), its log."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        from . import webapp
+        ws = self._web_workspace(request)
+        if ws is None:
+            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+        key = request.query.get("key", "")
+        loop = asyncio.get_running_loop()
+        doc = await loop.run_in_executor(None, webapp.strategy_detail, ws, key)
+        if doc is None:
+            return web.json_response({"error": "no such strategy"}, status=404)
+        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+
+    async def handle_gateways(self, request: web.Request):
+        """The Gateways page: the gateways, IB Gateway, and the chosen one's page
+        (``?id=``): read-only, a secret never shown."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        from . import webapp
+        ws = self._web_workspace(request)
+        if ws is None:
+            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+        gid = request.query.get("id", "")
+        loop = asyncio.get_running_loop()
+        doc = await loop.run_in_executor(None, webapp.gateways_page, ws, gid)
+        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+
+    async def _web_read(self, request: web.Request, fn, *args):
+        """A read of the web panel's: the page's own address only, its
+        workspace, *fn* off the loop, None = 404."""
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        ws = self._web_workspace(request)
+        if ws is None:
+            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+        loop = asyncio.get_running_loop()
+        doc = await loop.run_in_executor(None, fn, ws, *args)
+        if doc is None:
+            return web.json_response({"error": "not found"}, status=404)
+        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+
+    async def handle_web_form(self, request: web.Request):
+        """A strategy's settings form (:func:`webactions.strategy_form`)."""
+        from . import webactions
+        return await self._web_read(request, webactions.strategy_form,
+                                    request.query.get("key", ""))
+
+    async def handle_web_docs(self, request: web.Request):
+        from . import webapp
+        return await self._web_read(request, lambda ws, k: (
+            None if (md := webapp.strategy_docs(ws, k)) is None else {"markdown": md}),
+            request.query.get("key", ""))
+
+    async def handle_web_gwform(self, request: web.Request):
+        """A gateway's settings form, or a new one's (``?kind=``)."""
+        from . import webactions
+        q = request.query
+        return await self._web_read(request, webactions.gateway_form, q.get("id", ""),
+                                    q.get("kind", ""), q.get("exchange", ""))
+
+    async def handle_web_system(self, request: web.Request):
+        from . import webapp
+        if self._websys is None:
+            self._websys = webapp.System()
+        return await self._web_read(request, self._websys.snapshot)
+
+    async def handle_web_settings(self, request: web.Request):
+        from . import webapp
+        return await self._web_read(request, lambda ws: {**webapp.settings_page(ws),
+                                                         "about": webapp.about()})
+
+    async def handle_web_account(self, request: web.Request):
+        """An account as its gateway publishes it, with its daily NAV
+        (:func:`webapp.account_page`): Main's right pane."""
+        from . import webapp
+        return await self._web_read(request, webapp.account_page, request.query.get("key", ""))
+
+    async def handle_web_strategies(self, request: web.Request):
+        from . import webapp
+        q = request.query
+        return await self._web_read(request, webapp.strategies_page, q.get("path", ""),
+                                    q.get("template", ""), q.get("name", ""))
+
+    def _who(self, request: web.Request) -> str:
+        """Who asked, for the audit: the Tailscale login, the signed-in Google
+        address, else this machine (a loopback page or an SSH tunnel)."""
+        user = (request.headers.get(TS_USER_HEADER) or "").strip()
+        if user:
+            return user
+        if self.gate is not None:
+            try:
+                sess = self.gate.session(request)
+                if sess and sess.get("email"):
+                    return str(sess["email"])
+            except Exception:                                # noqa: BLE001
+                pass
+        return "this machine"
+
+    async def handle_action(self, request: web.Request):
+        """Every change the web panel makes (:mod:`atjte.panel.webactions`):
+        start / stop, settings, strategies, gateways, the Settings tab. A POST
+        from the web panel's own page only: its address (Origin, never absent
+        here), the page's token in X-ATJ-Token, a JSON body. Every one is
+        written to the audit, refused ones too, with the NAMES of what it
+        changed, never a value."""
+        from . import webactions, webapp
+        if not self._own(request):
+            raise web.HTTPForbidden(text=REFUSED)
+        origin = (request.headers.get("Origin") or "").lower()
+        if origin != self._base_url(request).lower():
+            raise web.HTTPForbidden(text="a change comes from the panel's own page only")
+        if not hmac.compare_digest(request.headers.get("X-ATJ-Token", ""), self._action_token):
+            raise web.HTTPForbidden(text="the page is out of date: reload it")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(text="JSON only")
+        if (request.content_length or 0) > 512 * 1024:
+            raise web.HTTPRequestEntityTooLarge(max_size=512 * 1024,
+                                                actual_size=request.content_length)
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"error": "not JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "not an object"}, status=400)
+        ws = self._workspace_named(str(body.get("ws") or "")) if body.get("ws") \
+            else (workspaces.current() or self.ws)
+        if ws is None:
+            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+        who = self._who(request)
+        loop = asyncio.get_running_loop()
+        try:
+            msg = await loop.run_in_executor(None, webactions.run, ws, body)
+            ok, status = True, 200
+        except webapp.ActionError as e:
+            msg, ok, status = str(e), False, 409
+        except Exception as e:                               # noqa: BLE001
+            msg, ok, status = f"{type(e).__name__}: {e}"[:400], False, 500
+        entry = {"who": who, **webactions.audit_entry(body), "ok": ok, "message": msg[:600]}
+        await loop.run_in_executor(None, webapp.audit, ws, entry)
+        what = " ".join(str(entry.get(k)) for k in ("action", "what", "id") if entry.get(k))
+        mode = f" ({entry['mode']})" if entry.get("mode") else ""
+        try:                                     # a console that cannot print "▸" (cp1252)
+            self.console.print(f"web panel: {who}: {what}{mode}: "
+                               f"{'ok' if ok else 'refused'}: {msg}")
+        except (UnicodeError, OSError):
+            pass                                 # the audit has it; the answer stands
+        return web.json_response({"ok": ok, "message": msg} if ok else {"error": msg},
+                                 status=status, headers={"Cache-Control": "no-store"})
 
     # ── the chart ────────────────────────────────────────────────────────────
     async def handle_chart(self, request: web.Request):
@@ -473,6 +670,20 @@ class PanelServer(Server):
         app.router.add_get("/api/chart", self.handle_chart)
         app.router.add_get("/api/feed", self.handle_feed)
         app.router.add_get("/api/book", self.handle_book)
+        # the web panel: read-only figures (atjte.panel.webapp); /m on a phone
+        app.router.add_get("/web", self.handle_web_index)
+        app.router.add_get("/m", self.handle_web_index)
+        app.router.add_get("/api/overview", self.handle_overview)
+        app.router.add_get("/api/strategy", self.handle_strategy)
+        app.router.add_get("/api/gateways", self.handle_gateways)
+        app.router.add_post("/api/action", self.handle_action)
+        app.router.add_get("/api/form", self.handle_web_form)
+        app.router.add_get("/api/docs", self.handle_web_docs)
+        app.router.add_get("/api/gwform", self.handle_web_gwform)
+        app.router.add_get("/api/system", self.handle_web_system)
+        app.router.add_get("/api/settings", self.handle_web_settings)
+        app.router.add_get("/api/strategies", self.handle_web_strategies)
+        app.router.add_get("/api/account", self.handle_web_account)
         # IB Gateway's screen on the Gateways page (atjte.panel.ibgw): the
         # VNC stream over this server's websocket, the viewer from the novnc
         # package; both behind the same sign-in as everything else

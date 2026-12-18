@@ -502,7 +502,7 @@ class Gate:
         (the API, a websocket) is refused."""
         if request.method == "GET" and request.headers.get("Upgrade", "").lower() \
                 != "websocket" and not request.path.startswith(("/api/", "/ws")):
-            nxt = request.path if request.path in ("/", "/simulator", "/backtester") else "/"
+            nxt = request.path if request.path in ("/", "/web", "/m", "/simulator", "/backtester") else "/"
             raise web.HTTPFound(f"{self.base_url(request)}{page}?" + urlencode({"next": nxt}))
         raise web.HTTPUnauthorized(text="sign in first")
 

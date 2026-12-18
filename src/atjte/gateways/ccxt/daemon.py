@@ -162,11 +162,38 @@ def main(argv=None) -> int:
                                                "markets": market_rows(up)})
     except Exception as e:                                   # noqa: BLE001 (only the panel's)
         log(f"{cfg.name}: cannot write {C.MARKETS_NAME}: {e}")
+    # the gateway's own risk limits (atjte.gateways.risk): built before the
+    # gateway, whose gate and fills it serves; it cancels through the gateway
+    from atjte.gateways import risk as R
+    from .gateway import GatewayRefusal
+    holder: dict = {}
+    nav = None
+
+    def _usd_per(account: str) -> dict:
+        d = (nav.days.get(account) or {}) if nav is not None else {}
+        return d.get("usd_per") or {}
+
+    def _alert(level: str, title: str, text: str, key: str = "", resolve: bool = False):
+        from atjte import notify
+        notify.send(level, title, text, key=key, resolve=resolve,
+                    source=f"gateway {cfg.name}", start=cfg.dir, log=log)
+
+    risk = R.GatewayRisk(cfg.dir, cfg.risk, name=cfg.name,
+                         cancel=lambda a: holder["gw"].cancel_account_orders(a),
+                         notify=_alert, rates=_usd_per,
+                         refusal=lambda t: GatewayRefusal(t, R.ERROR_TYPE), log=log)
+    if cfg.risk.any:
+        log(f"{cfg.name}: risk limits — " + ", ".join(
+            f"{k} {v}" for k, v in cfg.risk.as_dict().items() if v is not None))
+    for a, st in risk.accounts.items():
+        if st.get("halted"):
+            log(f"{cfg.name}: risk: {a} is HALTED since {st.get('halted_t')}: {st['halted']}")
     gw = CcxtGateway(up, port=cfg.listen_port, token=cfg.token,
                      owners_file=cfg.dir / C.OWNERS_NAME,
                      allowed_clients=set(cfg.clients), msgs_per_min=cfg.msgs_per_min,
                      max_inflight=cfg.max_inflight, account_dms_s=cfg.account_dms_s,
-                     log=log)
+                     log=log, risk=risk)
+    holder["gw"] = gw
     gw.start()
     from atjte.gateways.accounts import AccountPublisher
     build = gw.account_snapshot
@@ -179,7 +206,11 @@ def main(argv=None) -> int:
         nav = ND.NavDay(cfg.dir, ND.okx_ledger(lambda a, w, x: up.read(a, w, x)),
                         rates=lambda a: ND.usd_rates((_read(a, "fetch_balance", {}) or {}).get("info")),
                         log=log)
-        build = lambda: nav.annotate(gw.account_snapshot())        # noqa: E731
+        if cfg.risk.drawdown is not None:
+            # every snapshot reads the transfers too: a deposit is netted out
+            # before the drawdown can see it (risk's confirmation covers the rest)
+            nav.flows_every_s = cfg.accounts_every_s
+        build = lambda: risk.on_snapshot(nav.annotate(gw.account_snapshot()))  # noqa: E731
     accounts = AccountPublisher(cfg.dir, build, name=cfg.name, venue="ccxt",
                                 every_s=cfg.accounts_every_s,
                                 enabled=cfg.publish_accounts, log=log)
@@ -208,6 +239,8 @@ def main(argv=None) -> int:
                                             "reason": "" if ready else "a stream is down",
                                             "last_error": ups.get("last_error", "")},
                                 **s})
+            risk.check_reset_signal()
+            risk.check_stale()
             if SD.daemon_tick(cfg.dir, gw.cancel_bot_orders, lease, log):
                 break
             if stop_requested(cfg.dir):

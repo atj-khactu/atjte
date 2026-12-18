@@ -20,6 +20,10 @@ with no UI (the form is :mod:`atjte.panel.gateway_form`).
   bots read). Refused when another listed workspace holds the same
   account / key / terminal (:func:`atjte.gateways.identity.clashes`), and
   undone when the gateway's own loader refuses what was written.
+- **Key pair** (a venue that signs with a key pair the user makes: Revolut
+  X): Generate keys writes a new private key to the gateway's own
+  ``gateway.env`` (:mod:`atjte.gateways.keypair`); the panel only ever shows
+  its PUBLIC half, to paste where the venue's API key is made.
 """
 from __future__ import annotations
 
@@ -39,6 +43,7 @@ from typing import Any, Optional
 from .. import credentials, literals
 from .. import gateways as _gw
 from ..gateways import identity
+from ..gateways import keypair as _keypair
 from . import data, procs
 
 REMOVED_DIR = "_removed"
@@ -301,6 +306,15 @@ KINDS: dict[str, Kind] = {k.id: k for k in (
         Field("api_secret", "API secret", "key", "secret", required=True),
         Field("api_password", "Passphrase", "key", "secret",
               hint="only where the exchange has one (OKX)"),
+        # the gateway's own risk limits (atjte.gateways.risk): a second line
+        # behind each bot's — empty = that limit off
+        Field("risk_max_daily_drawdown", "Max daily drawdown", "json",
+              hint="the account's day PnL (net of deposits) this far below the day's "
+                   "high halts it: USD, or % of the day's opening NAV (1%); empty = off"),
+        Field("risk_max_daily_volume_usd", "Max daily volume (USD)", "json", "number",
+              hint="the account's fills of the day; empty = off"),
+        Field("risk_max_hourly_volume_usd", "Max hourly volume (USD)", "json", "number",
+              hint="the account's fills of the last 60 min; empty = off"),
     )),
     Kind("atjfeed", "ATJ Feed (aggregated spot data)", "atjfeed_gateway_token", 5680, (
         Field("bases", "Coins", "json", "list", default=("BTC",),
@@ -339,8 +353,107 @@ def ccxt_exchanges() -> tuple[str, ...]:
 
 def shows(kind: str, key: str, exchange: str) -> bool:
     """Does the form show field *key* for a *kind* gateway on *exchange*?
-    (The CCXT ``region`` is OKX's alone.)"""
-    return not (kind == "ccxt" and key == "region" and exchange != "okx")
+    (The CCXT ``region`` is OKX's alone; a key pair venue has no API secret
+    or passphrase: its private key is generated, never typed.)"""
+    if kind != "ccxt":
+        return True
+    if key in ("region", "risk_max_daily_drawdown"):
+        return exchange == "okx"          # the drawdown reads OKX's day NAV (nav_day)
+    if key in ("api_secret", "api_password"):
+        return not keypair_algorithm(exchange)
+    return True
+
+
+def required(kind: str, f: Field, exchange: str) -> bool:
+    """Must *f* be filled in to save? A key pair venue's API key is not: it is
+    made on the venue's site FROM the public key Generate keys makes after
+    the gateway exists (until it is saved the gateway does not start)."""
+    if kind == "ccxt" and f.key == "api_key" and keypair_algorithm(exchange):
+        return False
+    return f.required
+
+
+def shown_fields(kind: str, exchange: str) -> tuple[str, ...]:
+    """The keys of the fields the form shows for *exchange* (a change of
+    exchange that changes them redraws the form)."""
+    return tuple(f.key for f in KINDS[kind].fields if shows(kind, f.key, exchange))
+
+
+def keypair_algorithm(exchange: str) -> str:
+    """The key pair a CCXT exchange signs with ("ed25519"), "" for none."""
+    from .. import venues
+    return venues.venue(exchange).keypair if venues.is_supported(exchange) else ""
+
+
+def keypair_of(g: data.Gateway) -> Optional[dict]:
+    """A key pair gateway's key, for the Detail pane: ``{"algorithm", "name"
+    (its gateway.env NAME), "public" (PEM, or None before Generate keys),
+    "error"}`` — never the private key. None: the gateway has no key pair."""
+    if g.remote is not None or g.kind != "ccxt":
+        return None
+    raw, env = _read(g.dir)
+    alg = keypair_algorithm(str(raw.get("exchange") or ""))
+    if not alg:
+        return None
+    name = _keypair.env_name(str(raw.get("exchange")))
+    out = {"algorithm": alg, "name": name, "public": None, "error": ""}
+    stored = env.get(name) or ""
+    if stored:
+        try:
+            out["public"] = _keypair.public_pem(stored)
+        except _keypair.KeyPairError as e:
+            out["error"] = str(e)
+    return out
+
+
+def risk_of(g: data.Gateway) -> Optional[dict]:
+    """A gateway's risk limits as it runs them (``gateway_state.json``:
+    ``{"limits", "on", "accounts": {name: {...}}}``), else as configured
+    (``{"limits", "on", "accounts": {}}``); None for a gateway without them."""
+    st = g.state.get("risk") if g.running else None
+    if isinstance(st, dict):
+        return st
+    if g.kind != "ccxt":
+        return None
+    from ..gateways import risk as _risk
+    try:
+        lim = _risk.settings(g.config or {})
+    except _risk.RiskConfigError:
+        return None
+    return {"limits": lim.as_dict(), "on": lim.any, "accounts": {}}
+
+
+def risk_halted(g: data.Gateway) -> list[str]:
+    """The accounts the running gateway has halted for its risk limits."""
+    r = risk_of(g) or {}
+    return [a for a, st in (r.get("accounts") or {}).items() if (st or {}).get("halted")]
+
+
+def reset_risk(g: data.Gateway, account: str = "") -> str:
+    """The gateway lifts its risk halt (all accounts, or *account*) at its
+    next second: ``risk_reset.signal`` in its folder."""
+    from ..gateways import risk as _risk
+    if g.remote is not None:
+        raise SetupError("a remote gateway is reset on its own host's panel")
+    if not g.running:
+        raise SetupError(f"{g.name} is not running: its halt is lifted when it is reset "
+                         f"running, or at the next day")
+    (g.dir / _risk.RESET_NAME).write_text(account, encoding="utf-8")
+    return (f"Reset sent: {g.name} accepts orders again on "
+            f"{account or 'every account'}. The day's figures are kept, so a limit still "
+            f"reached halts it again at once.")
+
+
+def generate_keypair(g: data.Gateway) -> str:
+    """A new private key in the gateway's ``gateway.env`` (the one there is
+    replaced: an API key made from the old public key stops working)."""
+    kp = keypair_of(g)
+    if kp is None:
+        raise SetupError(f"{g.name} does not sign with a key pair")
+    set_env(g.dir / ENV, {kp["name"]: _keypair.generate(kp["algorithm"])})
+    again = " — restart the gateway to use it" if g.running else ""
+    return (f"✓ new {kp['algorithm']} key pair: copy the public key to the venue and make "
+            f"the API key from it, then save that API key here{again}")
 
 
 def options(f: Field) -> tuple:
@@ -564,6 +677,10 @@ def _write(ws, k: Kind, folder: Path, values: dict, *, create: bool) -> list[str
             v = v.strip()
         if f.create_only and not create:
             continue
+        if not shows(k.id, f.key, str(raw.get("exchange") or "")):
+            continue                              # not this exchange's (OKX's region,
+                                                  # a key pair venue's secret)
+        exchange = str(raw.get("exchange") or "")
         if f.where == "json":
             if f.kind == "number":
                 raw[f.key] = _number(f, v) if v not in (None, "") else f.default
@@ -590,14 +707,21 @@ def _write(ws, k: Kind, folder: Path, values: dict, *, create: bool) -> list[str
             if v:
                 updates[nm] = str(v)
             elif f.kind != "secret":
-                if f.required:
+                if required(k.id, f, exchange):
                     raise SetupError(f"{f.label} is required")
                 if env.get(nm):
                     updates[nm] = None            # a plain field emptied: removed
-            elif f.required and not env.get(nm):
+            elif required(k.id, f, exchange) and not env.get(nm):
                 raise SetupError(f"{f.label} is required")
     if k.id == "ccxt" and not shows(k.id, "region", str(raw.get("exchange") or "")):
         raw.pop("region", None)                  # an OKX setting: the config refuses it elsewhere
+        raw.pop("risk_max_daily_drawdown", None)
+    if k.id == "ccxt":
+        from ..gateways import risk as _risk
+        for key in _risk.KEYS:
+            if raw.get(key) in ("", None):
+                raw.pop(key, None)               # off: not written at all
+        _risk.settings(raw, SetupError)          # a bad value refused here, not at start
     if k.id == "hyperliquid":
         main = updates.get("hyperliquid_wallet_address")
         if main:

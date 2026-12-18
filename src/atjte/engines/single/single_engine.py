@@ -477,6 +477,28 @@ def _log(msg: str) -> None:
     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
 
 
+def _alert(level: str, title: str, text: str, key: str = "") -> None:
+    """An alert to the workspace's channels (:mod:`atjte.notify`): the
+    phone / PagerDuty. Sent on a thread of its own; never raises."""
+    try:
+        from atjte import notify
+        name = f"{PROJECT_DIR.name}/{STRATEGY_DIR.name}"
+        notify.send(level, f"{name}: {title}", text,
+                    key=f"bot:{name}:{key or title}", source=name,
+                    start=STRATEGY_DIR, log=_log)
+    except Exception as e:                                   # noqa: BLE001
+        _log(f"notify: not sent ({type(e).__name__}: {e})")
+
+
+def _gateway_risk_halt() -> Optional[str]:
+    """The gateway's risk halt this bot was told of (:mod:`atjte.gateways.risk`)."""
+    try:
+        from atjte.gateways.fix.client import risk_halt
+        return risk_halt()
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
 def _atomic_write(path: Path, obj: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2, default=str), encoding="utf-8")
@@ -1556,6 +1578,12 @@ class SingleExchangeEngine:
             self._pull_all("bad orders")
             self.intended = []
             return
+        gw_halt = _gateway_risk_halt()
+        if gw_halt:
+            # the gateway's own risk limit refused an order: nothing will pass
+            # until its next day or a reset on the panel — stop here too
+            self.disable_trading(f"the gateway's risk limit — {gw_halt[:300]}")
+            return
         pnl, volume = self._day_totals()
         volume -= getattr(self, "volume_base", 0.0)
         if self._check_drawdown(pnl, time.time()):
@@ -1578,6 +1606,8 @@ class SingleExchangeEngine:
         if self.limit_reasons and not self.book.halted:
             self.book.halted = "; ".join(self.limit_reasons)
             _log(f"daily limit: {self.book.halted} — close-only until the next risk day")
+            _alert("warning", "daily limit, close-only",
+                   f"{self.book.halted} — close-only until the next risk day", "daily_limit")
             self._save_book()
         close_only = CLOSE_ONLY or bool(self.book.halted) or confirming
         for name, lg in legs.items():
@@ -2385,6 +2415,9 @@ class SingleExchangeEngine:
         self.trading_disabled = why
         _log(f"TRADING DISABLED by the strategy: {why} — every order pulled, none sent "
              f"until the bot is restarted")
+        _alert("critical", "TRADING DISABLED",
+               f"{why} — every order pulled, none sent until the bot is restarted. "
+               f"The position is left as it is.", "disabled")
         self._pull_all("disabled by the strategy")
         self.intended = []
         for lg in self._legs():
@@ -2452,6 +2485,7 @@ class SingleExchangeEngine:
             self.error_stop = (f"{self.errors_in_a_row} order errors in a row "
                                f"(MAX_ORDER_ERRORS_IN_A_ROW) — last: {str(what)[:300]}")
             _log(f"STOPPING: {self.error_stop}")
+            _alert("critical", "STOPPING", self.error_stop, "error_stop")
 
     def order_ok(self) -> None:
         self.errors_in_a_row = 0

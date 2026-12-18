@@ -1,0 +1,52 @@
+{# The strategy chart's markup, drawn by panel_chart.js / panel_feed.js / panel_book.js:
+   included by app_index.html (the Textual page) and web.html (the web panel). #}
+<div id="ch" hidden>
+  <div id="ch-spin" hidden><i></i><span>loading…</span></div>
+  <div id="ch-head">
+    <span id="ch-title"></span>
+    <span id="ch-tools"></span>
+    <span id="ch-status"></span>
+  </div>
+  <div id="ch-feed">
+    <div id="chf-head">
+      <span><span class="chf-lbl">Range</span><select class="ch-select" id="chf-window" title="the time shown"></select></span>
+      <span><span class="chf-lbl">Timeframe</span><select class="ch-select" id="chf-tf" title="one point per bar, its last sample (raw: every sample, 0.2 s; past 15 min: 1m only)"></select></span>
+      <label><input type="checkbox" id="chf-trades"> show trades</label>
+      <span id="chf-status"></span>
+    </div>
+    <div id="chf-body">
+      <div id="chf-charts">
+        <div class="chf-pane" id="chf-p1"><span class="t">market vs fair value</span>
+          <div class="chf-legend" id="chf-legend"></div><canvas id="chf-price"></canvas></div>
+        <div class="chf-pane" id="chf-p2"><span class="t" id="chf-p2-title">Spread</span>
+          <div class="chf-legend" id="chf-legend2"></div><canvas id="chf-prem"></canvas></div>
+      </div>
+      <div class="chf-pane" id="chf-book"><span class="t">market</span>
+        <div id="chb-head"><span class="ch-seg" id="chb-tabs"><span class="ch-tool on" data-tab="book">Order book</span><span
+          class="ch-tool" data-tab="trades">Time &amp; sales</span></span></div>
+        <div id="chb-status"></div>
+        <table id="chb-table"><thead><tr><th>Price</th><th class="chb-unit">Size</th><th>Total</th><th></th></tr></thead>
+          <tbody id="chb-asks"></tbody><tbody id="chb-mid"></tbody><tbody id="chb-bids"></tbody></table>
+        <div id="chs-wrap" hidden><table id="chs-table"><thead><tr><th class="l">Time</th><th>Price</th><th class="chb-unit">Size</th><th></th></tr></thead>
+          <tbody id="chs-rows"></tbody></table></div>
+      </div>
+    </div>
+  </div>
+  <div id="chf-tip" hidden></div>
+  <div id="ch-price"><div id="ch-legend" class="ch-legend"></div></div>
+  <div id="ch-pos"><div id="ch-pos-head"></div><table id="ch-pos-table"></table>
+    <div class="sec-head" id="ch-vwap-head"></div><table id="ch-vwap-table"></table>
+    <div class="sec-head" id="ch-risk-head"></div><table id="ch-risk-table"></table>
+    <div class="sec-head" id="ch-ord-head"></div><table id="ch-ord-table"></table>
+    <div class="sec-head" id="ch-fill-head"></div><table id="ch-fill-table"></table>
+  </div>
+  <div id="ch-pnl-box">
+    <div id="ch-pnl-legend" class="ch-legend"></div>
+    <div id="ch-pnl" class="ch-pnl-plot"></div>
+    <div id="ch-cum-legend" class="ch-legend"></div>
+    <div id="ch-cum" class="ch-pnl-plot"></div>
+    <div id="ch-nav-legend" class="ch-legend"></div>
+    <div id="ch-nav" class="ch-pnl-plot"><div id="ch-nav-empty" class="ch-empty">the gateway keeps no NAV for this account</div></div>
+    <div id="ch-pnl-empty">no realized PnL in this window</div>
+  </div>
+</div>

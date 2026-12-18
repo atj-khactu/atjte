@@ -148,7 +148,8 @@ class GatewayForm(Vertical):
                 if isinstance(v, (list, tuple)):
                     v = ", ".join(map(str, v))
                 w = self._input(f.key, "" if v is None else str(v))
-            row(f.key, f.label + (" *" if f.required else ""), w)
+            row(f.key, f.label + (" *" if ctl.required(g.kind, f, str(values.get("exchange")
+                                                                     or "")) else ""), w)
         self._fit_boxes(boxes)
         rows.mount_all(out)
         self.call_after_refresh(self._baseline)
@@ -214,7 +215,7 @@ class GatewayForm(Vertical):
                 if isinstance(v, (list, tuple)):
                     v = ", ".join(map(str, v))
                 w = self._input(f.key, "" if v is None else str(v))
-            row(f.key, f.label + (" *" if f.required else ""), w)
+            row(f.key, f.label + (" *" if ctl.required(kind, f, exchange) else ""), w)
         self._fit_boxes(boxes)
         rows.mount_all(out)
         self._bar()
@@ -232,8 +233,10 @@ class GatewayForm(Vertical):
             key = w.id[5:]
             was = str(d["values"].get(key) or "")
             d["values"][key] = w.value
-            # the exchange decides which rows show (OKX's Region): redraw
-            if key == "exchange" and ((was or "kraken") == "okx") != (str(w.value) == "okx"):
+            # the exchange decides which rows show (OKX's Region, a key pair
+            # venue's missing secret): redraw when they change
+            if key == "exchange" and (ctl.shown_fields(d["kind"], was or "kraken")
+                                      != ctl.shown_fields(d["kind"], str(w.value or ""))):
                 self.call_later(self._redraw_draft)
 
     def _redraw_draft(self) -> None:

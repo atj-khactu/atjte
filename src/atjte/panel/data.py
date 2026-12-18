@@ -944,6 +944,25 @@ def nav_today(s: Strategy, g: Optional[Gateway], now: Optional[float] = None) ->
             "since": _num(d.get("since")), "midnight": bool(d.get("midnight"))}
 
 
+def attach_nav_today(strats: dict, status: dict, gws: list[Gateway], sgw: dict,
+                     now: Optional[float] = None) -> None:
+    """Set each strategy's ``status[key]["nav_today"]``: its account's NAV
+    change today (:func:`nav_today`), only for the account's ONE live bot.
+    A dry-run bot, or one of several live bots on the account, keeps its own
+    day PnL, because the account's NAV also moves with the other bots' trades."""
+    by_name = {g.name: g for g in gws}
+    live_on: dict = {}
+    for k, s in strats.items():
+        if status[k].get("live"):
+            acct = (sgw.get(k, ""), s.account or "main")
+            live_on[acct] = live_on.get(acct, 0) + 1
+    for k, s in strats.items():
+        acct = (sgw.get(k, ""), s.account or "main")
+        status[k]["nav_today"] = (nav_today(s, by_name.get(acct[0]), now)
+                                  if status[k].get("live") and live_on.get(acct) == 1
+                                  else None)
+
+
 def for_venue(gws: list[Gateway], exchange_id: str) -> list[Gateway]:
     """The gateways a Single-Exchange strategy on *exchange_id* can trade
     through: the venue's own gateway kind (a CCXT gateway on its exchange)."""

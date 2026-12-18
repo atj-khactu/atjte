@@ -273,6 +273,8 @@ ERROR_TYPES = ("unavailable",      # GatewayDown: nothing to send on
                "order_not_found",  # ccxt.OrderNotFound: GONE, drop the record
                "invalid_order",    # ccxt.InvalidOrder: the venue's own refusal
                "not_supported",    # ccxt.NotSupported: this dialect has no such op
+               "risk_halt",        # GatewayRiskHalt: the gateway's own risk limit
+                                   # (atjte.gateways.risk) — the bot stops trading
                "error")            # ccxt.ExchangeError: everything else
 
 

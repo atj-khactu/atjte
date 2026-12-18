@@ -1049,6 +1049,180 @@ class ControlTests(PanelBase):
                 self.assertEqual(form.g.name, "mt5_b")
         asyncio.run(go())
 
+    def test_a_key_pair_gateway_generates_and_copies_its_public_key(self):
+        """Revolut X: Generate keys and Copy public key on the Detail pane, for
+        a key pair venue only; the public key shows, the private never does;
+        a second Generate keys asks first."""
+        from unittest import mock
+        from textual.widgets import Button, Static
+        from atjte.panel import gateway_ctl as ctl
+        from atjte.panel.app import StrategyPanelApp
+        from atjte.panel.edit_screen import ConfirmScreen
+        from atjte.panel.gateway_form import GatewayForm
+        folder, _ = ctl.save(self.ws, "ccxt", "Revolut X", {"exchange": "revolutx"},
+                             create=True)
+
+        async def go():
+            app = StrategyPanelApp(self.ws)
+            async with app.run_test(size=(170, 45)) as pilot:
+                await pilot.pause(1.2)
+                await pilot.press("3")
+                await pilot.pause(0.8)
+                keys, copy = app.query_one("#gw-keys", Button), app.query_one("#gw-copy", Button)
+                self.assertTrue(keys.display and copy.display)
+                self.assertTrue(copy.disabled)                       # nothing to copy yet
+                info = lambda: str(app.query_one("#gw-info", Static).render())   # noqa: E731
+                self.assertIn("None yet: Generate keys", info())
+                form = app.query_one("#gw-form", GatewayForm)
+                self.assertTrue(form.query("#gf-f-api_key"))
+                self.assertFalse(form.query("#gf-f-api_secret"))     # no secret: the key pair
+                await pilot.click("#gw-keys")
+                await pilot.pause(0.8)
+                pub = ctl.keypair_of(app.selected_gateway())["public"]
+                self.assertTrue(pub)
+                self.assertIn(pub.splitlines()[1], info())
+                env = (folder / "gateway.env").read_text(encoding="utf-8")
+                private = next(x.split("=", 1)[1] for x in env.splitlines()
+                               if x.startswith("revolutx_private_key="))
+                self.assertNotIn(private[:30], info())
+                self.assertFalse(copy.disabled)
+                with mock.patch.object(app, "copy_text") as copied:
+                    await pilot.click("#gw-copy")
+                    await pilot.pause(0.3)
+                copied.assert_called_once_with(pub)
+                # again: asks first; Cancel keeps the key
+                await pilot.click("#gw-keys")
+                await pilot.pause(0.5)
+                self.assertTrue(len(app.screen.query(ConfirmScreen)))
+                await pilot.press("escape")
+                await pilot.pause(0.5)
+                self.assertEqual(ctl.keypair_of(app.selected_gateway())["public"], pub)
+        asyncio.run(go())
+
+        # a key/secret exchange's gateway has neither button
+        ctl.save(self.ws, "ccxt", "cb", {"exchange": "coinbase", "api_key": "K",
+                                         "api_secret": "S", "listen_port": "5655"},
+                 create=True)
+
+        async def other():
+            from textual.widgets import DataTable
+            app = StrategyPanelApp(self.ws)
+            async with app.run_test(size=(170, 45)) as pilot:
+                await pilot.pause(1.2)
+                await pilot.press("3")
+                await pilot.pause(0.8)
+                table = app.query_one("#t-gw", DataTable)
+                i = next(j for j, g in enumerate(app.data["gateways"]) if g.name == "cb")
+                table.move_cursor(row=i)
+                await pilot.pause(0.5)
+                self.assertFalse(app.query_one("#gw-keys", Button).display)
+                self.assertFalse(app.query_one("#gw-copy", Button).display)
+        asyncio.run(other())
+
+    def test_a_gateway_risk_halt_shows_and_resets(self):
+        """The gateway's own risk limits: set on its form (a bad value refused),
+        shown on the Detail pane, a halt in the list's STATUS, and Reset risk
+        halt asks first, then drops the reset signal into its folder."""
+        import json as _json
+        import time as _time
+        from textual.widgets import Button, DataTable, Static
+        from atjte.gateways import risk as R
+        from atjte.panel import gateway_ctl as ctl
+        from atjte.panel.app import StrategyPanelApp
+        from atjte.panel.edit_screen import ConfirmScreen
+        with self.assertRaises(ctl.SetupError):
+            ctl.save(self.ws, "ccxt", "okx bad", {"exchange": "okx", "api_key": "K",
+                                                  "api_secret": "S", "api_password": "P",
+                                                  "risk_max_daily_drawdown": "lots"},
+                     create=True)
+        folder, _ = ctl.save(self.ws, "ccxt", "okx main", {
+            "exchange": "okx", "api_key": "K", "api_secret": "S", "api_password": "P",
+            "listen_port": "5656", "risk_max_daily_drawdown": "1%",
+            "risk_max_hourly_volume_usd": "5000000"}, create=True)
+        raw = _json.loads((folder / "gateway.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw["risk_max_daily_drawdown"], "1%")
+        self.assertEqual(raw["risk_max_hourly_volume_usd"], 5000000)
+        self.assertNotIn("risk_max_daily_volume_usd", raw)              # empty: off, not written
+        acct = {"day": "2026-12-17", "halted": "daily drawdown 2,100.00 USD from the day's high",
+                "halted_t": _time.time(), "volume_usd": 4e7, "hour_volume_usd": 1e6,
+                "pnl": -1500.0, "peak": 600.0, "drawdown": 2100.0, "drawdown_limit_usd": 2000.0,
+                "nav_age_s": 12.0, "unpriced": [], "max_daily_drawdown": "1%",
+                "max_daily_volume_usd": None, "max_hourly_volume_usd": 5e6}
+        (folder / "gateway_state.json").write_text(_json.dumps({
+            "name": "okx_main", "pid": 1, "t": _time.time() + 3600, "listen_port": 5656,
+            "risk": {"on": True, "limits": {}, "accounts": {"main": acct}}}), encoding="utf-8")
+
+        async def go():
+            app = StrategyPanelApp(self.ws)
+            async with app.run_test(size=(170, 45)) as pilot:
+                await pilot.pause(1.2)
+                await pilot.press("3")
+                await pilot.pause(0.8)
+                table = app.query_one("#t-gw", DataTable)
+                i = next(j for j, g in enumerate(app.data["gateways"]) if g.dir == folder)
+                table.move_cursor(row=i)
+                await pilot.pause(0.6)
+                self.assertIn("RISK HALT", str(table.get_row_at(i)))
+                info = str(app.query_one("#gw-info", Static).render())
+                self.assertIn("RISK LIMITS", info)
+                self.assertIn("HALTED", info)
+                self.assertIn("2,100 of 2,000 USD", info)
+                reset = app.query_one("#gw-risk-reset", Button)
+                self.assertTrue(reset.display)
+                await pilot.click("#gw-risk-reset")
+                await pilot.pause(0.5)
+                self.assertTrue(len(app.screen.query(ConfirmScreen)))
+                await pilot.press("escape")                          # Cancel: nothing sent
+                await pilot.pause(0.4)
+                self.assertFalse((folder / R.RESET_NAME).exists())
+                await pilot.click("#gw-risk-reset")
+                await pilot.pause(0.5)
+                await pilot.click("#cf-go")
+                await pilot.pause(0.5)
+                self.assertTrue((folder / R.RESET_NAME).exists())
+        asyncio.run(go())
+
+    def test_notifications_on_the_settings_page(self):
+        """Settings → Notifications: a channel switched on and its level
+        changed (notify.json), its keys saved to env/.env and never shown
+        back, and Test sends to that channel alone."""
+        from unittest import mock
+        from textual.widgets import Button, Input, Static
+        from atjte import notify as N
+        from atjte.panel.app import StrategyPanelApp
+        sent = []
+
+        async def go():
+            app = StrategyPanelApp(self.ws)
+            async with app.run_test(size=(190, 60)) as pilot:
+                await pilot.pause(1.2)
+                await pilot.press("6")
+                await pilot.pause(0.6)
+                await pilot.click("#nt-on-pushover")
+                await pilot.pause(0.3)
+                self.assertTrue(N.load_config(self.ws)["channels"]["pushover"]["on"])
+                self.assertEqual(str(app.query_one("#nt-on-pushover", Button).label), "On")
+                await pilot.click("#nt-lv-pushover")                 # warning -> critical
+                await pilot.pause(0.3)
+                self.assertEqual(N.load_config(self.ws)["channels"]["pushover"]["level"],
+                                 "critical")
+                app.query_one("#nt-in-pushover_app_token", Input).value = "app-secret-123456"
+                app.query_one("#nt-in-pushover_user_key", Input).value = "user-secret-123456"
+                await pilot.click("#nt-save")
+                await pilot.pause(0.3)
+                env = self.ws.env_file.read_text(encoding="utf-8")
+                self.assertIn("pushover_app_token", env)
+                self.assertEqual(app.query_one("#nt-in-pushover_app_token", Input).value, "")
+                self.assertIn("set", app.query_one("#nt-in-pushover_app_token", Input).placeholder)
+                with mock.patch.object(N, "post", lambda u, b, h: (sent.append(u), (200, "{}"))[1]):
+                    await pilot.click("#nt-test-pushover")
+                    await pilot.pause(1.0)
+                self.assertEqual(sent, [N.PUSHOVER_URL])
+                note = str(app.query_one("#nt-note", Static).render())
+                self.assertIn("sent", note)
+                self.assertNotIn("app-secret-123456", note)
+        asyncio.run(go())
+
     def test_new_gateway_is_a_row(self):
         """New gateway adds a draft row (no dialog), set up on its Detail
         pane: Create makes it and highlights it, Discard drops the row."""

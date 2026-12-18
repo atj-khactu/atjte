@@ -254,8 +254,11 @@ class HlGateway:
                  max_inflight: int = 90, account_dms_s: float = 60.0,
                  network: str = "mainnet",
                  log: Optional[Callable[[str], None]] = None,
-                 clock=time.time) -> None:
+                 clock=time.time, risk=None) -> None:
         self.up = upstream
+        #: the gateway's own risk limits (:class:`atjte.gateways.risk.GatewayRisk`),
+        #: None = none: every place and amend passes its gate, every fill counts
+        self.risk = risk
         self.host, self.port = host, int(port)
         self._token = token
         self.slots = slots
@@ -646,6 +649,7 @@ class HlGateway:
             raise GatewayRefusal(f"{self.VENUE} orders are not sent IOC through this "
                                  f"gateway", "not_supported")
         if op == P.PLACE:
+            self._risk_gate(c.account)
             self._quota_gate(c.account, exit_=bool(msg.get("reduce_only")))
             cid = self._ids.next(c.slot)
             # the budget BEFORE the in-flight slot: an order waiting for
@@ -661,6 +665,14 @@ class HlGateway:
                       bool(msg.get("post_only", True)), bool(msg.get("reduce_only")))
             self.counters["placed"] += 1
             self._invalidate(c.account)
+            # a place that passed the gate as a risk halt began: its sweep may
+            # have run before this order was owned, so it comes down here
+            if self.risk is not None and o.get("id") and self.risk.halted(c.account):
+                try:
+                    self._cancel_ids(c.account, c.symbol, [str(o["id"])])
+                except Exception as e:                       # noqa: BLE001
+                    self._log(f"{self.LABEL}: risk halt: order {o.get('id')} placed as "
+                              f"the halt began not cancelled ({e})")
             return o
         if op == P.AMEND:
             if not self.SUPPORTS_AMEND:
@@ -668,6 +680,7 @@ class HlGateway:
                                      f"gateway — cancel and place", "not_supported")
             oid = str(msg.get("order_id") or "")
             owned = self._mine(c, oid)
+            self._risk_gate(c.account)
             self._quota_gate(c.account, exit_=owned.reduce_only)
             cid = self._ids.next(c.slot)
             amount = (float(msg["amount"]) if msg.get("amount") is not None
@@ -816,6 +829,11 @@ class HlGateway:
         engine books it exactly as before."""
         self.counters["fills"] += 1
         self._invalidate(account)
+        if self.risk is not None:
+            try:
+                self.risk.on_fill(account, trade)
+            except Exception as e:                      # noqa: BLE001 (never the routing)
+                self._log(f"{self.LABEL}: risk: fill {trade.get('id')} not counted ({e})")
         target = next((c for c in list(self._clients.values())
                        if c.account == account and c.symbol == trade.get("symbol")
                        and not c.reaped and not c.readonly), None)
@@ -825,6 +843,37 @@ class HlGateway:
                       f"{trade.get('symbol')} has no client attached")
             return
         self._send(target, P.fill(trade))
+
+    # ── the gateway's risk limits (:mod:`atjte.gateways.risk`) ───────────────
+    def _risk_gate(self, account: str) -> None:
+        """A place or an amend on a halted account is refused (cancels
+        never come here)."""
+        if self.risk is not None:
+            try:
+                self.risk.gate(account)
+            except GatewayRefusal:
+                self.counters["refused"] += 1
+                raise
+
+    def cancel_account_orders(self, account: str) -> int:
+        """Every order this gateway's bots own on *account* cancelled (a
+        risk halt); foreign orders are never touched. Returns how many."""
+        with self._lock:
+            by_symbol: dict[str, list[str]] = {}
+            for oid, o in self._owned.items():
+                if o.account == account:
+                    by_symbol.setdefault(o.symbol, []).append(oid)
+        n = 0
+        for symbol, ids in by_symbol.items():
+            try:
+                self._cancel_ids(account, symbol, ids)
+                n += len(ids)
+            except Exception as e:                       # noqa: BLE001
+                self._log(f"{self.LABEL}: risk halt: cancel of {len(ids)} order(s) on "
+                          f"{account} {symbol} failed ({type(e).__name__}: {e})")
+        self._invalidate(account)
+        self._log(f"{self.LABEL}: risk halt: {n} order(s) on {account} cancelled")
+        return n
 
     def _on_order(self, account: str, order: dict) -> None:
         """An order update: a closed order stops being owned."""
@@ -1166,6 +1215,8 @@ class HlGateway:
                               for a in self.up.accounts()},
                     "last_reserve": self.last_reserve} if self.has_quota else {}),
                 "counters": dict(self.counters),
+                **({"risk": self.risk.status(self.up.accounts())}
+                   if self.risk is not None else {}),
                 "budget_waited_ms": round(self._bucket.waited_ms, 1),
                 "upstream": self.up.status()}
 

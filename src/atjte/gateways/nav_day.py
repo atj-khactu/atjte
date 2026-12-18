@@ -131,6 +131,9 @@ class NavDay:
         self.tz = workspace_zone(folder) if tz is ... else tz
         self.ledger = ledger
         self.rates = rates
+        #: how often the transfers are read (a gateway risk drawdown limit
+        #: reads them at every snapshot: :mod:`.risk`)
+        self.flows_every_s = FLOWS_EVERY_S
         self._log = log or (lambda _m: None)
         self._clock = clock
         self._flows_t: dict[str, float] = {}
@@ -161,7 +164,7 @@ class NavDay:
                                        "flows": {}}
                 self._flows_t.pop(name, None)
                 changed = True
-            if now - self._flows_t.get(name, 0.0) >= FLOWS_EVERY_S:
+            if now - self._flows_t.get(name, 0.0) >= self.flows_every_s:
                 self._flows_t[name] = now
                 changed |= self._read_flows(name, d, acc, now)
             flows = [f for f in d["flows"].values() if f["t"] >= d["since"]]

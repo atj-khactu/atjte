@@ -11,8 +11,8 @@ from atjte import venues as V
 
 class TestVenues(unittest.TestCase):
     def test_the_supported_venues(self):
-        self.assertEqual(V.FAMILIES, ("kraken", "coinbase", "binance", "okx", "hyperliquid",
-                                      "lighter", "ibkr", "exante", "mt5"))
+        self.assertEqual(V.FAMILIES, ("kraken", "coinbase", "binance", "okx", "revolutx",
+                                      "hyperliquid", "lighter", "ibkr", "exante", "mt5"))
         self.assertEqual({v.family for v in V.SUPPORTED.values()}, set(V.FAMILIES))
         for v in V.SUPPORTED.values():
             self.assertIn(v.kind, ("spot", "perp", "future", "both"))
@@ -54,6 +54,17 @@ class TestVenues(unittest.TestCase):
         V.market_scope_options("okx", "")["fetchMarkets"]["types"].append("spot")
         self.assertEqual(V.OKX_MARKETS, {"fetchMarkets": {"types": ["swap", "futures", "spot"]}})
         self.assertEqual(V.market_scope_options("binanceusdm", "BTC/USDT:USDT"), {})
+
+    def test_revolutx(self):
+        """Revolut X: spot through the CCXT gateway, REST only (no CCXT Pro
+        client), signing with an Ed25519 key pair instead of a secret."""
+        v = V.venue("revolutx")
+        self.assertEqual((v.family, v.kind, v.keypair), ("revolutx", "spot", "ed25519"))
+        self.assertFalse(v.passphrase or v.private_key or v.ws_orders or v.ws_amend)
+        self.assertEqual(V.transports("revolutx"), ("rest",))
+        self.assertEqual(V.gateway_kinds("revolutx"), ("ccxt",))
+        # every other venue signs without one
+        self.assertEqual([x for x in V.ids() if V.venue(x).keypair], ["revolutx"])
 
     def test_ids_by_kind_and_family(self):
         self.assertEqual(V.ids(family="kraken"), ["kraken", "krakenfutures"])
@@ -146,7 +157,11 @@ class TransportTest(unittest.TestCase):
             if vid in V.NON_CCXT:
                 self.assertFalse(v.ws_orders or v.ws_amend or v.fix, vid)
                 continue
-            has = getattr(cp, vid)({"enableRateLimit": False}).has
+            pro = getattr(cp, vid, None)
+            if pro is None:                  # no CCXT Pro client (Revolut X): REST only
+                self.assertFalse(v.ws_orders or v.ws_amend, vid)
+                continue
+            has = pro({"enableRateLimit": False}).has
             self.assertEqual(v.ws_orders,
                              bool(has.get("createOrderWs") and has.get("cancelOrderWs")),
                              f"{vid}: ws_orders flag disagrees with ccxt.pro")

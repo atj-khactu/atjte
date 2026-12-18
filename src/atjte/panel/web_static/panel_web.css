@@ -1,0 +1,307 @@
+/* The Strategy Panel as a web page (/web, /m), laid out as the Textual panel is
+   (atjte.panel.app's CSS): the window is the page, every pane runs to its bottom and
+   scrolls inside itself, the text sits on the terminal's grid (widths in ch: one cell of
+   the monospace font). Colours from atj.css's variables. --fs: the Settings tab's font
+   size (the panel's prefs, the Textual page's too). */
+@font-face {
+  font-family: "Roboto Mono";
+  src: url("/static/fonts/RobotoMono-VariableFont_wght.ttf") format("truetype");
+  font-weight: 100 700; font-style: normal;
+}
+* { -webkit-tap-highlight-color: transparent; }
+html, body { height: 100%; font-size: var(--fs, 12px); font-variant-numeric: tabular-nums;
+             -webkit-text-size-adjust: 100%; }
+body { display: flex; flex-direction: column; overflow: hidden; line-height: 1.45; }
+:focus { outline: none; }
+button, select, input, textarea { font-size: inherit; }
+
+/* the top line: the page's name in green, the tabs, the clock; ATJ Research on the right */
+.topbar { flex: none; height: 1.7em; padding: 0 1ch; gap: 0; }
+.topbar .name { color: var(--green); }
+.topbar .tabs { margin-left: 2ch; }
+.topbar .tabs > a { padding: 0 1ch; }
+.topbar .clock { color: var(--dim); margin-left: 3ch; }
+/* the strip: one line of figures */
+.strip { flex: none; flex-wrap: nowrap; gap: 0; padding: 0.15em 1ch; white-space: pre; overflow: hidden; }
+.strip .k { color: var(--dim); }
+#flash { flex: none; margin: 2px 1ch; padding: 1px 1ch; border-radius: 3px; border: 1px solid var(--border);
+         white-space: pre-wrap; }
+#flash[hidden] { display: none; }
+#flash.ok { border-color: var(--green-edge); color: var(--green); }
+#flash.err { border-color: var(--red-bg); color: var(--red); }
+
+/* the screens: the rest of the window, panes side by side */
+main { flex: 1 1 0; min-height: 0; position: relative; }
+.screen { position: absolute; inset: 0; display: grid; gap: 1.1em 0.6ch; padding: 0.7em 0.5ch 0.4em;
+          grid-template-rows: minmax(0, 1fr); }
+#main { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }   /* a third, two thirds */
+#ov-left { display: grid; grid-template-rows: minmax(0, 2fr) minmax(0, 1fr); gap: 1.1em; min-height: 0; }
+#str { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+#gw { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+#pnl { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+#pnl-chart { grid-column: 1 / -1; }
+.screen.one { grid-template-columns: minmax(0, 1fr); }
+
+/* a pane: the title in its top border (atj.css), a column that fills it */
+.pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 0.75em 1ch 0.4em;
+        border-radius: 5px; }
+.pane > .title { top: -0.7em; line-height: 1.3em; left: 1ch; padding: 0 0.5ch; }
+.body, .scroll { flex: 1 1 0; min-height: 0; overflow: auto; }
+.page { padding: 0.6em 3ch 1em; }
+.sp { flex: 1; }
+
+/* a row of controls (Textual's .ctl): its text on the left, the buttons on the right */
+.ctl { flex: none; display: flex; align-items: center; gap: 0 2ch; min-height: 1.6em; }
+.ctl > .state { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button { min-width: 9ch; padding: 0 1ch; border-radius: 0; line-height: 1.45; }
+button:disabled { background: var(--field); color: #6f6f6f; }
+button.plain { background: var(--field); color: var(--muted); font-weight: 400; }
+button.plain:hover { background: #333333; color: var(--text); }
+
+/* the tables (Textual's DataTable): as wide as their cells, a cell of padding each side */
+table.dt { width: auto; border-collapse: collapse; }
+table.dt th { text-align: left; color: var(--dim); font-weight: 400; padding: 0 1ch;
+              border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 1; }
+table.dt td { text-align: left; padding: 0 1ch; color: var(--text); white-space: pre; line-height: 1.45; }
+table.dt .r { text-align: right; }
+table.dt tbody tr:hover td { background: var(--field); }
+table.dt tr.row { cursor: pointer; }
+table.dt tr.cur td { background: #2e2e2e; }
+.pane:focus-within table.dt tr.cur td { background: var(--green-bg); font-weight: 700; }
+table.dt.full { width: 100%; }
+/* a table that fits its pane, never scrolled sideways: the .fl columns take what is
+   left and cut their text with …, the others as wide as their cells */
+table.dt.fit { width: 100%; }
+table.dt.fit .fl { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; }
+table.dt.fit .fl.half { width: 50%; }
+#ov-strat-body, #gw-table { container-type: inline-size; overflow-x: hidden; }
+table.dt tr.total td { border-top: 1px solid var(--border); font-weight: 700; }
+
+/* Main: the strategies, by gateway */
+#ov-strat-body tr.grp, #gw-table tr.grp { cursor: pointer; }
+#gw-table tr.grp td { font-weight: 700; padding-top: 0.35em; }
+#gw-table tr.grp td .n { font-weight: 400; color: var(--dim); }
+#ov-strat-body tr.grp td { font-weight: 700; }
+#ov-strat-body .gl { display: flex; white-space: pre; }
+#ov-strat-body .gl > .lb { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+#ov-strat-body .gl > .n { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 400; color: var(--dim); }
+/* narrow: TODAY without its currency (on hover), the Gateways list without CONNECTOR then NETWORK */
+@container (max-width: 48ch) { #ov-strat-body .ccy { display: none; } }
+@container (max-width: 40ch) { #ov-strat-body .o1 { display: none; } }
+@container (max-width: 32ch) { #ov-strat-body .sw { display: none; } }
+@container (max-width: 60ch) { #gw-table .o2 { display: none; } }
+@container (max-width: 48ch) { #gw-table .o1 { display: none; } }
+#ov-strat-body td.nm { padding-left: 3ch; font-weight: 700; }
+#ov-strat-body tr.off td, #ov-strat-body tr.off td * { color: var(--dim) !important; font-weight: 400 !important; }
+.pane:focus-within #ov-strat-body tr.cur.off td { font-weight: 700; }
+/* the accounts: two lines each, the equity on the right */
+#ov-acct-body .acct { padding: 1px 1ch; white-space: pre; }
+#ov-acct-body .acct.row { cursor: pointer; }
+#ov-acct-body .acct.row:hover { background: var(--field); }
+#ov-acct-body .acct.cur { background: #2e2e2e; }
+.pane:focus-within #ov-acct-body .acct.cur { background: var(--green-bg); }
+#ov-acct-body .l1 { display: flex; gap: 2ch; }
+#ov-acct-body .l1 > .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#ov-acct-body .l2 { display: block; padding-left: 2ch; overflow: hidden; text-overflow: ellipsis; }
+#ov-acct-body .l2 b { font-weight: 400; color: var(--muted); }
+#ov-acct-body hr { border: 0; border-top: 1px solid var(--dim); margin: 0.35em 1ch; }
+#ov-acct-body .tot { font-weight: 700; }
+/* the New Strategy menu: a lifted list under the button */
+#ov-strat { position: relative; }
+.menu { position: absolute; z-index: 30; right: 1ch; top: 2.4em; width: min(56ch, calc(100% - 2ch));
+        background: #141414; border: 1px solid var(--green); border-radius: 5px; padding: 0.6em 0 0.3em; }
+.menu[hidden] { display: none; }
+.menu > .title { position: absolute; top: -0.7em; left: 1ch; padding: 0 0.5ch; line-height: 1.3em;
+                 background: #141414; color: var(--green); font-weight: 700; }
+.menu > .list { max-height: 22em; overflow: auto; }
+.menu .list > div { padding: 0 1ch; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.menu .list > div[data-pick] { cursor: pointer; }
+.menu .list > div[data-pick]:hover { background: var(--green-bg); color: var(--green); font-weight: 700; }
+.menu .list > hr { border: 0; border-top: 1px solid var(--line); margin: 0.2em 0; }
+#ov-add.on { background: var(--green-mid); color: var(--bg); }
+
+/* the right pane: the strategy's tabs, its controls, its view */
+.rtabs { flex: none; display: flex; white-space: pre; }
+.rtabs > span { padding: 0 1ch; color: var(--muted); cursor: pointer; user-select: none; }
+.rtabs > span:hover { color: var(--text); }
+.rtabs > span.on { background: var(--green-bg); color: var(--green); font-weight: 700; }
+.rtabs > .unsaved { cursor: default; color: var(--amber); font-weight: 700; margin-left: 1ch; }
+.ctl[hidden], .host[hidden], #ib-screen[hidden] { display: none; }
+#bot-save-ctl { margin-top: 0.4em; }
+.host { flex: 1 1 0; min-height: 0; margin-top: 0.4em; position: relative; }
+#ov-chart-host { overflow: hidden; }
+#ov-settings { display: flex; flex-direction: column; }
+#ov-settings[hidden], #ov-chart-host[hidden] { display: none; }
+#ov-settings > #side-form { flex: 1 1 0; }
+.loghead { flex: none; color: var(--dim); margin-top: 0.6em; }
+pre.log { flex: 1 1 0; min-height: 4.4em; margin: 0; overflow: auto; background: #111111; color: var(--text-2);
+          white-space: pre-wrap; word-break: break-all; font: inherit; padding: 0 1ch; }
+
+/* the strategy's chart (panel_chart.css), filling its pane as it fills the Textual one */
+#ov-chart-host #ch { position: absolute; inset: 0; z-index: 1; }
+#ov-chart-host tbody tr:hover td { background: none; }
+
+/* text pages (an account, a gateway's detail, the template's report): Textual's Text */
+.t { white-space: pre-wrap; overflow-wrap: anywhere; }
+.h { color: var(--green); font-weight: 700; }
+.hd { color: var(--dim); font-weight: 700; }
+.b, b { font-weight: 700; }
+.t2 { color: var(--text-2); } .g26 { color: var(--field); }
+.kv { display: grid; grid-template-columns: 12ch minmax(0, 1fr); color: var(--text); }
+.kv > :nth-child(odd) { color: var(--dim); }
+.kv > :nth-child(even) { white-space: pre-wrap; word-break: break-word; }
+.kv3 { display: grid; grid-template-columns: max-content max-content max-content; column-gap: 2ch; }
+.kv3 > span { white-space: pre; }
+.kv3 > :nth-child(3n+1) { color: var(--dim); }
+.kv3 > :nth-child(3n+2) { text-align: right; }
+.kv3 > :nth-child(3n) { color: var(--dim); }
+.blk { margin-top: 1.45em; }
+.blk:first-child { margin-top: 0; }
+table.dt.text td, table.dt.text th { padding: 0 2ch 0 0; }
+table.dt.text th { position: static; border-bottom: none; }
+table.dt.text tbody tr:hover td { background: none; }
+table.dt.sys { margin-top: 0.2em; }
+table.dt.sys th { border-bottom: 1px solid var(--line); }
+
+/* forms (Textual's SettingsForm / GatewayForm): the setting's NAME in 26 cells, its box
+   one width for the whole form, a rule under each row */
+.sf { width: 100%; border-collapse: collapse; }
+.sf td { text-align: left; padding: 0.35em 0; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap; }
+.sf td.nm { width: 26ch; min-width: 26ch; padding-right: 1ch; overflow: hidden; text-overflow: ellipsis; }
+.sf td.ed { width: 1%; }
+.sf td.hint { color: var(--dim); padding-left: 2ch; white-space: normal; }
+.sf tr.head td { border-bottom: none; color: var(--green); font-weight: 700; padding: 1.1em 0 0; }
+.sf tr.head:first-child td { padding-top: 0.2em; }
+.sf tr:last-child td { border-bottom: none; }
+.sf input:not([type=checkbox]), .sf select, .ln input:not([type=checkbox]), .ln select {
+  background: var(--field); color: var(--text); border: none; border-radius: 0; height: 1.6em; padding: 0 1ch; }
+.sf input:not([type=checkbox]), .sf select { width: var(--fw, 24ch); }
+.sf .dflt { color: var(--dim); }
+.sf input.pending, .sf select.pending { color: var(--amber); font-weight: 700; }
+.sfh { flex: none; color: var(--green); font-weight: 700; margin-top: 1em; }
+#gw-form .scroll { max-height: 34em; }
+.sf-more { margin-top: 1.45em; }
+.sf-del { margin: 0.6em 0 1em; }
+.sf input:focus, .sf select:focus, .ln input:focus, .ln select:focus { background: var(--green-bg); }
+.sf .fixed { color: var(--dim); padding: 0 1ch; display: inline-block; }
+.sf td.nm.pending, .sf .pending { color: var(--amber); font-weight: 700; }
+.sf td.nm.missing { color: var(--red); }
+.sf td.nm .src { color: var(--faint); font-weight: 400; }
+.sf tr.cmds td { padding-top: 1.45em; border-bottom: none; }
+#bot-changes > .state, #gf-bar > .state { color: var(--dim); }
+
+/* a line of the Settings / Strategies pages: a label of 12 (16) cells, its control */
+.ln { display: flex; align-items: center; gap: 0 1ch; margin-top: 1.45em; min-height: 1.6em; }
+.ln > .lbl { flex: none; width: 12ch; }
+.ln > .lbl.w16 { width: 16ch; }
+.ln.tight { margin-top: 0.4em; }
+.ln button { min-width: 6ch; }
+.ln button.off, .ctl button.off { background: var(--field); color: var(--muted); font-weight: 400; }
+.ln button.off:hover, .ctl button.off:hover { background: #333333; color: var(--text); }
+.ln button.lvl { min-width: 10ch; }
+.ln.nt input { width: 34ch; }
+#ws-sel { width: min(110ch, 100%); }
+#ws-new { width: 48ch; }
+#tz-in { width: 44ch; }
+.ln .chk { color: var(--text); }
+.ln .chk input { width: 1em; height: 1em; }
+.seg2 { display: inline-flex; gap: 0; }
+.seg2 > button { min-width: 7ch; }
+.h { color: var(--green); font-weight: 700; }
+.h.gap { margin-top: 1.45em; }
+.note-t { margin-bottom: 0.6em; white-space: normal; }
+.note-p { color: var(--dim); margin-top: 1.45em; white-space: pre-wrap; }
+.fsz { display: inline-flex; gap: 1ch; }
+.fsz > span { padding: 0 1ch; color: var(--muted); background: var(--field); cursor: pointer; }
+.fsz > span:hover { color: var(--text); background: #333333; }
+.fsz > span.on { background: var(--green-bg); color: var(--green); font-weight: 700; }
+
+/* System: a use bar of 24 cells */
+.use { display: grid; grid-template-columns: minmax(8ch, max-content) 24ch minmax(5ch, max-content) max-content;
+       column-gap: 2ch; align-items: center; justify-content: start; }
+.use > .lbl { color: var(--dim); }
+.use > .pct { text-align: right; }
+.use > .det { color: var(--dim); white-space: nowrap; }
+.use > .bar24 { white-space: pre; letter-spacing: 0; }
+.mach { display: grid; grid-template-columns: max-content max-content; column-gap: 3ch; justify-content: start; }
+.mach > :nth-child(odd) { color: var(--dim); }
+.mach > :nth-child(even) { color: var(--text-2); }
+
+/* Strategies: the tree */
+.tree > div { white-space: pre; cursor: default; padding: 0 1ch 0 0; overflow: hidden; text-overflow: ellipsis; }
+.tree > div[data-key] { cursor: pointer; }
+.tree > div:hover { background: var(--field); }
+.tree > div.cur { background: #2e2e2e; }
+.pane:focus-within .tree > div.cur { background: var(--green-bg); color: var(--green); font-weight: 700; }
+.tree .g { color: #3a3a3a; }
+.tree .cat { cursor: pointer; }
+.tree .cat:hover { background: none; }
+.tree .sep { border-top: 1px solid #3a3a3a; margin: 0.4em 0; height: 0; }
+.tree .sep:hover { background: none; }
+#ns-detail .ln input:not([type=checkbox]) { width: 40ch; }
+#ns-detail .row-btns { display: flex; gap: 1ch; margin-top: 1.45em; align-items: center; }
+
+/* Gateways: the detail's text a third high at most, then the form, then the console */
+#gw-info { flex: 0 1 auto; max-height: 34%; margin-top: 0.6em; }
+#gw-form { flex: none; max-height: 45%; overflow: auto; }
+#gw-form:empty { display: none; }
+#gw-msg { flex: none; white-space: pre-wrap; }
+#ib-screen { flex: 3 1 0; min-height: 14em; margin-top: 1.2em; }
+/* the status line ("● live"), then the screen under it, filling the rest */
+#ib-status { flex: none; }
+#ib-view { position: relative; flex: 1 1 0; min-height: 0; margin-top: 0.3em; overflow: hidden; background: var(--bg); }
+.pub { color: var(--green); word-break: break-all; white-space: pre-wrap; }
+
+/* Reporting: the bars */
+#pnl-chart { height: 11.5em; }
+#pnl-cap { flex: none; white-space: pre; }
+#pnl-spark { flex: 1 1 0; min-height: 0; width: 100%; margin-top: 0.4em; }
+
+/* Docs and About: Markdown */
+.md { color: var(--text-2); line-height: 1.5; }
+#ov-docs.md { padding: 0 1ch; }
+.md p { margin: 0.5em 0; }
+.md h2, .md h3, .md h4 { margin: 1.1em 0 0.3em; font-size: inherit; color: var(--green); font-weight: 700; }
+.md h2 { text-align: center; }
+.md ul { margin: 0.3em 0; padding-left: 2ch; }
+.md li::marker { color: var(--green); }
+.md code { color: var(--green); background: rgba(0, 255, 194, 0.1); padding: 0 0.5ch; }
+.md a { color: var(--green); }
+.md table { width: auto; border-collapse: collapse; margin: 0.4em 0 0.6em; }
+.md table th { color: var(--green); font-weight: 400; text-align: left; border: 1px solid var(--line); padding: 0.2em 1ch; }
+.md table td { text-align: left; border: 1px solid var(--line); padding: 0.2em 1ch; white-space: normal; vertical-align: top; }
+.md pre.log { flex: none; max-height: 24em; }
+
+/* the dialog */
+.dlg-shade { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.6);
+             display: flex; align-items: center; justify-content: center; padding: 16px; }
+.dlg-shade[hidden] { display: none; }
+.dlg { width: min(60ch, 100%); background: var(--bg); padding: 1em 2ch 0.8em; }
+.dlg .q { color: var(--text); font-weight: 700; margin: 0.2em 0 0.6em; }
+.dlg .live { color: var(--red); font-weight: 700; }
+.dlg p { margin: 0.4em 0; }
+.dlg .btns { display: flex; justify-content: flex-end; gap: 1ch; margin-top: 1em; }
+.dlg-in { margin: 0.5em 0 0; }
+.dlg-in > input, .dlg-in > textarea { width: 100%; }
+textarea { font: inherit; background: var(--field); color: var(--text); border: 1px solid #3a3a3a; border-radius: 3px;
+           padding: 4px 6px; resize: vertical; }
+textarea:focus { outline: none; background: var(--green-bg); border-color: var(--green-edge); }
+
+/* a phone (or a narrow window): the panes one under the other, the page scrolls */
+@media (max-width: 899.98px) {
+  body { display: block; overflow: auto; height: auto; }
+  .topbar { flex-wrap: wrap; height: auto; padding-top: env(safe-area-inset-top); }
+  .topbar .tabs { order: 3; flex-basis: 100%; margin: 0; overflow-x: auto; }
+  .topbar .tabs > a { line-height: 1.9em; }
+  .topbar .clock { display: none; }
+  .strip { white-space: normal; }
+  main { position: static; }
+  .screen { position: static; display: flex; flex-direction: column; gap: 1.2em; padding: 0.8em 0.5ch 1.2em; }
+  .screen[hidden] { display: none !important; }
+  #ov-left { display: flex; flex-direction: column; }
+  .pane { min-height: 0; }
+  #ov-strat, #ov-low, #gw-list, #ns-left, #pnl-days, #pnl-totals { max-height: 70vh; }
+  #ov-chart, #gw-detail, #ns-right { min-height: 90vh; }
+  .screen.one .pane { min-height: 80vh; }
+  .sf td.nm { width: 16ch; min-width: 16ch; }
+}

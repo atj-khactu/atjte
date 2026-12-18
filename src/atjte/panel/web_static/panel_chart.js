@@ -1,6 +1,10 @@
 // The Strategy Panel's chart (atjte panel --web): a TradingView Lightweight
 // Chart laid OVER the Overview's right half, which the TUI leaves for it.
 //
+// EMBEDDED (a page with no terminal: the web panel, web.html): #ch sits in the
+// page's own flow, the page says what to show through window.atjChart
+// (show(key, ws, view) / hide()), and no click or focus goes to a terminal.
+//
 // The TUI (atjte.panel.app) says where that half is and which strategy is
 // highlighted through Textual's open_url — textual-serve hands it to this
 // page as window.open("atjte-panel:<json>"), caught here and never opened:
@@ -22,6 +26,8 @@
     up: "#4f8a7c", down: "#8a4f4f",
   };
 
+  //: no terminal on the page: the chart is the page's own (window.atjChart)
+  const EMBED = !document.getElementById("terminal");
   let msg = null;                       // the TUI's last word
   const cur = { tf: "1h", days: 30, ccy: "USD" };   // the chart's own choice
   let shownKey = null, shownTf = null, shownDays = null;
@@ -40,6 +46,14 @@
       return null;
     }
     return realOpen(url, target, features);
+  };
+
+  // the embedding page's word: the same message the TUI sends, without a place
+  window.atjChart = {
+    show(key, ws, view) {
+      onMessage({ v: 1, show: !!key, key: key || "", ws: ws || "", view: view === "pnl" ? "pnl" : "chart" });
+    },
+    hide() { onMessage({ v: 1, show: false }); },
   };
 
   function el(id) { return document.getElementById(id); }
@@ -77,6 +91,14 @@
 
   function place() {
     const box = el("ch");
+    if (EMBED) {                          // in the page's flow: shown or not, that is all
+      box.hidden = !(msg && msg.show);
+      if (box.hidden) return;
+      build();
+      box.classList.toggle("-view-chart", msg.view !== "pnl");
+      box.classList.toggle("-view-pnl", msg.view === "pnl");
+      return;
+    }
     const screen = document.querySelector("#terminal .xterm-screen");
     const closed = document.body.classList.contains("-closed");
     if (!msg || !msg.show || !screen || closed || !msg.cols || !msg.rows) {
@@ -110,6 +132,7 @@
 
   // the chart takes the mouse; the keys go back to the TUI after each click
   function refocus() {
+    if (EMBED) return;
     const ta = document.querySelector("#terminal .xterm-helper-textarea");
     if (ta) setTimeout(() => ta.focus(), 0);
   }
@@ -219,7 +242,7 @@
     // over while the chart's drag starts broke the drag (dragging an axis or
     // the plot did nothing)
     el("ch").addEventListener("mousedown", (e) => {
-      if (e.button !== 0 || control(e)) return;
+      if (EMBED || e.button !== 0 || control(e)) return;
       const at = { bubbles: true, cancelable: true, clientX: e.clientX, clientY: e.clientY,
                    screenX: e.screenX, screenY: e.screenY, button: 0 };
       window.addEventListener("mouseup", () => setTimeout(() => {
@@ -448,7 +471,7 @@
         : '<span class="' + (x.left > 0 ? "pos" : "neg") + '">' + amt(x.left) + "</span>";
       h += "<tr><td>" + esc(x.name) + "</td><td>" + amt(x.now) + "</td><td>" + amt(x.limit)
         + "</td><td>" + left + "</td><td>" + (pct === null || pct === undefined ? dash : n(pct, 1) + " %")
-        + '</td><td class="bar"><span class="rbar"><i class="' + cls + '" style="width:' + w + '%"></i></span></td>'
+        + '</td><td class="rbar-cell"><span class="rbar"><i class="' + cls + '" style="width:' + w + '%"></i></span></td>'
         + '<td class="note">' + esc(x.note || "") + "</td></tr>";
     }
     table.innerHTML = h;
