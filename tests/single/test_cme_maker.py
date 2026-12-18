@@ -531,6 +531,34 @@ class CmeMakerTests(unittest.TestCase):
             v.quote_balance = None                       # never read: not known
             self.assertIsNone(self.bot._free("buy", 100.0, "b1"))
 
+    def test_base_locked_by_something_else_is_not_sold(self):
+        """Coin the account locks for something else (another market's margin)
+        is left out: the read's total less its free less this bot's own resting
+        orders. A whole-balance sell was refused every 3 s for 12 USDC of the
+        leftover XAU X-Perp's margin (2026-12-18)."""
+        from atjte.engines.single.logic import Live
+        self.run_for(125)
+        v = self.bot.venue
+        v.balances_t = self.clk.t
+        v.base_balance, v.free_base = 49001.46, 48989.29          # 12.17 held elsewhere
+        v.quote_balance, v.free_quote = 325983.75, 279182.51      # one 50k buy of ours rests
+        self.bot.live = {"b1": Live("b1", "buy", 0.93588, 49998.65, "o1")}
+        with mock.patch.object(CM, "KEEP_FREE_BASE_UNITS", 0.0), \
+                mock.patch.object(CM, "SPOT_FUNDS_SAFETY", 1.0):
+            self.assertAlmostEqual(self.bot._free("sell", 0.936, "s1"), 48989.29, places=2)
+            # the buy side: our own resting buy is not "elsewhere" (it is re-sized itself)
+            self.assertAlmostEqual(self.bot._free("buy", 0.93588, "b1"),
+                                   (325983.75 - (325983.75 - 279182.51 - 49998.65 * 0.93588))
+                                   / 0.93588, places=2)
+            # nothing locked elsewhere: the whole balance
+            v.free_base = 49001.46
+            self.assertAlmostEqual(self.bot._free("sell", 0.936, "s1"), 49001.46, places=2)
+            # a sell of ours resting at the read is ours, not elsewhere
+            v.free_base = 39001.46
+            self.bot.live = {"s9": Live("s9", "sell", 0.937, 10000.0, "o9")}
+            self.assertAlmostEqual(self.bot._free("sell", 0.936, "s9"), 49001.46, places=2)
+            self.assertAlmostEqual(self.bot._free("sell", 0.936, "s1"), 39001.46, places=2)
+
     def test_sells_leave_the_kept_base_free(self):
         """KEEP_FREE_BASE_UNITS: no sell dips into it; buys are untouched
         (1000 USDC kept for the XAU X-Perp's margin, 2026-12-16)."""

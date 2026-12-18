@@ -990,7 +990,11 @@ class CmeMakerBot(SingleExchangeBot):
             - what its other resting orders of that side lock now
 
         (the order *key* itself is being placed or re-sized, so it is left
-        out). The free balance plus the resting orders counted back was wrong
+        out), less what the account locks for something else: at the read,
+        the total less the free less ALL this bot's resting orders of the side
+        (another market's margin: the leftover XAU X-Perp's 12 USDC had every
+        whole-balance sell refused once KEEP_FREE_BASE_UNITS was 0,
+        2026-12-18). The free balance plus the resting orders counted back was wrong
         between two reads: an order placed after the read was counted both in
         the free balance and as resting, and a fill since the read was not
         taken off at all — the bot bought EUR it had spent (2026-12-16)."""
@@ -1004,19 +1008,31 @@ class CmeMakerBot(SingleExchangeBot):
         fills = [f for f in (self.__dict__.get("_fills") or []) if f[0] >= since]
         others = [lv for k, lv in (self.__dict__.get("live") or {}).items()
                   if lv.side == side and k != key]
+        mine = [lv for lv in (self.__dict__.get("live") or {}).values() if lv.side == side]
+
+        def elsewhere(total, free, own) -> float:
+            # locked at the read by no order of this bot's (erring small: an
+            # order of ours gone since the read is counted as someone else's
+            # until the next read)
+            if free is None:
+                return 0.0
+            return max(float(total) - float(free) - own, 0.0)
         if side == "buy":
             total = getattr(v, "quote_balance", None)
             if total is None:
                 return None
             spent = sum(u * px for t, sd, u, px in fills if sd == "buy")
             locked = sum(lv.size * lv.price for lv in others)
-            return max(float(total) - spent - locked, 0.0) / (price * SPOT_FUNDS_SAFETY)
+            held = elsewhere(total, getattr(v, "free_quote", None),
+                             sum(lv.size * lv.price for lv in mine))
+            return max(float(total) - spent - locked - held, 0.0) / (price * SPOT_FUNDS_SAFETY)
         total = getattr(v, "base_balance", None)
         if total is None:
             return None
         spent = sum(u for t, sd, u, px in fills if sd == "sell")
         locked = sum(lv.size for lv in others)
-        return max(float(total) - spent - locked - KEEP_FREE_BASE_UNITS, 0.0)
+        held = elsewhere(total, getattr(v, "free_base", None), sum(lv.size for lv in mine))
+        return max(float(total) - spent - locked - held - KEEP_FREE_BASE_UNITS, 0.0)
 
     def on_fill(self, side: str, units: float, price: float, key: str) -> None:
         """Each fill, for :meth:`_free` (kept until the next balance read
