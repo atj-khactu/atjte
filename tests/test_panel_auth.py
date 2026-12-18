@@ -303,6 +303,28 @@ class PinFlow(Flow):
         self.assertTrue(any("PIN accepted" in m for m in self.logs))
         self.assertFalse(any(PIN in m for m in self.logs))      # never logged
 
+    def test_the_padlock_asks_for_the_pin_again(self):
+        """The top bar's padlock: a POST ends this browser's PIN session only;
+        the next page load goes to the PIN page, and the PIN opens it again."""
+        g = self.pin_gate()
+
+        async def script(c):
+            await c.post("/auth/pin?next=/", data={"pin": PIN}, allow_redirects=False)
+            self.assertEqual((await c.get("/")).status, 200)
+            self.assertEqual((await c.get("/auth/lock", allow_redirects=False)).status, 405)
+            self.assertEqual((await c.get("/")).status, 200)           # a GET locks nothing
+            r = await c.post("/auth/lock?next=/", allow_redirects=False)
+            self.assertEqual(r.status, 302)
+            self.assertIn("/auth/pin?next=%2F", r.headers["Location"])
+            r = await c.get("/", allow_redirects=False)
+            self.assertEqual(r.status, 302)
+            self.assertIn("/auth/pin?next=/", r.headers["Location"])
+            self.assertEqual((await c.get("/api/chart", allow_redirects=False)).status, 401)
+            await c.post("/auth/pin?next=/", data={"pin": PIN}, allow_redirects=False)
+            self.assertEqual((await c.get("/")).status, 200)
+        self.run_client(g, script)
+        self.assertTrue(any(m.startswith("locked:") for m in self.logs))
+
     def test_five_wrong_pins_lock_until_the_unlock_value_changes(self):
         """2026-12-17: no time limit; the open sessions closed too; a restart
         under the same ATJTE_PANEL_PIN_UNLOCK keeps it; a new value lifts it."""
@@ -453,6 +475,39 @@ class ServerTest(Workspace):
         plain = pweb.make_server(self.ws, 8099)
         app, paths = asyncio.run(build_plain(plain))
         self.assertNotIn("/auth/login", paths)
+
+
+class PadlockTest(Workspace):
+    """The page's padlock is shown only when a PIN guards it."""
+
+    def page(self, cfg):
+        from atjte.panel import web as pweb
+        server = pweb.make_server(self.ws, 8099, auth_cfg=cfg)
+        server._workspace_named = lambda raw: self.ws
+
+        async def main():
+            app = await server._make_app()
+            ts = TestServer(app, host="127.0.0.1")
+            async with TestClient(ts) as c:
+                server.port = ts.port                    # the "local port" is this one
+                if cfg is not None and cfg.pin:
+                    await c.post("/auth/pin?next=/", data={"pin": PIN}, allow_redirects=False)
+                r = await c.get("/")
+                self.assertEqual(r.status, 200)
+                return await r.text()
+        auth.SLOW_S, old = 0.0, auth.SLOW_S
+        try:
+            return asyncio.run(main())
+        finally:
+            auth.SLOW_S = old
+
+    def test_with_a_pin_the_page_has_the_padlock(self):
+        text = self.page(auth.Config(pin=PIN))
+        self.assertIn('action="/auth/lock?next=/"', text)
+        self.assertIn('method="post"', text)
+
+    def test_without_one_it_has_none(self):
+        self.assertNotIn("/auth/lock", self.page(None))
 
 
 async def build_plain(server):

@@ -205,6 +205,8 @@ class PanelServer:
             v = 0
         return {"favicon": brand.FAVICON_DATA_URI, "v": v, "title": APP_NAME,
                 "token": self._action_token,
+                # the top bar's padlock: only when a PIN guards the page
+                "lock": self.gate is not None and bool(self.auth_cfg.pin),
                 # the Settings tab's font size (prefs)
                 "font_size": prefs.font_size(workspaces.current() or self.ws)}
 

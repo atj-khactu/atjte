@@ -21,6 +21,14 @@ button, select, input, textarea { font-size: inherit; }
 .topbar .tabs { margin-left: 2ch; }
 .topbar .tabs > a { padding: 0 1ch; }
 .topbar .clock { color: var(--dim); margin-left: 3ch; }
+/* the padlock, left of ATJ Research: dim, green on hover */
+.topbar .lock { margin-left: auto; display: flex; }
+.topbar .lock + .credit { margin-left: 1ch; }
+.topbar .lock button { background: none; color: var(--dim); font-weight: 400; padding: 0 0.5ch;
+                       min-width: 0; height: 1.5em;
+                       display: flex; align-items: center; cursor: pointer; }
+.topbar .lock button:hover, .topbar .lock button:focus-visible { background: none;
+                                                                  color: var(--green); }
 /* the strip: one line of figures */
 .strip { flex: none; flex-wrap: nowrap; gap: 0; padding: 0.15em 1ch; white-space: pre; overflow: hidden; }
 .strip .k { color: var(--dim); }

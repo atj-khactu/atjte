@@ -34,6 +34,17 @@
         <a data-go="about">7 About</a>
       </nav>
       <span class="clock" id="clock"></span>
+      {% if lock %}
+      {# lock the page: this browser's PIN session ends and the PIN is asked again #}
+      <form class="lock" method="post" action="/auth/lock?next=/">
+        <button type="submit" title="Lock: ask for the PIN again" aria-label="Lock the panel">
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+            <rect x="3" y="7" width="10" height="7.5" rx="1" fill="currentColor"/>
+            <path d="M5 7V5a3 3 0 0 1 6 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          </svg>
+        </button>
+      </form>
+      {% endif %}
       <span class="credit">ATJ Research</span>
     </header>
     <div class="strip" id="strip"><span class="dim">reading the workspace…</span></div>

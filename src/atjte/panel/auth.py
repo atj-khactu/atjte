@@ -517,6 +517,7 @@ class Gate:
         if self.cfg.pin:
             app.router.add_get("/auth/pin", self.pin_page)
             app.router.add_post("/auth/pin", self.pin_post)
+            app.router.add_post("/auth/lock", self.lock)
         if self.cfg.google or self.cfg.pin:
             app.router.add_get("/auth/logout", self.logout)
         if not self.cfg.google:
@@ -784,6 +785,17 @@ class Gate:
         self._set(resp, request, C_PIN, sign(self.key, "pin", {"pv": self.pin_v}, ttl, now),
                   ttl)
         self.log(f"PIN accepted: {who} (for {self.cfg.session_h:g} h)")
+        return resp
+
+    async def lock(self, request: web.Request):
+        """The page's lock (the padlock in its top bar): this browser's PIN
+        session ends, so the PIN is asked again; a Google sign-in stays. A
+        POST from the panel's own page only (:meth:`_guard`: its address)."""
+        self._guard(request)
+        self.log(f"locked: {self.client_ip(request) or 'no address'} (the PIN is asked again)")
+        resp = _go(f"{self.base_url(request)}/auth/pin?"
+                   + urlencode({"next": _safe_next(request.query.get("next"))}))
+        resp.del_cookie(C_PIN, path="/")
         return resp
 
     async def logout(self, request: web.Request):
