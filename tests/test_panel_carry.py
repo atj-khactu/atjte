@@ -20,8 +20,23 @@ class ExpiryTests(unittest.TestCase):
             self.assertEqual(bars.future_expiry(sym, today), want, sym)
         self.assertEqual(bars.future_expiry("ESZ6", today),
                          datetime(2026, 12, 18, 14, 30, tzinfo=timezone.utc))   # EST
-        for sym in ("GCZ6", "6EH7", "XYZ-SP500/USDC:USDC", "", None):
+        for sym in ("6EH7", "XYZ-SP500/USDC:USDC", "", None):
             self.assertIsNone(bars.future_expiry(sym, today), sym)
+
+    def test_gold_ends_the_third_last_business_day(self):
+        today = date(2026, 12, 18)
+        # 1OZ: of the month BEFORE the contract month (Jan 27 2027, a Wednesday)
+        want = datetime(2027, 1, 27, 18, 30, tzinfo=timezone.utc)    # 13:30 New York, EST
+        for sym in ("1OZG7", "1OZ202702", "1ozg7"):
+            self.assertEqual(bars.future_expiry(sym, today), want, sym)
+        # April: the third-last business day of March (Mar 29 2027, EDT)
+        self.assertEqual(bars.future_expiry("1OZJ7", today),
+                         datetime(2027, 3, 29, 17, 30, tzinfo=timezone.utc))
+        # GC / MGC: of the contract month itself; Feb 2027 ends on a Sunday
+        self.assertEqual(bars.future_expiry("GCZ6", today),
+                         datetime(2026, 12, 29, 18, 30, tzinfo=timezone.utc))
+        self.assertEqual(bars.future_expiry("MGCG7", today),
+                         datetime(2027, 2, 24, 18, 30, tzinfo=timezone.utc))
 
     def test_implied_rate(self):
         exp = datetime(2027, 3, 19, 13, 30, tzinfo=timezone.utc)

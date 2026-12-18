@@ -3,13 +3,13 @@
   "version": 1,
   "name": "futures_grid",
   "label": "Grid (futures hedge)",
-  "description": "The Cross-Exchange grid, hedged on a dated FUTURE at Interactive Brokers instead of an MT5 CFD: XYZ-SP500 on Hyperliquid quoted at levels of its spread to MES, every fill hedged in MES contracts through the IBKR gateway's hedge side. A future trades above the index by its cost of carry, so the grid is centred on GRID_CENTER − the carry (reference × CARRY_ANNUAL_PCT % × days to expiry / 365), re-set once a day; no new entry in the last CARRY_LAST_ENTRY_DTE days. One MES contract is 5 index units: size in multiples of 5. The hedge never rolls: flatten before expiry, then change the contract.",
+  "description": "The Cross-Exchange grid, hedged on a dated FUTURE at Interactive Brokers instead of an MT5 CFD: XYZ-SP500 on Hyperliquid quoted at levels of its spread to MES, every fill hedged in MES contracts through the IBKR gateway's hedge side. A future trades above the index by its cost of carry, so the grid is centred on GRID_CENTER − the carry (reference × CARRY_ANNUAL_PCT % × days to expiry / 365), re-set once a day; no new entry in the last CARRY_LAST_ENTRY_DTE days. One MES contract is 5 index units: size in multiples of 5. The hedge never rolls: flatten before expiry, then change the contract. The same grid runs any perpetual or long-dated future against a dated future: OKX's XAU X-Perp against 1OZ (COMEX 1-ounce gold, 1 unit = 1 contract), with CARRY_EXPIRY its last trading day.",
   "base": "cross_exchange",
   "entry": "futures_grid.py",
   "class": "FuturesGridBot",
   "legs": {
     "venue": {"exchange": "hyperliquid", "symbol": "XYZ-SP500/USDC:USDC",
-              "market_kind": "swap", "unit_label": "SP500"},
+              "market_kind": "auto", "unit_label": "SP500"},
     "hedge": {"platform": "ibkr", "symbol": "MES202703", "hedge_ratio": 1.0}
   },
   "inputs": [

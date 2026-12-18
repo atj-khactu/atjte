@@ -254,14 +254,20 @@ MONTH_CODES = "FGHJKMNQUVXZ"
 #: equity index futures: they settle to the opening print of the third
 #: Friday of the contract month, 09:30 New York (MES, ES, NQ …)
 THIRD_FRIDAY_ROOTS = {"ES", "MES", "NQ", "MNQ", "RTY", "M2K", "YM", "MYM", "EMD", "NKD", "MNK"}
+#: COMEX gold: trading ends the third-last business day of the contract
+#: month (GC, MGC), or of the month BEFORE it (1OZ: True). Business days
+#: here are Monday-Friday: an exchange holiday in those days moves the real
+#: date a day earlier.
+GOLD_ROOTS = {"GC": False, "MGC": False, "1OZ": True}
 #: closer than this to expiry the implied rate is noise: not shown
 IMPLIED_MIN_DAYS = 0.5
 
 
 def future_expiry(symbol: str, today=None):
-    """An equity index future's settlement moment (UTC) from its symbol:
-    the CME code (``ESH7``, ``MESH27``) or IBKR's hedge name (``MES202703``);
-    None for any other contract (its expiry rule is not known here)."""
+    """An equity index or COMEX gold future's expiry moment (UTC) from its
+    symbol: the CME code (``ESH7``, ``MESH27``, ``1OZG7``) or IBKR's hedge
+    name (``MES202703``, ``1OZ202702``); None for any other contract (its
+    expiry rule is not known here)."""
     import datetime as dt
     import re
     from zoneinfo import ZoneInfo
@@ -279,7 +285,23 @@ def future_expiry(symbol: str, today=None):
         year = 2000 + d if len(m.group(3)) == 2 else today.year // 10 * 10 + d
         if year < today.year - 1:
             year += 10
-    if root not in THIRD_FRIDAY_ROOTS or not 1 <= month <= 12:
+    if not 1 <= month <= 12:
+        return None
+    if root in GOLD_ROOTS:
+        # the third-last business day of the contract month (1OZ: of the
+        # month BEFORE it), at COMEX gold's 13:30 New York settlement
+        if GOLD_ROOTS[root]:
+            year, month = (year - 1, 12) if month == 1 else (year, month - 1)
+        day = dt.date(year + month // 12, month % 12 + 1, 1)
+        left = 3
+        while left:
+            day -= dt.timedelta(days=1)
+            if day.weekday() < 5:
+                left -= 1
+        t = dt.datetime(day.year, day.month, day.day, 13, 30,
+                        tzinfo=ZoneInfo("America/New_York"))
+        return t.astimezone(dt.timezone.utc)
+    if root not in THIRD_FRIDAY_ROOTS:
         return None
     first = dt.date(year, month, 1)
     friday = first + dt.timedelta(days=(4 - first.weekday()) % 7 + 14)
