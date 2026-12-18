@@ -1368,7 +1368,7 @@
       + `<div class="note-p">Everything here is this workspace's: its strategies/, data/, gateways/, strategy_types/ and env/. Bots and gateways that run elsewhere are not stopped by a switch. A new workspace is made by name in ${esc(s.home)}.\n\nThis one: ${esc(s.workspace)}</div>`;
     h += '<div class="h gap">DISPLAY</div><div class="ln"><b>Font size</b>' + D("  (pixels, the browser version)") + "</div>"
       + `<div class="ln tight fsz">${(s.font_sizes || []).map((z) => `<span data-cmd="fs" data-size="${z}" class="${z === s.font_size ? "on" : ""}">${z}</span>`).join("")}</div>`
-      + '<div class="note-p">Click a size: it is saved for every browser tab (this page and the terminal one) and this page reloads at it.</div>';
+      + '<div class="note-p">Click a size: it is saved for every browser tab and this page reloads at it.</div>';
     h += '<div class="h gap">TIME</div>'
       + `<div class="ln"><span class="lbl">Timezone</span><input id="tz-in" list="dl-tz" value="${esc(s.timezone)}" placeholder="type a city to find it (empty: ${esc(s.tz_local)})" autocomplete="off" spellcheck="false">`
       + `<datalist id="dl-tz">${s.timezones.map((z) => `<option value="${esc(z)}">`).join("")}</datalist></div>`

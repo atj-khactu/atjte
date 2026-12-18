@@ -3,8 +3,7 @@ workspace: the Single-Exchange catalogue, heartbeat status, settings by the
 manifest's categories, gateways and their accounts, the package check (a
 listing gateway, a CCXT gateway with no list, none at all), the import (the
 project, the code, the live settings file; one project per market +
-account; a changed package refused) — and, when Textual is installed, the
-app headless.
+account; a changed package refused).
 
     .venv\\Scripts\\python.exe atjte\\tests\\test_panel.py
 """
@@ -24,8 +23,7 @@ from atjte import custom_types as ct
 from atjte import workspace
 from atjte import reporting
 from atjte.literals import read_literals
-from atjte.panel import bars, data, edit, feed, import_screen, importer, prefs
-from atjte.panel import app as app_mod
+from atjte.panel import bars, data, edit, feed, importer, packages, prefs
 
 SAMPLES = Path(ct.__file__).resolve().parent / "samples" / "strategy_types"
 SYMBOL = "BTC/USDC:USDC"                     # the mid_maker sample's venue leg
@@ -503,66 +501,6 @@ class WorkspaceListTests(PanelBase):
         self.assertEqual(workspaces.known(), [other.root])
         self.assertIsNone(workspaces.current())
 
-    def test_switch_on_the_settings_tab(self):
-        """Settings: the workspace field lists the workspaces; choosing one
-        moves every screen to it (strategies, gateways, data)."""
-        from textual.widgets import Input
-        from atjte.panel.pickers import FilterSelect
-        from atjte.panel import workspaces
-        from atjte.panel.app import StrategyPanelApp
-        self.imported()                                   # a strategy in self.ws only
-        other = self.ws_root / "second"
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 45)) as pilot:
-                await pilot.pause(1.2)
-                self.assertEqual(len([k for k in app._strategy_keys if not k.startswith("gw:")]), 1)
-                await pilot.press("6")
-                await pilot.pause(0.3)
-                sel = app.query_one("#ws-select", FilterSelect)
-                self.assertEqual(sel.value, str(self.ws.root))
-                self.assertFalse(app.query_one("#ws-add-row").display)
-                sel.choose(app.ADD_WORKSPACE)                     # "+ New workspace…"
-                await pilot.pause(0.3)
-                self.assertTrue(app.query_one("#ws-add-row").display)
-                self.assertEqual(sel.value, str(self.ws.root))
-                self.assertIsInstance(app.focused, Input)
-                app.query_one("#ws-path", Input).value = "second"   # a name, no path
-                await pilot.press("enter")
-                await pilot.pause(1.2)
-                self.assertEqual(app.ws.root, other.resolve())
-                self.assertTrue((other / workspace.MARKER).is_file())
-                self.assertEqual(len([k for k in app._strategy_keys if not k.startswith("gw:")]), 0)
-                self.assertEqual(sel.value, str(other.resolve()))
-                self.assertEqual(workspaces.current().root, other.resolve())
-                self.assertEqual(os.environ.get("ATJTE_HOME"), str(other.resolve()))
-                sel.choose(str(self.ws.root))                     # and back
-                await pilot.pause(1.2)
-                self.assertEqual(app.ws.root, self.ws.root)
-                self.assertEqual(len([k for k in app._strategy_keys if not k.startswith("gw:")]), 1)
-        asyncio.run(go())
-
-
-    def test_workspace_only_named_in_the_strip(self):
-        """The top strip only NAMES the workspace (no dropdown there: it is
-        changed on the Settings tab); a click on it changes nothing."""
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import PopupMenu
-        self.imported()
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 45)) as pilot:
-                await pilot.pause(1.2)
-                strip = app.query_one("#strip").render().plain
-                self.assertIn(f"workspace {self.ws.root.name}", strip)
-                self.assertNotIn("▾", strip)
-                await pilot.click("#strip", offset=(strip.index("workspace") + 12, 0))
-                await pilot.pause(0.4)
-                self.assertFalse(app.screen.query(PopupMenu))
-                self.assertTrue(app.main_shown)
-        asyncio.run(go())
 
 class MetadataTests(PanelBase):
     """The manifest's optional metadata, ``atjte types new``, and the
@@ -598,28 +536,12 @@ class MetadataTests(PanelBase):
         with self.assertRaises(ct.ManifestError):
             ct.new_package(self.tmp / "new", "Bad Name")
 
-    def test_report_shows_it(self):
-        import json as _json
-        from atjte.panel.import_screen import report_text
-        man = self.pkg / "strategy.json"
-        raw = _json.loads(man.read_text(encoding="utf-8"))
-        raw["metadata"] = {"author": "ATJ Research", "version": "2.0", "created": "2026-12-01",
-                           "tags": ["market making"],
-                           "requirements": ["a Hyperliquid account with USDC"]}
-        man.write_text(_json.dumps(raw), encoding="utf-8")
-        self.hl_gateway()
-        text = report_text(importer.check(self.ws, self.pkg)).plain
-        self.assertIn("v2.0  ·  by ATJ Research  ·  created 2026-12-01", text)
-        self.assertIn("#market making", text)
-        self.assertIn("Also     a Hyperliquid account with USDC", text)
-        self.assertIn("REQUIREMENTS", text)
-
 
 class PackageImportTests(PanelBase):
     """Import: a package from anywhere copied into <workspace>/packages/."""
 
     def test_folder_zip_same_and_other_code(self):
-        from atjte.panel import package_import as pi
+        from atjte.panel import packages as pi
         dest, m = pi.add_to_workspace(self.ws, self.pkg)
         self.assertEqual(dest, self.ws.root / "packages" / "mid_maker")
         self.assertTrue((dest / "strategy.json").is_file())
@@ -639,45 +561,6 @@ class PackageImportTests(PanelBase):
         with self.assertRaises(Exception):
             pi.add_to_workspace(self.ws, self.tmp)
 
-    def test_dialog(self):
-        if not HAVE_TEXTUAL:
-            self.skipTest("pip install atjte[panel]")
-        from atjte.panel import prefs
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.import_screen import StrategyTree
-        from atjte.panel.package_import import FolderBrowser, ImportPackageScreen
-        prefs._write(self.ws, import_from=str(self.pkg.parent))
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(1)
-                await pilot.press("2")
-                await pilot.pause(0.5)
-                await pilot.click("#ns-add")
-                await pilot.pause(0.5)
-                self.assertIsInstance(app.screen, ImportPackageScreen)
-                br = app.screen.query_one(FolderBrowser)
-                self.assertEqual(br.root.children[0].data[0], FolderBrowser.UP)
-                node = next(c for c in br.root.children if c.data and c.data[1] == self.pkg)
-                br.move_cursor(node)
-                await pilot.pause(0.3)
-                self.assertFalse(app.screen.query_one("#ip-go").disabled)
-                await pilot.click("#ip-go")
-                await pilot.pause(1.0)
-                self.assertNotIsInstance(app.screen, ImportPackageScreen)
-                dest = self.ws.root / "packages" / "mid_maker"
-                self.assertTrue(dest.is_dir())
-                tree = app.query_one("#ns-tree", StrategyTree)
-                self.assertEqual(tree.cursor_node.data, ("pkg", dest))
-                # Esc closes it, nothing copied
-                await pilot.click("#ns-add")
-                await pilot.pause(0.5)
-                await pilot.press("escape")
-                await pilot.pause(0.3)
-                self.assertNotIsInstance(app.screen, ImportPackageScreen)
-        asyncio.run(go())
-
 
 class PresetMoveTests(PanelBase):
     """Step 3: a preset exported and imported as a file; a template and
@@ -685,7 +568,7 @@ class PresetMoveTests(PanelBase):
 
     def test_export_import_file(self):
         from atjte import presets
-        from atjte.panel import package_import as pi
+        from atjte.panel import packages as pi
         p = presets.Preset("calm", "mid_maker", {"HALF_SPREAD_BPS": 20.0},
                            market={"exchange": "hyperliquid", "symbol": SYMBOL})
         presets.save(self.ws, p)
@@ -710,7 +593,7 @@ class PresetMoveTests(PanelBase):
         code hash is the template's own; importing it adds the presets,
         never over a different one of the same name."""
         from atjte import presets
-        from atjte.panel import package_import as pi
+        from atjte.panel import packages as pi
         dest, _m = pi.add_to_workspace(self.ws, self.pkg)
         before = ct.code_hash(dest)
         presets.save(self.ws, presets.Preset("calm", "mid_maker", {"HALF_SPREAD_BPS": 20.0}))
@@ -741,55 +624,6 @@ class PresetMoveTests(PanelBase):
         inst = ct.install(d2, other)
         self.assertFalse((inst.path / ct.PRESETS_DIR).exists())
 
-    def test_dialog_imports_a_preset(self):
-        if not HAVE_TEXTUAL:
-            self.skipTest("pip install atjte[panel]")
-        from atjte import presets
-        from atjte.panel import package_import as pi
-        from atjte.panel import prefs
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.import_screen import StrategyTree
-        from atjte.panel.package_import import FolderBrowser, ImportPackageScreen
-        pi.add_to_workspace(self.ws, self.pkg)
-        out = self.tmp / "out"
-        f = presets.export(presets.Preset("calm", "mid_maker", {"HALF_SPREAD_BPS": 20.0}),
-                           out)
-        prefs._write(self.ws, import_from=str(out))
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(1)
-                await pilot.press("2")
-                await pilot.pause(0.5)
-                await pilot.click("#ns-add")
-                await pilot.pause(0.5)
-                self.assertIsInstance(app.screen, ImportPackageScreen)
-                br = app.screen.query_one(FolderBrowser)
-                node = next(c for c in br.root.children if c.data and c.data[1] == f)
-                self.assertEqual(node.data[0], "preset")
-                br.move_cursor(node)
-                await pilot.pause(0.3)
-                self.assertIn("Strategy calm", app.screen.query_one("#ip-msg").render().plain)
-                await pilot.click("#ip-go")
-                await pilot.pause(1.0)
-                self.assertNotIsInstance(app.screen, ImportPackageScreen)
-                saved = presets.preset_path(self.ws, "mid_maker", "calm")
-                self.assertTrue(saved.is_file())
-                tree = app.query_one("#ns-tree", StrategyTree)
-                self.assertEqual(tree.cursor_node.data[:2], ("preset", saved))
-                # Export (the preset) and Export with presets (its template)
-                await pilot.click("#ps-export")
-                await pilot.pause(0.3)
-                self.assertTrue((self.ws.root / "exports" / "calm.json").is_file())
-                tree.select_path(self.ws.root / "packages" / "mid_maker")
-                await pilot.pause(1.0)
-                self.assertTrue(app.query_one("#ns-tpl-row").display)
-                await pilot.click("#tp-export")
-                await pilot.pause(0.3)
-                self.assertTrue((self.ws.root / "exports" / "mid_maker.zip").is_file())
-        asyncio.run(go())
-
 
 class SectionTests(PanelBase):
     """The Templates tab: TEMPLATES (the code), then PRESETS."""
@@ -810,7 +644,7 @@ class SectionTests(PanelBase):
         return root, other
 
     def test_entries(self):
-        from atjte.panel.import_screen import ACTIVE, ARCHIVE, entries
+        from atjte.panel.packages import ACTIVE, ARCHIVE, entries
         root, other = self._two()
         rows = entries(self.ws, root)
         self.assertEqual([(e.label, e.section) for e in rows],
@@ -821,89 +655,6 @@ class SectionTests(PanelBase):
         self.assertEqual(rows["Mid maker"].users, 1)
         self.assertEqual(rows["Another one"].section, ARCHIVE)
 
-    def test_tree(self):
-        if not HAVE_TEXTUAL:
-            self.skipTest("pip install atjte[panel]")
-        from atjte.panel.app import StrategyPanelApp
-        from atjte import presets
-        from atjte.panel.import_screen import StrategyTree
-        root, other = self._two()
-        self.imported()
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(1)
-                await pilot.press("2")
-                await pilot.pause(0.8)
-                tree = app.query_one("#ns-tree", StrategyTree)
-                kinds = [c.data[0] if c.data else None for c in tree.root.children]
-                self.assertEqual(kinds, ["cat", "sep", "cat"])
-                tpl, _sep, pre = tree.root.children
-                self.assertEqual((tpl.data[1], pre.data[1]), ("templates", "presets"))
-                self.assertEqual([c.data[1] for c in tpl.children], [other, root / "mid_maker"])
-                self.assertEqual([c.data for c in pre.children], [None])      # "none yet"
-                self.assertTrue(tpl.is_expanded and pre.is_expanded)
-                # a preset: a line of its own section, naming its template
-                presets.save(self.ws, presets.Preset("calm", "mid_maker", {}))
-                await pilot.click("#ns-reload")
-                await pilot.pause(0.5)
-                tpl, _sep, pre = tree.root.children
-                self.assertEqual([c.label.plain for c in pre.children],
-                                 ["↳ calm  Mid maker · any market"])
-                # a section collapses, and stays so across a reload
-                pre.collapse()
-                await pilot.pause(0.2)
-                await pilot.click("#ns-reload")
-                await pilot.pause(0.5)
-                tpl, _sep, pre = tree.root.children
-                self.assertFalse(pre.is_expanded)
-                self.assertTrue(tpl.is_expanded)
-                # its detail says where it is active
-                tree.select_path(root / "mid_maker")
-                await pilot.pause(1.0)
-                self.assertIn("ACTIVE ON MAIN", app.query_one("#ns-report").render().plain)
-        asyncio.run(go())
-
-
-class PickerTests(unittest.TestCase):
-    """Every choice in a form is a drop-down (None one of the values)."""
-
-    def test_dropdown(self):
-        if not HAVE_TEXTUAL:
-            self.skipTest("pip install atjte[panel]")
-        from textual.app import App
-        from textual.widgets import Select
-        from atjte.panel.pickers import Dropdown, Picker, picker
-        self.assertIsInstance(picker([("True", True), ("False", False)], True), Dropdown)
-        self.assertIsInstance(picker([(str(i), i) for i in range(30)], 0), Dropdown)
-
-        class T(App):
-            def __init__(self):
-                super().__init__()
-                self.seen = []
-
-            def compose(self):
-                yield Dropdown([("a", "a"), ("b", "b"), ("None", None)], "a", id="d")
-
-            def on_picker_changed(self, e: Picker.Changed):
-                self.seen.append((e.picker.id, e.value))
-
-        async def go():
-            app = T()
-            async with app.run_test() as pilot:
-                d = app.query_one("#d", Dropdown)
-                sel = d.query_one(Select)
-                sel.value = "b"                            # the user picks
-                await pilot.pause(0.1)
-                sel.value = "__none__"
-                await pilot.pause(0.1)
-                d.value = "a"                              # the program: no Changed
-                await pilot.pause(0.1)
-                self.assertEqual(sel.value, "a")
-                self.assertEqual(app.seen, [("d", "b"), ("d", None)])
-                self.assertEqual(d.value, "a")
-        asyncio.run(go())
 
 
 class ControlTests(PanelBase):
@@ -988,298 +739,6 @@ class ControlTests(PanelBase):
         self.assertFalse(folder.exists())
 
 
-    def test_gateway_settings_on_the_page(self):
-        """Gateways tab: the highlighted gateway's settings are edited in
-        place (no Setup dialog); a change stays unsaved until Save changes;
-        a secret is never shown and blank keeps it; another gateway asks."""
-        from textual.widgets import Button, DataTable, Input
-        from atjte.panel import gateway_ctl as ctl
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import ConfirmScreen
-        from atjte.panel.gateway_form import GatewayForm
-        term = self.ws.root / "terminal64.exe"
-        term.write_text("", encoding="utf-8")
-        for name, port in (("mt5_a", "5627"), ("mt5_b", "5628")):
-            ctl.save(self.ws, "mt5", name, {"mt5_path": str(term), "mt5_login": "123",
-                                            "mt5_password": "pw-secret", "listen_port": port},
-                     create=True)
-        env = self.ws.gateways_dir / "mt5" / "mt5_a" / "gateway.env"
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(170, 45)) as pilot:
-                await pilot.pause(1.2)
-                await pilot.press("3")
-                await pilot.pause(0.8)
-                self.assertFalse(app.query("#gw-setup"))           # no Setup button
-                form = app.query_one("#gw-form", GatewayForm)
-                self.assertEqual(form.g.name, "mt5_a")
-                secret = form.query_one("#gf-f-mt5_password", Input)
-                self.assertEqual(secret.value, "")                  # never shown
-                login = form.query_one("#gf-f-mt5_login", Input)
-                self.assertEqual(login.value, "123")
-                login.value = "999"
-                await pilot.pause(0.3)
-                self.assertEqual(form.pending, {"mt5_login": "999"})
-                self.assertFalse(form.query_one("#gf-save", Button).disabled)
-                self.assertIn("mt5_login=123", env.read_text(encoding="utf-8"))  # not yet
-                app.action_refresh()                                 # a refresh keeps it
-                await pilot.pause(0.8)
-                self.assertEqual(login.value, "999")
-                # another gateway: asks; Esc stays, the edit kept
-                app.query_one("#t-gw", DataTable).focus()
-                await pilot.press("down")
-                await pilot.pause(0.5)
-                self.assertTrue(len(app.screen.query(ConfirmScreen)))
-                await pilot.press("escape")
-                await pilot.pause(0.5)
-                self.assertEqual(app.query_one("#t-gw", DataTable).cursor_row, 0)
-                self.assertEqual(form.pending, {"mt5_login": "999"})
-                # Save changes writes it, the secret kept
-                await pilot.click("#gf-save")
-                await pilot.pause(0.5)
-                text = env.read_text(encoding="utf-8")
-                self.assertIn("mt5_login=999", text)
-                self.assertIn("mt5_password=pw-secret", text)
-                self.assertEqual(form.pending, {})
-                self.assertTrue(form.query_one("#gf-save", Button).disabled)
-                app.query_one("#t-gw", DataTable).focus()
-                await pilot.press("down")                            # nothing unsaved: moves
-                await pilot.pause(0.8)
-                self.assertEqual(form.g.name, "mt5_b")
-        asyncio.run(go())
-
-    def test_a_key_pair_gateway_generates_and_copies_its_public_key(self):
-        """Revolut X: Generate keys and Copy public key on the Detail pane, for
-        a key pair venue only; the public key shows, the private never does;
-        a second Generate keys asks first."""
-        from unittest import mock
-        from textual.widgets import Button, Static
-        from atjte.panel import gateway_ctl as ctl
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import ConfirmScreen
-        from atjte.panel.gateway_form import GatewayForm
-        folder, _ = ctl.save(self.ws, "ccxt", "Revolut X", {"exchange": "revolutx"},
-                             create=True)
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(170, 45)) as pilot:
-                await pilot.pause(1.2)
-                await pilot.press("3")
-                await pilot.pause(0.8)
-                keys, copy = app.query_one("#gw-keys", Button), app.query_one("#gw-copy", Button)
-                self.assertTrue(keys.display and copy.display)
-                self.assertTrue(copy.disabled)                       # nothing to copy yet
-                info = lambda: str(app.query_one("#gw-info", Static).render())   # noqa: E731
-                self.assertIn("None yet: Generate keys", info())
-                form = app.query_one("#gw-form", GatewayForm)
-                self.assertTrue(form.query("#gf-f-api_key"))
-                self.assertFalse(form.query("#gf-f-api_secret"))     # no secret: the key pair
-                await pilot.click("#gw-keys")
-                await pilot.pause(0.8)
-                pub = ctl.keypair_of(app.selected_gateway())["public"]
-                self.assertTrue(pub)
-                self.assertIn(pub.splitlines()[1], info())
-                env = (folder / "gateway.env").read_text(encoding="utf-8")
-                private = next(x.split("=", 1)[1] for x in env.splitlines()
-                               if x.startswith("revolutx_private_key="))
-                self.assertNotIn(private[:30], info())
-                self.assertFalse(copy.disabled)
-                with mock.patch.object(app, "copy_text") as copied:
-                    await pilot.click("#gw-copy")
-                    await pilot.pause(0.3)
-                copied.assert_called_once_with(pub)
-                # again: asks first; Cancel keeps the key
-                await pilot.click("#gw-keys")
-                await pilot.pause(0.5)
-                self.assertTrue(len(app.screen.query(ConfirmScreen)))
-                await pilot.press("escape")
-                await pilot.pause(0.5)
-                self.assertEqual(ctl.keypair_of(app.selected_gateway())["public"], pub)
-        asyncio.run(go())
-
-        # a key/secret exchange's gateway has neither button
-        ctl.save(self.ws, "ccxt", "cb", {"exchange": "coinbase", "api_key": "K",
-                                         "api_secret": "S", "listen_port": "5655"},
-                 create=True)
-
-        async def other():
-            from textual.widgets import DataTable
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(170, 45)) as pilot:
-                await pilot.pause(1.2)
-                await pilot.press("3")
-                await pilot.pause(0.8)
-                table = app.query_one("#t-gw", DataTable)
-                i = next(j for j, g in enumerate(app.data["gateways"]) if g.name == "cb")
-                table.move_cursor(row=i)
-                await pilot.pause(0.5)
-                self.assertFalse(app.query_one("#gw-keys", Button).display)
-                self.assertFalse(app.query_one("#gw-copy", Button).display)
-        asyncio.run(other())
-
-    def test_a_gateway_risk_halt_shows_and_resets(self):
-        """The gateway's own risk limits: set on its form (a bad value refused),
-        shown on the Detail pane, a halt in the list's STATUS, and Reset risk
-        halt asks first, then drops the reset signal into its folder."""
-        import json as _json
-        import time as _time
-        from textual.widgets import Button, DataTable, Static
-        from atjte.gateways import risk as R
-        from atjte.panel import gateway_ctl as ctl
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import ConfirmScreen
-        with self.assertRaises(ctl.SetupError):
-            ctl.save(self.ws, "ccxt", "okx bad", {"exchange": "okx", "api_key": "K",
-                                                  "api_secret": "S", "api_password": "P",
-                                                  "risk_max_daily_drawdown": "lots"},
-                     create=True)
-        folder, _ = ctl.save(self.ws, "ccxt", "okx main", {
-            "exchange": "okx", "api_key": "K", "api_secret": "S", "api_password": "P",
-            "listen_port": "5656", "risk_max_daily_drawdown": "1%",
-            "risk_max_hourly_volume_usd": "5000000"}, create=True)
-        raw = _json.loads((folder / "gateway.json").read_text(encoding="utf-8"))
-        self.assertEqual(raw["risk_max_daily_drawdown"], "1%")
-        self.assertEqual(raw["risk_max_hourly_volume_usd"], 5000000)
-        self.assertNotIn("risk_max_daily_volume_usd", raw)              # empty: off, not written
-        acct = {"day": "2026-12-17", "halted": "daily drawdown 2,100.00 USD from the day's high",
-                "halted_t": _time.time(), "volume_usd": 4e7, "hour_volume_usd": 1e6,
-                "pnl": -1500.0, "peak": 600.0, "drawdown": 2100.0, "drawdown_limit_usd": 2000.0,
-                "nav_age_s": 12.0, "unpriced": [], "max_daily_drawdown": "1%",
-                "max_daily_volume_usd": None, "max_hourly_volume_usd": 5e6}
-        (folder / "gateway_state.json").write_text(_json.dumps({
-            "name": "okx_main", "pid": 1, "t": _time.time() + 3600, "listen_port": 5656,
-            "risk": {"on": True, "limits": {}, "accounts": {"main": acct}}}), encoding="utf-8")
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(170, 45)) as pilot:
-                await pilot.pause(1.2)
-                await pilot.press("3")
-                await pilot.pause(0.8)
-                table = app.query_one("#t-gw", DataTable)
-                i = next(j for j, g in enumerate(app.data["gateways"]) if g.dir == folder)
-                table.move_cursor(row=i)
-                await pilot.pause(0.6)
-                self.assertIn("RISK HALT", str(table.get_row_at(i)))
-                info = str(app.query_one("#gw-info", Static).render())
-                self.assertIn("RISK LIMITS", info)
-                self.assertIn("HALTED", info)
-                self.assertIn("2,100 of 2,000 USD", info)
-                reset = app.query_one("#gw-risk-reset", Button)
-                self.assertTrue(reset.display)
-                await pilot.click("#gw-risk-reset")
-                await pilot.pause(0.5)
-                self.assertTrue(len(app.screen.query(ConfirmScreen)))
-                await pilot.press("escape")                          # Cancel: nothing sent
-                await pilot.pause(0.4)
-                self.assertFalse((folder / R.RESET_NAME).exists())
-                await pilot.click("#gw-risk-reset")
-                await pilot.pause(0.5)
-                await pilot.click("#cf-go")
-                await pilot.pause(0.5)
-                self.assertTrue((folder / R.RESET_NAME).exists())
-        asyncio.run(go())
-
-    def test_notifications_on_the_settings_page(self):
-        """Settings → Notifications: a channel switched on and its level
-        changed (notify.json), its keys saved to env/.env and never shown
-        back, and Test sends to that channel alone."""
-        from unittest import mock
-        from textual.widgets import Button, Input, Static
-        from atjte import notify as N
-        from atjte.panel.app import StrategyPanelApp
-        sent = []
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(190, 60)) as pilot:
-                await pilot.pause(1.2)
-                await pilot.press("6")
-                await pilot.pause(0.6)
-                await pilot.click("#nt-on-pushover")
-                await pilot.pause(0.3)
-                self.assertTrue(N.load_config(self.ws)["channels"]["pushover"]["on"])
-                self.assertEqual(str(app.query_one("#nt-on-pushover", Button).label), "On")
-                await pilot.click("#nt-lv-pushover")                 # warning -> critical
-                await pilot.pause(0.3)
-                self.assertEqual(N.load_config(self.ws)["channels"]["pushover"]["level"],
-                                 "critical")
-                app.query_one("#nt-in-pushover_app_token", Input).value = "app-secret-123456"
-                app.query_one("#nt-in-pushover_user_key", Input).value = "user-secret-123456"
-                await pilot.click("#nt-save")
-                await pilot.pause(0.3)
-                env = self.ws.env_file.read_text(encoding="utf-8")
-                self.assertIn("pushover_app_token", env)
-                self.assertEqual(app.query_one("#nt-in-pushover_app_token", Input).value, "")
-                self.assertIn("set", app.query_one("#nt-in-pushover_app_token", Input).placeholder)
-                with mock.patch.object(N, "post", lambda u, b, h: (sent.append(u), (200, "{}"))[1]):
-                    await pilot.click("#nt-test-pushover")
-                    await pilot.pause(1.0)
-                self.assertEqual(sent, [N.PUSHOVER_URL])
-                note = str(app.query_one("#nt-note", Static).render())
-                self.assertIn("sent", note)
-                self.assertNotIn("app-secret-123456", note)
-        asyncio.run(go())
-
-    def test_new_gateway_is_a_row(self):
-        """New gateway adds a draft row (no dialog), set up on its Detail
-        pane: Create makes it and highlights it, Discard drops the row."""
-        from textual.widgets import DataTable, Input
-        from atjte.panel.app import GW_DRAFT, StrategyPanelApp
-        from atjte.panel.gateway_form import GatewayForm
-        term = self.ws.root / "terminal64.exe"
-        term.write_text("", encoding="utf-8")
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(170, 45)) as pilot:
-                await pilot.pause(1.2)
-                await pilot.press("3")
-                await pilot.pause(0.8)
-                await pilot.click("#gw-new")
-                await pilot.pause(0.5)
-                self.assertEqual(len(app.screen_stack), 1)               # no dialog
-                table = app.query_one("#t-gw", DataTable)
-                self.assertEqual(table.coordinate_to_cell_key((table.cursor_row, 0)).row_key,
-                                 GW_DRAFT)
-                form = app.query_one("#gw-form", GatewayForm)
-                self.assertIsNotNone(form.draft)
-                self.assertEqual(form.draft["kind"], "mt5")
-                # refused: no name; the row stays
-                await pilot.click("#gf-save")
-                await pilot.pause(0.3)
-                self.assertIn("✗", str(form.query_one("#gf-msg").render()))
-                self.assertFalse((self.ws.gateways_dir / "mt5" / "term_a").exists())
-                form.query_one("#gf-name", Input).value = "term_a"
-                form.query_one("#gf-f-mt5_path", Input).value = str(term)
-                await pilot.pause(0.3)
-                # away and back: what was typed is kept
-                table.focus()
-                await pilot.press("up")
-                await pilot.pause(0.3)
-                await pilot.press("down")
-                await pilot.pause(0.3)
-                self.assertEqual(form.query_one("#gf-name", Input).value, "term_a")
-                await pilot.click("#gf-save")
-                await pilot.pause(1.5)
-                self.assertTrue((self.ws.gateways_dir / "mt5" / "term_a" / "gateway.json")
-                                .is_file())
-                self.assertIsNone(app._gw_draft)
-                self.assertIsNone(form.draft)
-                self.assertEqual(form.g.name, "term_a")                 # highlighted
-                # another draft, discarded: its row goes
-                n = table.row_count
-                await pilot.click("#gw-new")
-                await pilot.pause(0.5)
-                self.assertEqual(table.row_count, n + 1)
-                await pilot.click("#gf-discard")
-                await pilot.pause(0.5)
-                self.assertEqual(table.row_count, n)
-                self.assertIsNone(form.draft)
-        asyncio.run(go())
-
 
 class OkxRegionTests(PanelBase):
     """The CCXT connector's Region: OKX's alone (one API host per entity)."""
@@ -1359,18 +818,15 @@ class FavoriteTests(PanelBase):
         prefs.set_font_size(self.ws, 14)                         # the other prefs stay
         self.assertEqual(prefs.favorites(self.ws), ["mid_maker"])
 
-    def test_the_tree_stars_a_favorite_and_lists_it_first(self):
+    def test_a_favorite_is_listed_first(self):
         root = self.ws.root / "packages"
         for name in ("mid_maker", "spread_band"):
             shutil.copytree(SAMPLES / name, root / name)
-        rows = import_screen.entries(self.ws, root)
+        rows = packages.entries(self.ws, root)
         last = rows[-1]
         favs = {last.package.name}
-        ordered = import_screen.favorites_first(rows, favs)
+        ordered = packages.favorites_first(rows, favs)
         self.assertEqual(ordered[0].path, last.path)
-        label = import_screen.StrategyTree.entry_label(ordered[0], True).plain
-        self.assertTrue(label.startswith("★ "), label)
-        self.assertTrue(import_screen.StrategyTree.entry_label(ordered[1]).plain.startswith("◆ "))
 
 
 class GatewayIdentityTests(PanelBase):
@@ -1422,26 +878,6 @@ class GatewayIdentityTests(PanelBase):
                          [("hyperliquid", "hl_a")])
 
 
-
-class IbGatewayWordTests(unittest.TestCase):
-    """The Gateways page's IB Gateway row: its state in a word (2026-12-17)."""
-
-    def test_words(self):
-        base = {"supported": True, "installed": True, "installing": False, "service": "active",
-                "api_up": False, "screen_up": True, "mode": "paper", "api_port": 4002}
-        word = lambda **kw: app_mod.ibgw_word({**base, **kw})[0]          # noqa: E731
-        self.assertEqual(word(api_up=True), "● logged in")
-        self.assertEqual(word(), "○ waiting for login")
-        self.assertEqual(word(screen_up=False), "○ starting")
-        self.assertEqual(word(service="inactive"), "○ stopped")
-        self.assertEqual(word(service="failed"), "✕ failed")
-        self.assertEqual(word(installed=False), "not installed")
-        self.assertEqual(word(installed=False, error="x"), "install failed")
-        self.assertEqual(word(installing=True), "installing…")
-        self.assertEqual(word(supported=False, installed=False), "not available here")
-        info = app_mod.ibgw_info({**base, "version": "10.37.1l", "ibc": "3.23.0"}).plain
-        self.assertIn("127.0.0.1:4002", info)
-        self.assertIn("10.37.1l", info)
 
 class ChartTests(PanelBase):
     """The chart's data: the candle cache, the fills as arrows, PnL by day."""
@@ -1659,14 +1095,6 @@ class ChartTests(PanelBase):
                          {"gateway_port": 5610, "account": "main", "network": "mainnet"})
 
 
-try:
-    import textual  # noqa: F401
-    HAVE_TEXTUAL = True
-except ImportError:                                          # pragma: no cover
-    HAVE_TEXTUAL = False
-
-
-@unittest.skipUnless(HAVE_TEXTUAL, "pip install atjte[panel]")
 class PresetTests(PanelBase):
     def test_file_checked(self):
         """A preset file: its own format, a name, a template, inputs of
@@ -1720,69 +1148,6 @@ class PresetTests(PanelBase):
         presets.save(self.ws, presets.Preset("two", "mid_maker", {}))
         again = presets.remove(self.ws, "mid_maker", "two")          # a second one kept too
         self.assertNotEqual(again, gone)
-
-    def test_templates_tab(self):
-        """Templates: saved strategies (presets) are lines of the
-        STRATEGIES section; one's Detail lists its settings, and its buttons
-        add it to Main / rename / delete it."""
-        from atjte import presets
-        from textual.widgets import Input
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import ConfirmScreen, TextScreen
-        from atjte.panel.import_screen import StrategyTree
-        inside = self.ws.root / "packages" / "mid_maker"
-        shutil.copytree(self.pkg, inside)
-        presets.save(self.ws, presets.Preset("calm", "mid_maker", {"HALF_SPREAD_BPS": 20.0},
-                                             notes="wide quotes"))
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 40)) as pilot:
-                await pilot.pause(1)
-                await pilot.press("2")
-                await pilot.pause(0.8)
-                tree = app.query_one("#ns-tree", StrategyTree)
-                self.assertEqual([(f.name, pkg) for f, pkg in tree.presets()],
-                                 [("calm.json", inside)])
-                tree.select_path(presets.preset_path(self.ws, "mid_maker", "calm"))
-                await pilot.pause(0.5)
-                report = app.query_one("#ns-report").render().plain
-                self.assertIn("Saved strategy of Mid maker", report)
-                self.assertIn("Half spread (bps of the mid)", report)
-                self.assertIn("wide quotes", report)
-                self.assertTrue(app.query_one("#ns-preset-row").display)
-                self.assertFalse(app.query_one("#ns-go-row").display)
-                # Rename
-                await pilot.click("#ps-rename")
-                await pilot.pause(0.4)
-                self.assertTrue(len(app.screen.query(TextScreen)))
-                app.screen.query_one(TextScreen).query_one("#tx-input", Input).value = "calmer"
-                await pilot.press("enter")
-                await pilot.pause(0.6)
-                self.assertEqual([f.name for f, _ in tree.presets()], ["calmer.json"])
-                # Add strategy
-                tree.select_path(presets.preset_path(self.ws, "mid_maker", "calmer"))
-                await pilot.pause(0.5)
-                await pilot.click("#ps-add")
-                await pilot.pause(3.0)
-                self.assertTrue((self.ws.strategies_dir / "calmer").is_dir())
-                # Delete
-                await pilot.press("2")
-                await pilot.pause(0.8)
-                tree = app.query_one("#ns-tree", StrategyTree)
-                tree.select_path(presets.preset_path(self.ws, "mid_maker", "calmer"))
-                await pilot.pause(0.5)
-                await pilot.click("#ps-delete")
-                await pilot.pause(0.4)
-                self.assertTrue(len(app.screen.query(ConfirmScreen)))
-                await pilot.click("#cf-delete")
-                await pilot.pause(0.8)
-                self.assertEqual(tree.presets(), [])
-                # the template itself: its import form, no preset buttons
-                tree.select_path(inside)
-                await pilot.pause(1.0)
-                self.assertFalse(app.query_one("#ns-preset-row").display)
-        asyncio.run(go())
 
     def test_save_and_add(self):
         """Save strategy keeps the settings and the market, never the
@@ -1847,99 +1212,7 @@ class PresetTests(PanelBase):
         self.assertFalse((self.ws.strategies_dir / "btc_tight_3").exists())
 
 
-class AppTests(PanelBase):
-    def test_favorite_templates_come_first_in_the_menu(self):
-        """A starred template is listed first in New Strategy's menu, with ★."""
-        from atjte.panel.app import StrategyPanelApp
-        root = self.ws.root / "packages"
-        for name in ("mid_maker", "spread_band"):
-            shutil.copytree(SAMPLES / name, root / name)
-        last = sorted(import_screen.entries(self.ws, root), key=lambda e: e.label.lower())[-1]
-        prefs.set_favorite(self.ws, last.package.name, True)
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(1.5)
-                await pilot.click("#ov-add")
-                await pilot.pause(0.5)
-                menu = app.query_one("#ov-add-menu")
-                lines = [menu.get_option_at_index(i).prompt.plain
-                         for i in range(menu.option_count)]
-                tpl = [x for x in lines if x.startswith(("★", "◆"))]
-                self.assertTrue(tpl[0].startswith("★ " + last.label), tpl)
-                self.assertTrue(all(x.startswith("◆") for x in tpl[1:]), tpl)
-
-        asyncio.run(go())
-
-    def test_add_from_the_menu(self):
-        """New Strategy -> a package: its row added at once, UNASSIGNED (no
-        gateway, no symbol, DRY RUN, under Main's Unassigned header), its
-        Settings tab open; the gateway and symbol are settings there (Start
-        refused until both are set); new code is marked in the menu before it
-        is picked."""
-        from textual.widgets import ContentSwitcher
-        from atjte.panel.app import StrategyPanelApp
-        self.hl_gateway()
-        inside = self.ws.root / "packages" / "mid_maker"
-        shutil.copytree(self.pkg, inside)
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(1.5)
-                await pilot.click("#ov-add")
-                await pilot.pause(0.5)
-                menu = app.query_one("#ov-add-menu")
-                lines = [menu.get_option_at_index(i).prompt.plain
-                         for i in range(menu.option_count)]
-                self.assertTrue(any("new code" in x for x in lines), lines)
-                await pilot.press("enter")
-                await pilot.pause(3.0)
-                self.assertIs(app.screen, app.screen_stack[0])          # no dialog
-                self.assertEqual(app.query_one("#main", ContentSwitcher).current, "overview")
-                key = app.highlighted_strategy()
-                self.assertTrue(key and key.endswith("/mid_maker"), key)
-                self.assertEqual(app.right_tab, app_mod.TAB_SETTINGS)                       # its Settings
-                rows = {st.name: st for _c, items in app.data["detail"]["sections"]
-                        for st in items}
-                self.assertIsNone(rows["GATEWAY"].value)
-                self.assertTrue(rows["GATEWAY"].editable)
-                self.assertEqual(rows["GATEWAY"].spec.choices, ("hl_main",))
-                self.assertIsNone(rows["SYMBOL"].value)
-                self.assertEqual(rows["SYMBOL"].options["hl_main"].symbols, [SYMBOL])
-                s = app.data["strategies"][key]
-                self.assertFalse(s.assigned)
-                self.assertIn("gw:", app._strategy_keys)               # the Unassigned header
-                self.assertTrue(app.query_one("#bot-start").disabled)
-                self.assertIn("pick its GATEWAY", edit.live_problem(s))
-                # pick the gateway in the form: SYMBOL becomes its markets
-                from atjte.panel.pickers import FilterSelect
-                from atjte.panel.settings_form import SettingsForm
-                form = app.query_one("#bot-form", SettingsForm)
-                gsel = form.query_one("#" + form._wid("Strategy:GATEWAY"))
-                gsel.value = "hl_main"
-                await pilot.pause(0.8)
-                sym = form.query_one("#" + form._wid("Strategy:SYMBOL"))
-                self.assertIsInstance(sym, FilterSelect)
-                sym.choose(SYMBOL)
-                await pilot.pause(0.5)
-                self.assertEqual(set(app.pending[key]), {"Strategy:GATEWAY", "Strategy:SYMBOL"})
-                await pilot.click("#bot-save")
-                await pilot.pause(1.5)
-                s = data.strategies(self.ws)[key]
-                self.assertTrue(s.assigned, app.query_one("#bot-msg").render())
-                self.assertEqual(s.symbol, SYMBOL)
-                self.assertEqual(s.account, "main")
-                self.assertNotIn("gw:", [k for k in app._strategy_keys if k == "gw:"])
-                # once installed, the menu marks no new code
-                await pilot.click("#ov-add")
-                await pilot.pause(0.5)
-                lines = [menu.get_option_at_index(i).prompt.plain
-                         for i in range(menu.option_count)]
-                self.assertFalse(any("new code" in x for x in lines), lines)
-        asyncio.run(go())
-
+class AddRulesTests(PanelBase):
     def test_switch_gateway(self):
         """The Settings tab's GATEWAY: another gateway that can carry the
         market is written into the project; one that cannot is refused."""
@@ -2029,32 +1302,6 @@ class AppTests(PanelBase):
         raw["legs"]["venue"] = venue
         man.write_text(_json.dumps(raw), encoding="utf-8")
 
-    def test_type_names_no_market(self):
-        """A Single-Exchange template depends on no market and no gateway:
-        it is added unassigned and offered every gateway of its kind."""
-        from atjte.panel import import_screen
-        self._manifest(market_kind="swap")
-        m = ct.load_manifest(self.pkg)
-        self.assertEqual((m.legs["venue"]["exchange"], m.legs["venue"]["symbol"]), ("", ""))
-        self.hl_gateway()
-        _gateway(self.ws, "hyperliquid", "hl_two", {"listen_port": 5611, "accounts": ["main"]},
-                 markets=[{"symbol": "ETH/USDC:USDC", "kind": "swap"}])
-        chk = importer.check(self.ws, self.pkg)
-        self.assertEqual(chk.want, "")
-        text = import_screen.report_text(chk).plain
-        self.assertIn("any swap market", text)
-        self.assertIn("any gateway", text)
-        proj = importer.add(self.ws, self.pkg).parent.parent
-        self.assertEqual(importer.gateway_choices(self.ws, proj), (None, ["hl_main", "hl_two"]))
-        importer.switch_gateway(self.ws, proj, "hl_two")
-        importer.set_symbol(self.ws, proj, "ETH/USDC:USDC")
-        # a Cross-Exchange type still names its markets
-        with self.assertRaises(ct.ManifestError):
-            ct.parse_manifest({"format": ct.FORMAT, "version": 1, "name": "xx",
-                               "base": "cross_exchange",
-                               "legs": {"venue": {"market_kind": "swap"},
-                                        "hedge": {"symbol": "XAUUSD"}}})
-
     def test_type_supported_only_on(self):
         """A template may say it runs ONLY on some gateways / symbols: the
         panel offers nothing else, and the bot refuses to start elsewhere."""
@@ -2124,169 +1371,6 @@ class AppTests(PanelBase):
                          [("hedge", {("port", importer.MT5_DEFAULT_PORT, "XAUUSD")})])
         self.assertEqual(importer.project_legs({**lit, "ENGINE": "single"}), [])
 
-    def test_going_live_is_confirmed_next_to_the_input(self):
-        """LIVE_TRADING = True asks "are you sure?" in a row under the input
-        (no window over the page); only Yes makes it a change to save."""
-        from textual.widgets import Select
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import ConfirmScreen
-        from atjte.panel.settings_form import SettingsForm
-        proj = importer.add(self.ws, self.pkg).parent.parent
-        key = f"{proj.name}/" + next((proj / "strategies").iterdir()).name
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 40)) as pilot:
-                await pilot.pause(1.5)
-                app.open_strategy(key)
-                await pilot.pause(1.5)
-                form = app.query_one("#bot-form", SettingsForm)
-                rk = next(r for r, st in form.settings.items() if st.kind == "live")
-                sel = form.query_one("#" + form._wid(rk), Select)
-                sel.value = True
-                await pilot.pause(0.5)
-                self.assertTrue(form.query("#sf-live-confirm"))        # asked in place
-                self.assertEqual(len(app.screen.query(ConfirmScreen)), 0)
-                self.assertFalse(isinstance(app.screen, ConfirmScreen))
-                self.assertNotIn(rk, app.pending.get(key) or {})        # not a change yet
-                await pilot.click("#sf-live-no")
-                await pilot.pause(0.5)
-                self.assertFalse(form.query("#sf-live-confirm"))
-                self.assertIs(sel.value, False)                         # back to the saved
-                self.assertNotIn(rk, app.pending.get(key) or {})
-                sel.value = True
-                await pilot.pause(0.5)
-                await pilot.click("#sf-live-yes")
-                await pilot.pause(0.5)
-                self.assertFalse(form.query("#sf-live-confirm"))
-                self.assertIs((app.pending.get(key) or {})[rk][1], True)
-                self.assertFalse(isinstance(app.screen, ConfirmScreen))
-        asyncio.run(go())
-
-    def test_settings_rename_and_delete(self):
-        """Main has no right-click menu: a strategy is renamed (its NAME, the
-        name Main shows) and deleted on its Settings tab — Delete asks "are
-        you sure" in a menu at the button (no window over the page)."""
-        from textual.widgets import Input
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import PopupMenu
-        from atjte.panel.settings_form import SettingsForm
-        proj = importer.add(self.ws, self.pkg).parent.parent
-        key = f"{proj.name}/" + next((proj / "strategies").iterdir()).name
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 40)) as pilot:
-                await pilot.pause(1.5)
-                row = app._strategy_keys.index(key)
-                await pilot.click("#t-strat", offset=(6, row + 1), button=3)
-                await pilot.pause(0.4)
-                self.assertFalse(app.screen.query(PopupMenu))            # no menu
-                app.open_strategy(key)
-                await pilot.pause(1.5)
-                self.assertEqual(app.right_tab, app_mod.TAB_SETTINGS)
-                form = app.query_one("#bot-form", SettingsForm)
-                box = form.query_one("#" + form._wid("Strategy:NAME"), Input)
-                self.assertEqual(box.value, "Mid maker")                # the template's
-                box.value = "  My   maker "
-                await pilot.pause(0.3)
-                # (the form's own Save: below the fold once the Save bar shows)
-                app.query_one("#bot-save").press()
-                await pilot.pause(1.5)
-                self.assertEqual(app.data["strategies"][key].label, "My maker")
-                # Enter in the NAME box saves it at once (the rows were rebuilt)
-                form = app.query_one("#bot-form", SettingsForm)
-                box = form.query_one("#" + form._wid("Strategy:NAME"), Input)
-                box.focus()
-                box.value = "Our maker"
-                await pilot.pause(0.3)
-                await pilot.press("enter")
-                await pilot.pause(1.5)
-                self.assertEqual(app.data["strategies"][key].label, "Our maker")
-                self.assertNotIn(key, app.pending)
-                box = form.query_one("#" + form._wid("Strategy:NAME"), Input)
-                box.value = "My maker"
-                await pilot.pause(0.3)
-                await pilot.click("#bot-save")
-                await pilot.pause(1.5)
-                self.assertEqual(app.data["strategies"][key].label, "My maker")
-                self.assertTrue(proj.is_dir())                          # the folder stays
-                self.assertIn("My maker", str(app.query_one("#t-strat").get_row_at(row)[0]))
-                # Delete (the form's last row): asked in a popup; Enter = Cancel
-                app.query_one("#bot-delete").scroll_visible(animate=False)
-                await pilot.pause(0.3)
-                await pilot.click("#bot-delete")
-                await pilot.pause(0.4)
-                self.assertTrue(app.main_shown)                         # no dialog
-                menu = app.screen.query_one(PopupMenu)
-                self.assertIn(f"Remove {proj.name}?", str(menu.get_option_at_index(0).prompt))
-                self.assertEqual(menu.highlighted_option.id, "cancel")
-                await pilot.press("enter")
-                await pilot.pause(0.6)
-                self.assertTrue(proj.is_dir())
-                app.query_one("#bot-delete").scroll_visible(animate=False)
-                await pilot.pause(0.3)
-                await pilot.click("#bot-delete")
-                await pilot.pause(0.4)
-                await pilot.press("up", "enter")                        # Yes, remove
-                await pilot.pause(1.5)
-                self.assertFalse(proj.exists())
-                self.assertTrue((self.ws.archive_dir / proj.name).is_dir())
-                self.assertNotIn(key, app._strategy_keys)
-        asyncio.run(go())
-
-    def test_save_as_preset_and_add_from_it(self):
-        """Settings -> Save strategy: the saved strategy is offered
-        under its template in New Strategy, and picking it adds one."""
-        from textual.widgets import Input
-        from atjte import presets
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import PopupMenu, TextScreen
-        shutil.copytree(self.pkg, self.ws.root / "packages" / "mid_maker")
-        proj = importer.add(self.ws, self.pkg).parent.parent
-        key = f"{proj.name}/" + next((proj / "strategies").iterdir()).name
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 40)) as pilot:
-                await pilot.pause(1.5)
-                app.open_strategy(key)
-                await pilot.pause(1.5)
-                app.strategy_command(key, "preset")                     # Save strategy…
-                await pilot.pause(0.4)
-                self.assertTrue(len(app.screen.query(TextScreen)))
-                app.screen.query_one(TextScreen).query_one("#tx-input", Input).value = "quiet"
-                await pilot.press("enter")
-                await pilot.pause(0.5)
-                self.assertTrue(presets.preset_path(self.ws, "mid_maker", "quiet").is_file())
-                await pilot.click("#ov-add")
-                await pilot.pause(0.5)
-                menu = app.query_one("#ov-add-menu")
-
-                def lines():
-                    return [menu.get_option_at_index(i).prompt.plain
-                            for i in range(menu.option_count)]
-                # level 1: the template, marked with its presets
-                at = next(i for i, x in enumerate(lines()) if "▸ 1 saved strategy" in x)
-                menu.highlighted = at
-                await pilot.press("enter")
-                await pilot.pause(0.4)
-                # level 2: Defaults, then the presets; Esc goes back up
-                self.assertTrue(any("Defaults" in x for x in lines()), lines())
-                await pilot.press("escape")
-                await pilot.pause(0.3)
-                self.assertTrue(menu.has_class("-open"))
-                self.assertFalse(any("Defaults" in x for x in lines()), lines())
-                menu.highlighted = at
-                await pilot.press("enter")
-                await pilot.pause(0.4)
-                menu.highlighted = next(i for i, x in enumerate(lines()) if "↳ quiet" in x)
-                await pilot.press("enter")
-                await pilot.pause(3.0)
-                self.assertTrue((self.ws.strategies_dir / "quiet").is_dir())
-                self.assertTrue(any(k.startswith("quiet/") for k in app._strategy_keys))
-        asyncio.run(go())
-
     def test_duplicate(self):
         """Duplicate: the same settings in a new project, unassigned and in
         DRY RUN, with no state of the original."""
@@ -2308,424 +1392,6 @@ class AppTests(PanelBase):
         self.assertFalse(s.assigned)
         self.assertEqual(s.manifest.name, "mid_maker")
 
-    def test_headless(self):
-        from textual.widgets import ContentSwitcher, DataTable, Input
-        from atjte.panel.app import StrategyPanelApp
-        dest = self.imported()
-        # the navigator shows the WORKSPACE's packages only
-        inside = self.ws.root / "packages" / "mid_maker"
-        shutil.copytree(self.pkg, inside)
-        self.pkg = inside
-        shutil.copytree(inside, self.ws.types_dir / "copy")     # the type library: not shown
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(1.5)
-                keys = [str(r.key.value) for r in app.query_one("#t-strat", DataTable).ordered_rows]
-                # grouped by gateway: its header row, then the strategy (the cursor's)
-                self.assertEqual(keys, ["gw:hl_main", f"{dest.parent.parent.name}/{dest.name}"])
-                self.assertEqual(app.highlighted_strategy(), keys[1])
-                # a click on the gateway's row collapses it, another expands it
-                table = app.query_one("#t-strat", DataTable)
-                await pilot.click("#t-strat", offset=(4, 1))
-                await pilot.pause(0.5)
-                self.assertEqual(app._strategy_keys, ["gw:hl_main"])
-                self.assertTrue(table.get_row_at(0)[0].plain.startswith("▸ hl_main"))
-                await pilot.click("#t-strat", offset=(4, 1))
-                await pilot.pause(0.5)
-                self.assertEqual(app._strategy_keys, keys)
-                self.assertTrue(table.get_row_at(0)[0].plain.startswith("▾ hl_main"))
-                self.assertEqual(app.highlighted_strategy(), keys[1])
-                await pilot.press("enter")              # Enter: Main's Settings tab
-                await pilot.pause(1.5)
-                self.assertEqual(app.query_one("#main", ContentSwitcher).current, "overview")
-                self.assertEqual(app.right_tab, app_mod.TAB_SETTINGS)
-                self.assertFalse(app.chart_state()["show"])       # no chart over it
-                # "+ Add new strategy ▾", top right: a menu of the workspace's packages
-                await pilot.click("#ov-add")
-                await pilot.pause(0.5)
-                menu = app.query_one("#ov-add-menu")
-                self.assertTrue(menu.has_class("-open"))
-                self.assertIs(app.focused, menu)
-                lines = [menu.get_option_at_index(i).prompt.plain
-                         for i in range(menu.option_count)]
-                self.assertIn("+ Import from a folder or .zip…", lines)
-                await pilot.press("escape")             # Esc closes it, still Main
-                await pilot.pause(0.3)
-                self.assertFalse(menu.has_class("-open"))
-                self.assertEqual(app.query_one("#main", ContentSwitcher).current, "overview")
-                await pilot.click("#ov-add")
-                await pilot.pause(0.5)
-                await pilot.press("enter")              # the first package: added
-                await pilot.pause(1.5)                  # UNASSIGNED (its market is taken)
-                self.assertEqual(len([k for k in app._strategy_keys if not k.startswith("gw:")]), 2)
-                self.assertEqual(app._strategy_keys[-2], "gw:")      # Unassigned, last
-                self.assertEqual(app.query_one("#main", ContentSwitcher).current, "overview")
-                await pilot.press("2")                  # the Strategies tab: the package
-                await pilot.pause(0.5)
-                app.query_one("#new-strategy").open_at(self.pkg)
-                await pilot.pause(1.5)
-                self.assertEqual(app.query_one("#new-strategy")._checking, self.pkg)
-                # the repository only (no atjte samples), the installed one marked
-                from atjte.panel.import_screen import StrategyTree
-                tree = app.query_one("#ns-tree", StrategyTree)
-                self.assertEqual([lbl for _, lbl in tree.packages()],
-                                 ["◆ Mid maker  2 on Main"])
-                # its requirements on the right once highlighted
-                tree.select_path(self.pkg)
-                await pilot.pause(1.0)
-                report = app.query_one("#ns-report").render().plain
-                self.assertIn("REQUIREMENTS", report)
-                self.assertIn("BTC/USDC:USDC", report)
-                self.assertIn("Order size (base units)", report)          # a required input
-                # rooted at packages/: its strategies and every folder in it
-                self.assertEqual(tree.section_of(self.pkg), "templates")
-                await pilot.click("#ns-reload")
-                await pilot.pause(0.5)
-                self.assertTrue(app.query_one("#ns-go").disabled)   # "I trust this code"
-                # every tab by its number key; 2 = Strategies, the same screen
-                want = ["overview", "new-strategy", "gateways", "pnl", "system-screen",
-                        "settings-screen", "about-screen"]
-                for i, current in enumerate(want, 1):
-                    await pilot.press(str(i))
-                    await pilot.pause(0.3)
-                    self.assertEqual(app.query_one("#main", ContentSwitcher).current, current)
-                    self.assertEqual(app.screen_i, i - 1)
-                    if current == "system-screen":       # the machine, read at once
-                        body = app.query_one("#sys-body").render()
-                        self.assertTrue(body)
-                self.assertFalse(app.query_one("#error").display)
-                # a strategy's settings are edited in place; Esc puts it back
-                from atjte.panel.settings_form import SettingsForm
-                app.open_strategy(keys[0])
-                await pilot.pause(1.5)
-                form = app.query_one("#bot-form", SettingsForm)
-                box = form.query_one("#" + form._wid("Signal Settings:HALF_SPREAD_BPS"))
-                was = box.value
-                box.focus()
-                box.value = "abc"
-                await pilot.pause(0.3)
-                self.assertIn("Signal Settings:HALF_SPREAD_BPS", form.invalid)
-                await pilot.press("escape")
-                await pilot.pause(0.3)
-                self.assertEqual(box.value, was)
-                self.assertEqual(form.invalid, {})
-        asyncio.run(go())
-
-    def test_number_keys_on_the_strategies_tab(self):
-        """No repository yet: tab 2 must not put the focus in the folder box
-        (the number keys would type into it instead of switching tabs)."""
-        from textual.widgets import ContentSwitcher, Input
-        from atjte.panel.app import StrategyPanelApp
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(1)
-                await pilot.press("2")
-                await pilot.pause(0.5)
-                self.assertFalse(isinstance(app.focused, Input))
-                await pilot.press("3")
-                await pilot.pause(0.3)
-                self.assertEqual(app.query_one("#main", ContentSwitcher).current, "gateways")
-                # into the project name on purpose, then Esc: out of it, still on the tab
-                await pilot.press("2")
-                await pilot.pause(0.5)
-                app.query_one("#ns-name").display = True
-                app.query_one("#ns-name").focus()
-                await pilot.pause(0.2)
-                await pilot.press("escape")
-                await pilot.pause(0.2)
-                self.assertEqual(app.query_one("#main", ContentSwitcher).current, "new-strategy")
-                self.assertFalse(isinstance(app.focused, Input))
-                await pilot.press("4")
-                await pilot.pause(0.3)
-                self.assertEqual(app.query_one("#main", ContentSwitcher).current, "pnl")
-        asyncio.run(go())
-
-    def test_timezone_setting(self):
-        """The clock carries the workspace's timezone; Settings sets it (in
-        THIS workspace's marker, the one atjte.clock reads)."""
-        from atjte import clock
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.pickers import FilterSelect
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 40)) as pilot:
-                await pilot.pause(1)
-                nav = app.query_one("#nav").render().plain
-                self.assertIn(clock.label(None), nav)          # unset: machine local
-                await pilot.press("6")
-                await pilot.pause(0.3)
-                sel = app.query_one("#tz-select", FilterSelect)
-                self.assertEqual(sel.value, "")
-                # typed to filter, Enter picks the highlighted match
-                sel.focus()
-                await pilot.press(*"asia/toky")
-                await pilot.pause(0.3)
-                self.assertTrue(sel.has_class("-open"))
-                await pilot.press("enter")
-                await pilot.pause(0.5)
-                self.assertFalse(sel.has_class("-open"))
-                self.assertEqual(clock.zone_name(self.ws), "Asia/Tokyo")
-                self.assertIn("JST", app.query_one("#nav").render().plain)
-                sel.choose("")
-                await pilot.pause(0.5)
-                self.assertEqual(clock.zone_name(self.ws), "")
-        asyncio.run(go())
-
-    def test_a_question_does_not_block_the_page(self):
-        """A question is a strip on the page, not a pop-up: the clock and the
-        number keys go on working under it; Esc closes it."""
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import ConfirmScreen
-        dest = self.imported()
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(1)
-                app.open_strategy(f"{dest.parent.parent.name}/{dest.name}")
-                await pilot.pause(1.5)
-                from atjte.panel.edit_screen import ask
-                ask(app, ConfirmScreen("Q", "text", [("ok", "OK", False)]))
-                await pilot.pause(0.3)
-                await pilot.press("3")
-                await pilot.pause(1.5)                       # the clock ticks, a refresh runs
-                self.assertEqual(len(app.screen.query(ConfirmScreen)), 1)  # still shown
-                self.assertEqual(app.query_one("#main").current, "gateways")
-                app.action_screen(2)
-                app.render_all(app.data, None)
-                await pilot.press("escape")                  # closes the question only
-                await pilot.pause(0.5)
-                self.assertEqual(len(app.screen.query(ConfirmScreen)), 0)
-                self.assertEqual(app.query_one("#main").current, "gateways")
-                self.assertFalse(app.query_one("#error").display)
-        asyncio.run(go())
-
-    def test_settings_tab_unsaved(self):
-        """Main's Settings tab: an edit is kept UNSAVED until Save; leaving
-        the strategy asks to save it; a double click opens nothing."""
-        from textual.widgets import DataTable, Static
-        from atjte import literals
-        from atjte.panel.app import StrategyPanelApp
-        from atjte.panel.edit_screen import ConfirmScreen
-        from atjte.panel.settings_form import SettingsForm
-        dest = self.imported()
-        key = f"{dest.parent.parent.name}/{dest.name}"
-        live = dest / "strategy_settings.py"
-        # a second project to move to (sorted after the first)
-        shutil.copytree(dest.parent.parent, dest.parent.parent.with_name(
-            dest.parent.parent.name + "_z"))
-
-        def saved():
-            return literals.read_literals(live).get("HALF_SPREAD_BPS") if live.is_file() else None
-
-        async def go():
-            app = StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 44)) as pilot:
-                await pilot.pause(1.5)
-                # a double click on the strategy row: still Main, the Chart tab
-                await pilot.click("#t-strat", offset=(5, 1), times=2)
-                await pilot.pause(0.5)
-                self.assertEqual(app.query_one("#main").current, "overview")
-                self.assertEqual(app.right_tab, 0)
-                # nothing edited: no Save bar, on the Overview tab too
-                self.assertFalse(app.query_one("#bot-save-ctl").display)
-                # the tab row: " Overview " " PnL " " Settings " -- a click on "PnL"
-                await pilot.click("#ov-tabs", offset=(13, 0))
-                await pilot.pause(0.5)
-                self.assertEqual(app.right_tab, app_mod.TAB_PNL)
-                self.assertEqual(app.query_one("#ov-right").current, "ov-chart-body")
-                self.assertIsNone(app.model.selected)
-                # ... then "Settings"
-                await pilot.click("#ov-tabs", offset=(20, 0))
-                await pilot.pause(1.5)
-                self.assertEqual(app.right_tab, app_mod.TAB_SETTINGS)
-                self.assertEqual(app.model.selected, key)
-                self.assertFalse(app.query_one("#bot-start").disabled)    # stopped
-                self.assertTrue(app.query_one("#bot-stop").disabled)
-                before = saved()
-                self.assertTrue(app.query_one("#bot-save").disabled)      # nothing to save
-                self.assertFalse(app.query_one("#bot-save").display)      # nor shown
-                self.assertFalse(app.query_one("#bot-save-ctl").display)
-                form = app.query_one("#bot-form", SettingsForm)
-                box = form.query_one("#" + form._wid("Signal Settings:HALF_SPREAD_BPS"))
-                box.focus()
-                box.value = "7.5"                                 # typed in place
-                await pilot.pause(0.5)
-                self.assertEqual(saved(), before)                 # nothing written yet
-                self.assertIn("Signal Settings:HALF_SPREAD_BPS", app.pending[key])
-                self.assertFalse(app.query_one("#bot-save").disabled)
-                self.assertTrue(box.has_class("-pending"))
-                # a refresh keeps what is typed
-                app.action_refresh()
-                await pilot.pause(1.0)
-                self.assertEqual(box.value, "7.5")
-                # no pop-up: Save / Discard under Start / Stop / Restart
-                self.assertTrue(app.query_one("#bot-save-ctl").display)
-                await pilot.click("#bot-start")
-                await pilot.pause(0.5)
-                self.assertEqual(len(app.screen.query(ConfirmScreen)), 0)
-                self.assertIn("unsaved", str(app.query_one("#bot-msg", Static).render()))
-                self.assertIn(key, app.pending)
-                # leaving the strategy asks nothing: its edit is kept
-                app.query_one("#t-strat", DataTable).focus()
-                await pilot.press("down")
-                await pilot.pause(0.5)
-                self.assertEqual(len(app.screen.query(ConfirmScreen)), 0)
-                self.assertIn(key, app.pending)
-                app.query_one("#t-strat", DataTable).focus()
-                await pilot.press("up")
-                await pilot.pause(1.5)
-                await pilot.click("#bot-save-top")
-                await pilot.pause(1.0)
-                self.assertEqual(saved(), 7.5)
-                self.assertNotIn(key, app.pending)
-                self.assertFalse(app.query_one("#bot-save-ctl").display)
-                # the Save changes button
-                form = app.query_one("#bot-form", SettingsForm)
-                box = form.query_one("#" + form._wid("Signal Settings:HALF_SPREAD_BPS"))
-                self.assertEqual(box.value, "7.5")
-                box.value = "8"
-                await pilot.pause(0.5)
-                app.query_one("#bot-save").press()
-                await pilot.pause(1.0)
-                self.assertEqual(saved(), 8)
-                self.assertTrue(app.query_one("#bot-save").disabled)
-                self.assertFalse(app.query_one("#error").display)
-        asyncio.run(go())
-
-    def test_total_separator(self):
-        """Accounts: a rule between the accounts and the TOTAL rows, as wide
-        as each column already is."""
-        from textual.widgets import DataTable
-        from atjte.panel import app as appmod
-
-        async def go():
-            app = appmod.StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 40)) as pilot:
-                await pilot.pause(1.2)
-                app.data["accounts"] = [
-                    {"name": "ibkr_live · main", "ccy": "EUR", "equity": 10722.62,
-                     "used": 961.2, "free": 9761.42, "upnl": 51.14, "positions": 1,
-                     "orders": 0},
-                    {"name": "TOTAL EUR", "total": True, "ccy": "EUR", "equity": 10722.62,
-                     "upnl": 51.14}]
-                app.render_overview()
-                await pilot.pause(0.3)
-                t = app.query_one("#t-acct", DataTable)
-                self.assertEqual([k.value for k in t.rows],
-                                 ["acct:ibkr_live · main", "sep", "total1"])
-                name, eq = t.get_row("acct:ibkr_live · main")
-                self.assertEqual(name.plain.split("\n"),
-                                 ["● ibkr_live · main",
-                                  "  free 9,761.42 · margin 961.20 · uPnL +51.14 · 1 position"])
-                self.assertEqual(eq.plain.split("\n")[0], "10,722.62 EUR")
-                self.assertEqual(next(r for k, r in t.rows.items()
-                                      if k.value == "acct:ibkr_live · main").height, 2)
-                self.assertEqual(t.get_row("total1")[0].plain, "Total")
-                sep = t.get_row("sep")
-                self.assertTrue(all(set(c.plain) == {"─"} for c in sep))
-                widths = [c.content_width for c in t.columns.values()]
-                self.assertEqual([c.cell_len for c in sep], widths)
-        asyncio.run(go())
-
-    def test_account_view(self):
-        """A click on an account: the right pane shows its figures, positions,
-        orders and daily NAV; the strategies table brings the strategy back."""
-        from textual.widgets import DataTable, Static
-        from atjte.panel import app as appmod, data as pdata
-        self.imported()
-        raw = {"account": "main", "currency": "USD", "equity": 1000.0,
-               "balances": [{"currency": "USD", "total": 990.0, "free": 900.0, "used": 90.0}],
-               "margin": {"used": 90.0, "free": 910.0, "level": None, "leverage": None},
-               "positions": [{"symbol": "BTC/USDC:USDC", "side": "long", "size": 0.01,
-                              "entry": 90000.0, "mark": 91000.0, "upnl": 10.0, "liq": None,
-                              "client": "bot1"}],
-               "orders": [{"symbol": "BTC/USDC:USDC", "side": "sell", "type": "limit",
-                           "price": 95000.0, "amount": 0.01, "remaining": 0.01,
-                           "owner": "foreign", "client": ""}],
-               "errors": {}, "summary": {"positions": 1, "orders": 1, "upnl": 10.0}}
-        rows = [{"name": "hl · main", "key": "hl/main", "gateway": "hl", "kind": "hyperliquid",
-                 "ccy": "USD", "equity": 1000.0, "used": 90.0, "free": 910.0, "upnl": 10.0,
-                 "positions": 1, "orders": 1, "raw": raw, "t": None},
-                {"name": "TOTAL USD", "total": True, "ccy": "USD", "equity": 1000.0}]
-        # the daily NAV: the last value of each day, a new day written at once
-        self.assertTrue(pdata.record_nav(self.ws, rows, "2026-12-08", now=1.0))
-        rows[0]["equity"] = 1010.0
-        self.assertFalse(pdata.record_nav(self.ws, rows, "2026-12-08", now=2.0))  # within 60 s
-        self.assertTrue(pdata.record_nav(self.ws, rows, "2026-12-08", now=100.0))
-        rows[0]["equity"] = 1000.0
-        self.assertTrue(pdata.record_nav(self.ws, rows, "2026-12-09", now=101.0))
-        hist = pdata.nav_history(self.ws, "hl/main")
-        self.assertEqual([(h["date"], h["nav"]) for h in hist],
-                         [("2026-12-08", 1010.0), ("2026-12-09", 1000.0)])
-
-        async def go():
-            app = appmod.StrategyPanelApp(self.ws)
-            async with app.run_test(size=(170, 42)) as pilot:
-                await pilot.pause(1.5)
-                app.data["accounts"] = rows
-                app.data["account_nav"] = ("hl/main", hist)
-                app.render_overview()
-                await pilot.pause(0.3)
-                acct = app.query_one("#t-acct", DataTable)
-                acct.focus()
-                await pilot.pause(0.5)
-                self.assertEqual(app.right_mode, "account")
-                self.assertEqual(app.model.account, "hl/main")
-                tabs = app.query_one("#ov-tabs", Static).render().plain
-                self.assertIn("Account", tabs)                # the strategy's tabs gone
-                for gone in ("Overview", "PnL", "Settings", "Docs"):
-                    self.assertNotIn(gone, tabs)
-                self.assertEqual(app._right_spans, [])
-                self.assertFalse(app.chart_state()["show"])
-                app.data["accounts"] = rows               # (the refresh re-read the workspace)
-                app.data["account_nav"] = ("hl/main", hist)
-                app.render_account()
-                from rich.console import Console
-                view = app.query_one("#acct-text", Static).content
-                con = Console(width=160, record=True, file=io.StringIO())
-                con.print(view)
-                plain = con.export_text()
-                for want in ("POSITIONS", "BTC/USDC:USDC", "LONG", "OPEN ORDERS", "foreign",
-                             "DAILY NAV", "2026-12-08", "1,010.00", "−10.00"):
-                    self.assertIn(want, plain)
-                app.query_one("#t-strat", DataTable).focus()
-                await pilot.pause(0.5)
-                self.assertEqual(app.right_mode, "strategy")
-                self.assertTrue(app.chart_state()["show"])
-                self.assertIn("Overview", app.query_one("#ov-tabs", Static).render().plain)
-        asyncio.run(go())
-
-    def test_chart_pane(self):
-        """The Overview's right half: where the browser page draws the chart
-        (the chart pane's cells), and the text a terminal shows there."""
-        from textual.widgets import Static
-        from atjte.panel import app as appmod
-        dest = self.imported()
-        key = f"{dest.parent.parent.name}/{dest.name}"
-
-        async def go():
-            app = appmod.StrategyPanelApp(self.ws)
-            async with app.run_test(size=(160, 40)) as pilot:
-                await pilot.pause(1.5)
-                state = app.chart_state()
-                self.assertTrue(state["show"])
-                self.assertEqual(state["key"], key)
-                self.assertEqual((state["cols"], state["rows"]), (160, 40))
-                self.assertTrue(45 < state["x"] < 65)                     # the right two thirds
-                self.assertGreater(state["w"], 95)
-                self.assertIn("browser version",
-                              app.query_one("#ov-chart-text", Static).render().plain)
-                await pilot.press("3")                                   # another tab
-                await pilot.pause(0.3)
-                self.assertFalse(app.chart_state()["show"])
-        asyncio.run(go())
-
 
 if __name__ == "__main__":
     unittest.main()
@@ -2733,7 +1399,7 @@ if __name__ == "__main__":
 
 class QuoteCcyTests(unittest.TestCase):
     def test_the_quote_currency_of_a_symbol(self):
-        from atjte.panel import app as A
+        from atjte.panel import webapp as A
         self.assertEqual(A.quote_ccy("XYZ-SP500/USDC:USDC"), "USDC")
         self.assertEqual(A.quote_ccy("XAU/USD:USD-310502"), "USD")
         self.assertEqual(A.quote_ccy("USDC/EUR"), "EUR")

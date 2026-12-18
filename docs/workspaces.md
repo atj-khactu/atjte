@@ -85,8 +85,7 @@ python -m atjte workspace
 Connect the Strategy Panel to the workspace folder (`pip install atjte[panel]`):
 
 ```
-atjte panel --web --open --workspace <folder>    # in the browser, http://127.0.0.1:8069
-atjte panel --workspace <folder>                 # in the terminal
+atjte panel --open --workspace <folder>    # in the browser, http://127.0.0.1:8069
 ```
 
 Without `--workspace`, the panel opens the workspace last chosen on its
@@ -97,7 +96,7 @@ Settings tab, otherwise the one `ATJTE_HOME` or the marker resolves.
 Off by default. Switch each part on with flags when you deploy:
 
 ```
-atjte panel --web --tailscale --workspace <folder> \
+atjte panel --tailscale --workspace <folder> \
     --google-login --allow-email you@example.com --google-client <client.json> \
     --2fa --allow-ip 100.101.102.103 [--session-hours 12]
 ```

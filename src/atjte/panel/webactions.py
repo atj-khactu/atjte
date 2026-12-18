@@ -1,6 +1,6 @@
-"""What the web panel (``/web``) CHANGES: every button of the Textual panel
-that writes, as one table of actions (:data:`ACTIONS`), each a call into the
-same module the Textual panel calls — :mod:`.edit` for a strategy's
+"""What the panel's page CHANGES: every button that writes, as one table of
+actions (:data:`ACTIONS`), each a call into the panel's own modules —
+:mod:`.edit` for a strategy's
 settings, :mod:`.importer` and :mod:`atjte.presets` for strategies and
 templates, :mod:`.gateway_ctl` for gateways, :mod:`.ibgw`, :mod:`.procs`,
 :mod:`atjte.clock`, :mod:`.workspaces` and :mod:`atjte.notify`. Nothing here
@@ -64,11 +64,10 @@ def _jsonable(v: Any) -> Any:
 def strategy_form(ws, key: str) -> Optional[dict]:
     """The Settings view's form: every setting of
     :func:`data.settings_sections`, how it is edited (a list of choices or a
-    text box, :func:`settings_form.choices`) and why not where it is not,
+    text box, :func:`edit.choices`) and why not where it is not,
     the gateways' markets for SYMBOL, and the file's digest (a save is
     refused when the file changed since)."""
     from . import edit
-    from .settings_form import choices
     s = data.strategies(ws).get(key)
     if s is None:
         return None
@@ -87,7 +86,7 @@ def strategy_form(ws, key: str) -> Optional[dict]:
                    "required": st.required,
                    "help": (st.spec.help if st.spec is not None else "") or "",
                    "choices": None}
-            opts = choices(st)
+            opts = edit.choices(st)
             if opts is not None:
                 row["choices"] = [[lbl, _jsonable(v)] for lbl, v in opts]
             if st.kind == "symbol":
@@ -127,7 +126,7 @@ def strategy_save(ws, body: dict) -> str:
     """Save the changes of the Settings view: ``changes`` maps a setting
     (``<section>:<name>``) to ``{"value": ...}`` (a choice's own value) or
     ``{"raw": "..."}`` (the text typed). All are checked first, then
-    written as the Textual panel's Save changes writes them (the gateway
+    written as :func:`edit.save` writes them (the gateway
     first, LIVE_TRADING last). Going LIVE needs ``live_confirmed``."""
     from . import edit
     s = _strategy(ws, body.get("id"))
@@ -185,7 +184,7 @@ def strategy_save(ws, body: dict) -> str:
 # ── a strategy: start / stop / restart, and what the right-click menu does ──
 def strategy_restart(ws, body: dict) -> str:
     """Stop, then start again once it has stopped (in the background, as
-    the Textual panel's Restart): only a running bot, in the mode confirmed."""
+    the panel's Restart): only a running bot, in the mode confirmed."""
     from . import procs
     s = _strategy(ws, body.get("id"))
     if strategy_state(s, data.status(s)) != "running":
@@ -273,8 +272,8 @@ def strategy_save_preset(ws, body: dict) -> str:
 
 # ── templates and saved strategies (the Strategies tab, New Strategy) ───────
 def _templates(ws) -> list:
-    from . import import_screen
-    return import_screen.entries(ws, import_screen.packages_root(ws))
+    from . import packages
+    return packages.entries(ws)
 
 
 def _template(ws, path: str):
@@ -312,20 +311,32 @@ def template_add(ws, body: dict) -> str:
 def package_import(ws, body: dict) -> str:
     """The Strategies tab's Import: a strategy package (a folder holding
     strategy.json and its code, or its .zip) from a path ON THIS SERVER,
-    copied into the workspace's packages/ (:func:`package_import.add_to_workspace`,
-    as the Textual panel's Import). Nothing is installed or run: the template
-    is then checked and imported from the tab, "I trust this code" ticked."""
-    from . import package_import as pi
+    copied into the workspace's packages/ (:func:`packages.add_to_workspace`),
+    or one saved strategy (a preset's .json file) of a template the
+    workspace has (:func:`packages.import_preset`). Nothing is installed or
+    run: the template is then checked and imported from the tab, "I trust
+    this code" ticked."""
+    from .. import presets
+    from . import packages
     raw = _text(body, "path", 1000)
     if not raw:
         raise ActionError("the package's path on this server")
     src = Path(raw).expanduser()
     if not src.exists():
         raise ActionError(f"{src}: no such folder or file on this server")
+    replace = body.get("replace") is True
+    if src.is_file() and src.suffix.lower() == presets.SUFFIX:
+        try:
+            p = packages.import_preset(ws, src, replace=replace)
+        except presets.PresetExists as e:
+            raise ActionError(f"{e}: import again with Replace to swap it") from None
+        except Exception as e:                               # noqa: BLE001
+            raise ActionError(str(e)[:400]) from None
+        return f"Saved strategy {p.template} ▸ {p.name} imported. The Strategies tab lists it."
     notes: list = []
     try:
-        dest, m = pi.add_to_workspace(ws, src, replace=body.get("replace") is True, notes=notes)
-    except pi.Exists as e:
+        dest, m = packages.add_to_workspace(ws, src, replace=replace, notes=notes)
+    except packages.Exists as e:
         raise ActionError(f"the workspace already has a package named {e.dest.name} with other "
                           f"code ({e.dest}): import again with Replace to swap it") from None
     except Exception as e:                                   # noqa: BLE001
@@ -467,8 +478,8 @@ def _unmask(values: dict, current: dict) -> dict:
 
 def gateway_form(ws, gid: str = "", kind: str = "", exchange: str = "") -> Optional[dict]:
     """A gateway's settings form (:func:`gateway_ctl.current`), or a NEW
-    gateway's of *kind* (its suggested port): the fields the Textual form
-    shows, each secret only as set / not set."""
+    gateway's of *kind* (its suggested port): the fields the form shows,
+    each secret only as set / not set."""
     from . import gateway_ctl as ctl
     if gid:
         g = next((g for g in data.gateways(ws) if gateway_id(g) == gid), None)
@@ -640,8 +651,8 @@ def set_timezone(ws, body: dict) -> str:
 
 
 def set_font_size(ws, body: dict) -> str:
-    """The Settings tab's font size (the panel's prefs: the Textual page's
-    too); the page reloads at it."""
+    """The Settings tab's font size (the panel's prefs); the page reloads
+    at it."""
     from . import prefs
     try:
         size = int(body.get("size"))

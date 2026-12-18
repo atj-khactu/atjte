@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 WorkingDirectory=/opt/atjte/workspace
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/atjte/venv/bin/atjte panel --web --port 8069 --tailscale --allow-user you@example.com
+ExecStart=/opt/atjte/venv/bin/atjte panel --port 8069 --tailscale --allow-user you@example.com
 # stopping or restarting the panel must never take its bots and gateways down
 KillMode=process
 Restart=on-failure

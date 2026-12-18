@@ -34,7 +34,7 @@ from typing import Optional, Sequence
 
 COMMANDS = ("bot", "migrate", "workspace", "version", "mt5-probe", "report",
             "backfill", "fixcheck", "gateway", "reporter", "spread-history",
-            "account-ledger", "panel", "simulator", "backtester", "backtest", "gateway-host",
+            "account-ledger", "panel", "gateway-host",
             "remote-gateway")
 
 #: what each gateway kind speaks to its platform with — most are imported
@@ -126,29 +126,29 @@ def _parser() -> argparse.ArgumentParser:
     rgr.add_argument("name")
 
     pn = sub.add_parser("panel", help="the Strategy Panel: the workspace's Single-Exchange "
-                                      "strategies in the terminal, or --web in the browser "
+                                      "strategies, served to the browser on loopback only "
                                       "(pip install atjte[panel])")
     pn.add_argument("--web", action="store_true",
-                    help="serve it in the browser, on loopback only")
+                    help="(the default; kept for the scripts that pass it)")
     pn.add_argument("--port", type=int, default=None,
-                    help="--web: the local port (default 8069, or ATJTE_PANEL_PORT)")
-    pn.add_argument("--open", action="store_true", help="--web: open it in the browser")
+                    help="the local port (default 8069, or ATJTE_PANEL_PORT)")
+    pn.add_argument("--open", action="store_true", help="open it in the browser")
     ts = pn.add_mutually_exclusive_group()
     ts.add_argument("--tailscale", action="store_true",
-                    help="--web: also serve the tailnet (the name from `tailscale status`); "
+                    help="also serve the tailnet (the name from `tailscale status`); "
                          "then run `tailscale serve --bg <port + 1>` once")
     ts.add_argument("--tailscale-name", metavar="NAME",
-                    help="--web: also serve the tailnet at https://NAME (host.tailnet.ts.net)")
+                    help="also serve the tailnet at https://NAME (host.tailnet.ts.net)")
     pn.add_argument("--workspace", metavar="NAME",
                     help="open this workspace: its name (or a folder) (default: the one "
                          "chosen last on the panel's Settings tab, else ATJTE_HOME / the "
                          "folder's own)")
     pn.add_argument("--tailscale-port", type=int, metavar="Q",
-                    help="--web: the port `tailscale serve` forwards to (default: --port + 1)")
+                    help="the port `tailscale serve` forwards to (default: --port + 1)")
     pn.add_argument("--allow-user", action="append", default=[], metavar="LOGIN",
-                    help="--web: a Tailscale login allowed in over the tailnet (repeatable; "
+                    help="a Tailscale login allowed in over the tailnet (repeatable; "
                          "none = every device on the tailnet)")
-    pa = pn.add_argument_group("sign-in (--web; atjte.panel.auth)")
+    pa = pn.add_argument_group("sign-in (atjte.panel.auth)")
     pa.add_argument("--google-login", action="store_true",
                     help="sign in with Google first (needs --allow-email and the OAuth client)")
     pa.add_argument("--allow-email", action="append", default=[], metavar="ADDRESS",
@@ -172,40 +172,6 @@ def _parser() -> argparse.ArgumentParser:
                          "then exit")
     pa.add_argument("--sign-out-everyone", action="store_true",
                     help="end every session (a new signing key), then exit")
-
-    sm = sub.add_parser("simulator", help="the Simulator: a strategy on the Strategy Panel "
-                                         "replayed over its market's history — in the "
-                                         "terminal, or --web in the browser (the panel's "
-                                         "server, its /simulator page)")
-    sm.add_argument("--web", action="store_true", help="serve it in the browser, loopback only")
-    sm.add_argument("--port", type=int, default=None,
-                    help="--web: the local port (the Strategy Panel's: default 8069, or "
-                         "ATJTE_PANEL_PORT)")
-    sm.add_argument("--open", action="store_true", help="--web: open it in the browser")
-    sm.add_argument("--workspace", metavar="NAME", help="open this workspace (as atjte panel)")
-
-    bt = sub.add_parser("backtester", help="the Backtester: the Strategy Panel's templates "
-                                          "backtested on bars, with Lambda (an AI assistant) — "
-                                          "in the terminal, or --web in the browser "
-                                          "(pip install atjte[backtester])")
-    bt.add_argument("--web", action="store_true", help="serve it in the browser, loopback only")
-    bt.add_argument("--port", type=int, default=None,
-                    help="--web: the local port (the Strategy Panel's: default 8069, or "
-                         "ATJTE_PANEL_PORT; the Backtester is its /backtester page)")
-    bt.add_argument("--open", action="store_true", help="--web: open it in the browser")
-    bt.add_argument("--workspace", metavar="NAME", help="open this workspace (as atjte panel)")
-    bk = sub.add_parser("backtest", help="backtest one template on a bar set and print the "
-                                         "figures (JSON; no AI, no app)")
-    bk.add_argument("template", help="a template's name (atjte backtest --list)", nargs="?")
-    bk.add_argument("--bars", help="a bar set id (python -m atjte.backtester.bars list)")
-    bk.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
-                    help="an input (repeatable); values are Python literals")
-    bk.add_argument("--sweep", action="append", default=[], metavar="NAME=V1,V2",
-                    help="sweep an input (repeatable, at most 3, 60 runs)")
-    bk.add_argument("--sim", action="append", default=[], metavar="NAME=VALUE",
-                    help="a simulator setting: half_spread_bps, maker_fee_bps, taker_fee_bps, "
-                         "fill (through|touch), capital, ...")
-    bk.add_argument("--list", action="store_true", help="list the templates and bar sets")
 
     r = sub.add_parser("report", help="print a strategy folder's report (no venue connection)")
     r.add_argument("strategy_dir", type=Path)
@@ -358,7 +324,7 @@ def _types_cmd(args) -> int:
 
 
 def _panel_cmd(args) -> int:
-    """``atjte panel [--web ...]``: the Strategy Panel (:mod:`atjte.panel`)."""
+    """``atjte panel [...]``: the Strategy Panel's server (:mod:`atjte.panel.web`)."""
     import os
     from . import workspace
     from .panel import workspaces
@@ -382,23 +348,6 @@ def _panel_cmd(args) -> int:
         if args.sign_out_everyone:
             store.new_key()
             print("every session ended: restart the panel, then sign in again")
-        return 0
-    signin = (args.google_login or args.allow_email or args.google_client or args.totp
-              or args.allow_ip or args.session_hours or args.pin)
-    web_only = (args.open or args.tailscale or args.tailscale_name or args.allow_user
-                or args.tailscale_port or args.port or signin)
-    if not args.web:
-        if web_only:
-            print("atjte panel: --port / --open / --tailscale* / --allow-user and the "
-                  "sign-in flags need --web",
-                  file=sys.stderr)
-            return 2
-        try:
-            from .panel.app import main as panel_main
-        except ImportError as e:
-            print(f"atjte panel: {e} (pip install atjte[panel])", file=sys.stderr)
-            return 2
-        panel_main(ws)
         return 0
     try:
         from .panel import web
@@ -433,154 +382,6 @@ def _panel_cmd(args) -> int:
         import webbrowser
         webbrowser.open(f"http://{web.HOST}:{port}")
     server.serve()
-    return 0
-
-
-def _backtester_off(cmd: str) -> bool:
-    """The Backtester is switched off for now (atjte.panel.apps): its code
-    is kept; ATJTE_BACKTESTER=1 switches it on."""
-    from .panel import apps
-    if apps.backtester_enabled():
-        return False
-    print(f"{cmd}: the Backtester is switched off for now (its code is kept); "
-          f"set {apps.ENABLE_ENV}=1 to switch it on", file=sys.stderr)
-    return True
-
-
-def _backtester_cmd(args) -> int:
-    """``atjte backtester [--web]``: the Backtester (:mod:`atjte.backtester`)."""
-    if _backtester_off(f"atjte {args.command}"):
-        return 2
-    import os
-    from . import workspace
-    try:
-        from .panel import workspaces
-        ws = workspaces.resolve(args.workspace)
-    except ImportError as e:
-        print(f"atjte backtester: {e} (pip install atjte[backtester])", file=sys.stderr)
-        return 2
-    except workspace.WorkspaceNotFound as e:
-        print(f"atjte backtester: {e}", file=sys.stderr)
-        return 2
-    workspaces.activate(ws)
-    if not args.web:
-        if args.open or args.port:
-            print("atjte backtester: --port / --open need --web", file=sys.stderr)
-            return 2
-        try:
-            from .backtester.app import main as app_main
-        except ImportError as e:
-            print(f"atjte backtester: {e} (pip install atjte[backtester])", file=sys.stderr)
-            return 2
-        app_main(ws)
-        return 0
-    try:
-        from .backtester import web
-    except ImportError as e:
-        print(f"atjte backtester: {e} (pip install atjte[backtester])", file=sys.stderr)
-        return 2
-    # the Strategy Panel's server: both apps on one port, the Backtester at /backtester
-    port = args.port or int(os.environ.get("ATJTE_PANEL_PORT") or web.DEFAULT_PORT)
-    server = web.make_server(ws, port)
-    if args.open:
-        import webbrowser
-        webbrowser.open(f"http://127.0.0.1:{port}{web.PATH}")
-    server.serve()
-    return 0
-
-
-def _simulator_cmd(args) -> int:
-    """``atjte simulator [--web]``: the Simulator (:mod:`atjte.simulator`)."""
-    import os
-    from . import workspace
-    try:
-        from .panel import workspaces
-        ws = workspaces.resolve(args.workspace)
-    except ImportError as e:
-        print(f"atjte simulator: {e} (pip install atjte[panel])", file=sys.stderr)
-        return 2
-    except workspace.WorkspaceNotFound as e:
-        print(f"atjte simulator: {e}", file=sys.stderr)
-        return 2
-    workspaces.activate(ws)
-    if not args.web:
-        if args.open or args.port:
-            print("atjte simulator: --port / --open need --web", file=sys.stderr)
-            return 2
-        from .simulator.app import main as app_main
-        app_main(ws)
-        return 0
-    try:
-        from .panel import apps, web
-    except ImportError as e:
-        print(f"atjte simulator: {e} (pip install atjte[panel])", file=sys.stderr)
-        return 2
-    # the Strategy Panel's server: every app on one port, the Simulator at /simulator
-    port = args.port or int(os.environ.get("ATJTE_PANEL_PORT") or web.DEFAULT_PORT)
-    server = web.make_server(ws, port)
-    if args.open:
-        import webbrowser
-        webbrowser.open(f"http://127.0.0.1:{port}{apps.APPS['simulator'][1]}")
-    server.serve()
-    return 0
-
-
-def _pairs(items, what: str) -> dict:
-    import ast
-    out = {}
-    for item in items:
-        name, sep, value = item.partition("=")
-        if not sep or not name.strip():
-            raise ValueError(f"{what} {item!r}: NAME=VALUE")
-        try:
-            out[name.strip()] = ast.literal_eval(value.strip())
-        except (ValueError, SyntaxError):
-            out[name.strip()] = value.strip()
-    return out
-
-
-def _backtest_cmd(args) -> int:
-    """``atjte backtest TEMPLATE --bars ID``: one run, its figures as JSON."""
-    if _backtester_off(f"atjte {args.command}"):
-        return 2
-    from . import workspace
-    from .backtester import bars, harness, library
-    try:
-        ws = workspace.current()
-    except workspace.WorkspaceNotFound:
-        ws = None
-    if args.list or not args.template:
-        for t in library.templates(ws):
-            print(json.dumps(t.summary()))
-        for s in bars.bar_sets(ws) if ws else []:
-            print(json.dumps(s.summary()))
-        return 0
-    t = library.find(ws, args.template)
-    if t is None or not t.runnable:
-        print(f"atjte backtest: {args.template}: "
-              f"{t.why_not if t else 'no such template (--list)'}", file=sys.stderr)
-        return 2
-    s = bars.find(ws, args.bars or "") if ws and args.bars else None
-    if s is None:
-        print("atjte backtest: --bars ID (--list shows them)", file=sys.stderr)
-        return 2
-    try:
-        inputs = _pairs(args.set, "--set")
-        sim = _pairs(args.sim, "--sim")
-        sweep = {k: list(v) if isinstance(v, tuple) else [v]
-                 for k, v in _pairs(args.sweep, "--sweep").items()}
-    except ValueError as e:
-        print(f"atjte backtest: {e}", file=sys.stderr)
-        return 2
-    res = harness.run({"template_dir": str(t.path), "inputs": inputs, "bars_file": str(s.path),
-                       "exchange": s.exchange, "symbol": s.symbol, "timeframe": s.timeframe,
-                       "sim": sim, "sweep": sweep})
-    if not res.get("ok"):
-        print(f"atjte backtest: {res.get('error')}", file=sys.stderr)
-        return 1
-    print(json.dumps({"template": t.name, "bars": s.id, "inputs": res["inputs"],
-                      "metrics": res["metrics"], "sweep": res["sweep"],
-                      "notes": res["notes"]}, indent=2, default=str))
     return 0
 
 
@@ -634,12 +435,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _remote_gateway(args)
     if args.command == "panel":
         return _panel_cmd(args)
-    if args.command == "simulator":
-        return _simulator_cmd(args)
-    if args.command == "backtester":
-        return _backtester_cmd(args)
-    if args.command == "backtest":
-        return _backtest_cmd(args)
     if args.command == "fixcheck":
         from .fix import check as fix_check
         out = fix_check.run(args.strategy_dir, market_data=args.md,

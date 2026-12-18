@@ -1,5 +1,5 @@
 """The Gateways tab's controls — start, stop, delete and set up a gateway —
-with no UI (the form is :mod:`atjte.panel.gateway_form`).
+with no UI (the form is :func:`atjte.panel.webactions.gateway_form`).
 
 - **Start**: ``python -m atjte.gateways.fix <folder>`` (the
   ``atjte-gateway`` entry point, which picks the daemon from the folder's

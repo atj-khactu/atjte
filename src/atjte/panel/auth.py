@@ -502,7 +502,7 @@ class Gate:
         (the API, a websocket) is refused."""
         if request.method == "GET" and request.headers.get("Upgrade", "").lower() \
                 != "websocket" and not request.path.startswith(("/api/", "/ws")):
-            nxt = request.path if request.path in ("/", "/web", "/m", "/simulator", "/backtester") else "/"
+            nxt = request.path if request.path in PAGES else "/"
             raise web.HTTPFound(f"{self.base_url(request)}{page}?" + urlencode({"next": nxt}))
         raise web.HTTPUnauthorized(text="sign in first")
 
@@ -805,6 +805,10 @@ def _wait_text(s: float) -> str:
     return f"{s} s" if s < 90 else f"{(s + 59) // 60} min"
 
 
+#: the panel's pages (one page, at three addresses): where a sign-in may return to
+PAGES = ("/", "/web", "/m")
+
+
 def _recovery_code() -> str:
     alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
     raw = "".join(secrets.choice(alphabet) for _ in range(10))
@@ -813,7 +817,7 @@ def _recovery_code() -> str:
 
 def _safe_next(nxt) -> str:
     """Only the panel's own pages: never a redirect elsewhere."""
-    return nxt if nxt in ("/", "/simulator", "/backtester") else "/"
+    return nxt if nxt in PAGES else "/"
 
 
 def _page(title: str, body: str) -> web.Response:

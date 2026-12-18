@@ -136,8 +136,8 @@ class TemplateTests(PanelBase):
                                      "path": str(self.pkg), "trust": True, "digest": "x"})
 
     def test_import_needs_trust_and_the_hash_shown(self):
-        from atjte.panel import import_screen
-        root = import_screen.packages_root(self.ws)
+        from atjte.panel import packages
+        root = packages.packages_root(self.ws)
         root.mkdir(parents=True, exist_ok=True)
         import shutil
         shutil.copytree(self.pkg, root / "mid_maker")
@@ -244,12 +244,12 @@ class PackageImportTests(PanelBase):
         return webactions.run(self.ws, {"what": "template", "action": "import_package", **body})
 
     def test_a_package_from_a_path_on_the_server(self):
-        from atjte.panel import import_screen
+        from atjte.panel import packages
         for bad in ("", str(self.tmp / "nowhere")):
             with self.assertRaises(ActionError):
                 self.run_(path=bad)
         self.run_(path=str(self.pkg))
-        dest = import_screen.packages_root(self.ws) / "mid_maker"
+        dest = packages.packages_root(self.ws) / "mid_maker"
         self.assertTrue((dest / "strategy.json").is_file())
         page = webapp.strategies_page(self.ws)
         self.assertTrue(any(t["path"].endswith("mid_maker") for t in page["templates"]))

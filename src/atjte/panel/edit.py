@@ -1,5 +1,5 @@
 """Editing a strategy's settings from the Strategy Panel — the logic, with
-no UI (the form is :mod:`atjte.panel.settings_form`).
+no UI (the form is the web panel's, :func:`atjte.panel.webactions.strategy_form`).
 
 A setting is one row of :func:`atjte.panel.data.settings_sections`. What
 may be edited, and how a typed value is read and checked:
@@ -52,6 +52,19 @@ def why_not_editable(st: data.Setting) -> Optional[str]:
         return "the strategy's type is fixed: import another strategy instead"
     if st.kind == "secret":
         return "a secret is never shown or edited here: edit the file itself"
+    return None
+
+
+def choices(st: data.Setting) -> Optional[list[tuple[str, Any]]]:
+    """The choices (a drop-down), or None for a text box."""
+    spec = st.spec
+    if spec is None:
+        return [("True", True), ("False", False)] if st.kind == "live" else None
+    if spec.type == "boolean":
+        return [("True", True), ("False", False)] + ([("None", None)] if spec.optional else [])
+    if spec.type == "choice":
+        opts = [(c if isinstance(c, str) else repr(c), c) for c in spec.choices]
+        return opts + ([("None", None)] if spec.optional else [])
     return None
 
 

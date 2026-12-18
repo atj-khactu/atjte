@@ -1210,8 +1210,8 @@ class SingleExchangeEngine:
             self.log_once("memory_io", f"cannot write {MEMORY_FILE.name}: {e}")
 
     def now(self) -> float:
-        """The time (epoch seconds). Use it in place of ``time.time()``: the
-        backtester (:mod:`atjte.backtester`) replays it bar by bar."""
+        """The time (epoch seconds). Use it in place of ``time.time()``: a
+        replay can then set the clock bar by bar."""
         return time.time()
 
     def ticker(self):

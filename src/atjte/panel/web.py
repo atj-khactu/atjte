@@ -1,10 +1,11 @@
-"""The Strategy Panel in the browser (``atjte panel --web``): the Textual app
-itself, served by ``textual-serve`` — one app process per browser tab, its
-screen streamed over a websocket and drawn in the page.
+"""The Strategy Panel's server (``atjte panel``): the web panel's page at
+``/`` (``/web`` and ``/m`` are the same page), what it reads
+(``/api/...``, :mod:`atjte.panel.webapp`) and what it changes
+(``POST /api/action``, :mod:`atjte.panel.webactions`).
 
-It listens on LOOPBACK only, and the websocket carries the whole screen
-(balances, positions, PnL) with no login of its own, so who may reach it is
-decided per port:
+It listens on LOOPBACK only, and the page shows everything (balances,
+positions, PnL) with no login of its own, so who may reach it is decided
+per port:
 
 - **The local port** (``--port``, 8069): a loopback ``Host`` (127.0.0.1 /
   localhost / [::1], any port — an SSH tunnel's from any local port works:
@@ -57,18 +58,17 @@ from typing import Iterable, Optional
 
 try:
     import aiohttp_jinja2
+    import jinja2
     from aiohttp import web
-    from textual_serve.app_service import AppService
-    from textual_serve.server import Server
-    from textual_serve.server import to_int as _to_int
+    from aiohttp.web_runner import GracefulExit
     from yarl import URL
 except ImportError as e:                                     # pragma: no cover
-    raise ImportError("the Strategy Panel's browser version needs textual-serve: "
+    raise ImportError("the Strategy Panel needs aiohttp and aiohttp-jinja2: "
                       "pip install atjte[panel]") from e
 
 from .. import workspace as _workspace
-from . import apps, auth, bars, brand, data, prefs, workspaces
-from .app import APP_NAME, URL_ENV
+from . import auth, bars, brand, data, prefs, workspaces
+from .brand import APP_NAME
 
 HERE = Path(__file__).resolve().parent
 TEMPLATES = HERE / "web_templates"
@@ -109,14 +109,25 @@ def tailscale_name() -> str:
     return name
 
 
-class PanelServer(Server):
-    """textual-serve's server, held to its own origins (see the module)."""
+def say(text: str) -> None:
+    """A line on the server's console (a console that cannot print a
+    character, cp1252, never stops the server)."""
+    try:
+        print(text, flush=True)
+    except (UnicodeError, OSError):
+        pass
 
-    def __init__(self, *args, ws, ts_name: Optional[str] = None,
-                 ts_port: Optional[int] = None, allow_users: Iterable[str] = (),
-                 auth_cfg: Optional[auth.Config] = None, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+
+class PanelServer:
+    """The panel's aiohttp server, held to its own origins (see the module)."""
+
+    def __init__(self, *, ws, host: str = HOST, port: int = DEFAULT_PORT,
+                 ts_name: Optional[str] = None, ts_port: Optional[int] = None,
+                 allow_users: Iterable[str] = (),
+                 auth_cfg: Optional[auth.Config] = None) -> None:
         self.ws = ws
+        self.host = host
+        self.port = port
         #: the sign-in / 2FA / IP allowlist (none: the panel as before)
         self.auth_cfg = auth_cfg if auth_cfg is not None and auth_cfg.any else None
         self.gate: Optional[auth.Gate] = None
@@ -129,10 +140,11 @@ class PanelServer(Server):
         #: the web panel's snapshots (atjte.panel.webapp), made at first use
         self._webapp = None
         self._websys = None
-        #: the web panel's start / stop token: in its page, asked of every
-        #: POST /api/action (another site's page can neither read the page
-        #: nor send the header). New at every start of the server.
+        #: the page's token: in the page, asked of every POST /api/action
+        #: (another site's page can neither read the page nor send the
+        #: header). New at every start of the server.
         self._action_token = secrets.token_urlsafe(32)
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     # ── who may in ───────────────────────────────────────────────────────────
     @staticmethod
@@ -178,93 +190,11 @@ class PanelServer(Server):
                 return False
         return True
 
-    # ── the routes ───────────────────────────────────────────────────────────
-    @aiohttp_jinja2.template("app_index.html")
-    async def handle_index(self, request: web.Request):
-        return await self._index_context(request, "panel")
-
-    @aiohttp_jinja2.template("app_index.html")
-    async def handle_backtester_index(self, request: web.Request):
-        """The Backtester's page (:mod:`atjte.panel.apps`): the same page,
-        its own title and websocket."""
-        return await self._index_context(request, "backtester")
-
-    @aiohttp_jinja2.template("app_index.html")
-    async def handle_simulator_index(self, request: web.Request):
-        """The Simulator's page: the same page, its own title and websocket."""
-        return await self._index_context(request, "simulator")
-
-    async def _index_context(self, request: web.Request, key: str) -> dict:
-        if not self._own(request):
-            raise web.HTTPForbidden(text=REFUSED)
-        # textual-serve's page context, with ONE font size: the Settings
-        # screen's, read at every load (its ?fontsize= query is ignored)
-        context = await Server.handle_index.__wrapped__(self, request)
-        context["font_size"] = prefs.font_size(workspaces.current() or self.ws)
-        context["favicon"] = brand.FAVICON_DATA_URI          # the ATJ mark, inline
-        # the chart script's version in its URL: a reload after an update
-        # never runs a cached copy (its mtime changes with every edit)
-        try:
-            context["chart_v"] = int(max((PANEL_STATIC / f).stat().st_mtime
-                                         for f in ("panel_chart.js", "panel_chart.css", "panel_feed.js",
-                                                   "panel_book.js")))
-        except OSError:
-            context["chart_v"] = 0
-        if self._via_tailscale(request):
-            ws_url, http = f"wss://{self.ts_name}", self._ts_origin()
-        else:
-            ws_url, http = f"ws://{request.host}", f"http://{request.host}"
-        context["app_websocket_url"] = f"{ws_url}/ws" + ("" if key == "panel" else f"/{key}")
-        context["config"]["static"]["url"] = f"{http}/static/"
-        context["application"]["name"] = apps.APPS[key][0]
-        return context
-
-    async def handle_websocket(self, request: web.Request):
-        if not self._own(request):
-            raise web.HTTPForbidden(text=REFUSED)
-        return await super().handle_websocket(request)
-
-    async def handle_backtester_websocket(self, request: web.Request):
-        return await self._app_session(request, "backtester")
-
-    async def handle_simulator_websocket(self, request: web.Request):
-        return await self._app_session(request, "simulator")
-
-    async def _app_session(self, request: web.Request, key: str):
-        """textual-serve's websocket session (its ``handle_websocket``),
-        running app *key*'s module (:mod:`atjte.panel.apps`) instead of the
-        server's command."""
-        if not self._own(request):
-            raise web.HTTPForbidden(text=REFUSED)
-        command = f'"{sys.executable}" -m {apps.APPS[key][2]}'
-        websocket = web.WebSocketResponse(heartbeat=15)
-        width = _to_int(request.query.get("width", "80"), 80)
-        height = _to_int(request.query.get("height", "24"), 24)
-        app_service = None
-        try:
-            await websocket.prepare(request)
-            app_service = AppService(command, write_bytes=websocket.send_bytes,
-                                     write_str=websocket.send_str, close=websocket.close,
-                                     download_manager=self.download_manager, debug=self.debug)
-            await app_service.start(width, height)
-            try:
-                await self._process_messages(websocket, app_service)
-            finally:
-                await app_service.stop()
-        except asyncio.CancelledError:
-            await websocket.close()
-        except Exception as error:                          # noqa: BLE001 (as textual-serve)
-            self.console.print(f"{key} session: {error!r}")
-        finally:
-            if app_service is not None:
-                await app_service.stop()
-        return websocket
-
-    # ── the web panel (read-only, so far) ────────────────────────────────────
+    # ── the page ─────────────────────────────────────────────────────────────
     @aiohttp_jinja2.template("web.html")
     async def handle_web_index(self, request: web.Request):
-        """The panel as a web page (:mod:`atjte.panel.webapp`): on a phone and
-        on a desktop; figures only, no controls yet. ``/m`` is the same page."""
+        """The panel's page (:mod:`atjte.panel.webapp`), on a desktop and on a
+        phone: ``/``, and ``/web`` and ``/m`` for the links made before."""
         if not self._own(request):
             raise web.HTTPForbidden(text=REFUSED)
         try:
@@ -275,7 +205,7 @@ class PanelServer(Server):
             v = 0
         return {"favicon": brand.FAVICON_DATA_URI, "v": v, "title": APP_NAME,
                 "token": self._action_token,
-                # the Settings tab's font size, the Textual page's too (prefs)
+                # the Settings tab's font size (prefs)
                 "font_size": prefs.font_size(workspaces.current() or self.ws)}
 
     def _web_workspace(self, request: web.Request):
@@ -439,11 +369,7 @@ class PanelServer(Server):
         await loop.run_in_executor(None, webapp.audit, ws, entry)
         what = " ".join(str(entry.get(k)) for k in ("action", "what", "id") if entry.get(k))
         mode = f" ({entry['mode']})" if entry.get("mode") else ""
-        try:                                     # a console that cannot print "▸" (cp1252)
-            self.console.print(f"web panel: {who}: {what}{mode}: "
-                               f"{'ok' if ok else 'refused'}: {msg}")
-        except (UnicodeError, OSError):
-            pass                                 # the audit has it; the answer stands
+        say(f"web panel: {who}: {what}{mode}: {'ok' if ok else 'refused'}: {msg}")
         return web.json_response({"ok": ok, "message": msg} if ok else {"error": msg},
                                  status=status, headers={"Cache-Control": "no-store"})
 
@@ -592,7 +518,7 @@ class PanelServer(Server):
         sock = web.WebSocketResponse(protocols=("binary",), max_msg_size=0, heartbeat=30)
         await sock.prepare(request)
         who = (request.headers.get(TS_USER_HEADER) or "").strip() or "this machine"
-        self.console.print(f"IB Gateway screen opened by {who}")
+        say(f"IB Gateway screen opened by {who}")
 
         async def up() -> None:
             async for msg in sock:
@@ -619,7 +545,7 @@ class PanelServer(Server):
                 t.cancel()
             writer.close()
             await sock.close()
-            self.console.print(f"IB Gateway screen closed ({who})")
+            say(f"IB Gateway screen closed ({who})")
         return sock
 
     async def handle_ibgw_novnc(self, request: web.Request):
@@ -641,11 +567,6 @@ class PanelServer(Server):
             headers["Content-Type"] = "text/javascript"
         return web.FileResponse(f, headers=headers)
 
-    async def handle_download(self, request: web.Request):
-        if not self._own(request):
-            raise web.HTTPForbidden(text=REFUSED)
-        return await super().handle_download(request)
-
     # ── serving: one loopback socket per port ────────────────────────────────
     def _sockets(self) -> list[socket.socket]:
         socks = []
@@ -666,13 +587,14 @@ class PanelServer(Server):
         return socks
 
     async def _make_app(self) -> web.Application:
-        app = await super()._make_app()
+        app = web.Application()
+        aiohttp_jinja2.setup(app, loader=jinja2.FileSystemLoader(TEMPLATES))
+        # the page: / (and /web, /m: its addresses before it was the only one)
+        for path in ("/", "/web", "/m"):
+            app.router.add_get(path, self.handle_web_index)
         app.router.add_get("/api/chart", self.handle_chart)
         app.router.add_get("/api/feed", self.handle_feed)
         app.router.add_get("/api/book", self.handle_book)
-        # the web panel: read-only figures (atjte.panel.webapp); /m on a phone
-        app.router.add_get("/web", self.handle_web_index)
-        app.router.add_get("/m", self.handle_web_index)
         app.router.add_get("/api/overview", self.handle_overview)
         app.router.add_get("/api/strategy", self.handle_strategy)
         app.router.add_get("/api/gateways", self.handle_gateways)
@@ -689,56 +611,51 @@ class PanelServer(Server):
         # package; both behind the same sign-in as everything else
         app.router.add_get("/ibgw/vnc", self.handle_ibgw_vnc)
         app.router.add_get("/ibgw-novnc/{path:.*}", self.handle_ibgw_novnc)
-        if apps.enabled("simulator"):             # off for now: atjte.panel.apps
-            app.router.add_get(apps.APPS["simulator"][1], self.handle_simulator_index)
-            app.router.add_get("/ws/simulator", self.handle_simulator_websocket)
-        if apps.enabled("backtester"):            # off for now: atjte.panel.apps
-            app.router.add_get(apps.APPS["backtester"][1], self.handle_backtester_index)
-            app.router.add_get("/ws/backtester", self.handle_backtester_websocket)
         app.router.add_static("/panel-static", PANEL_STATIC)
         if self.auth_cfg is not None:
             self.gate = auth.Gate(self.auth_cfg, auth.Store(self.ws.root),
                                   base_url=self._base_url, via_proxy=self._via_tailscale,
-                                  own=self._own, log=self.console.print)
+                                  own=self._own, log=say)
             app.middlewares.insert(0, self.gate.middleware)      # before any route
             self.gate.routes(app)
+        app.on_startup.append(self.on_startup)
         return app
 
     async def on_startup(self, app: web.Application) -> None:
         self._loop = asyncio.get_running_loop()
-        self.console.print(f"{APP_NAME} on http://{HOST}:{self.port}  (this machine, "
-                           "or an SSH tunnel to it)")
-        self.console.print(f"workspace: {self.ws.root}")
+        say(f"{APP_NAME} on http://{HOST}:{self.port}  (this machine, or an SSH tunnel to it)")
+        say(f"workspace: {self.ws.root}")
         if self.ts_port is not None:
-            self.console.print(f"Tailscale: https://{self.ts_name}  <- run once on this machine: "
+            say(f"Tailscale: https://{self.ts_name}  <- run once on this machine: "
                                f"tailscale serve --bg {self.ts_port}")
             if self.allow_users:
-                self.console.print("  only for: " + ", ".join(sorted(self.allow_users)))
+                say("  only for: " + ", ".join(sorted(self.allow_users)))
             else:
-                self.console.print("  [yellow]open to EVERY device on the tailnet: "
-                                   "--allow-user LOGIN limits it[/yellow]")
+                say("  open to EVERY device on the tailnet: --allow-user LOGIN limits it")
         cfg = self.auth_cfg
         if cfg is not None and cfg.google:
-            self.console.print("sign-in: Google, for " + ", ".join(sorted(cfg.emails))
+            say("sign-in: Google, for " + ", ".join(sorted(cfg.emails))
                                + (" + authenticator code" if cfg.totp else "")
                                + f"; a session lasts {cfg.session_h:g} h")
             for base in ([self._ts_origin()] if self.ts_port is not None else []) + \
                     [f"http://{HOST}:{self.port}"]:
-                self.console.print(f"  redirect URI (the Google client's): {base}/auth/callback")
+                say(f"  redirect URI (the Google client's): {base}/auth/callback")
         if cfg is not None and cfg.pin:
-            self.console.print(f"sign-in: PIN ({auth.PIN_ENV}) first; a session lasts "
+            say(f"sign-in: PIN ({auth.PIN_ENV}) first; a session lasts "
                                f"{cfg.session_h:g} h; {auth.MAX_FAILURES} wrong PINs in a row "
                                f"lock it until {auth.PIN_UNLOCK_ENV} changes (and a restart)")
         if cfg is not None and cfg.networks:
-            self.console.print("only from: " + ", ".join(str(n) for n in cfg.networks)
+            say("only from: " + ", ".join(str(n) for n in cfg.networks)
                                + " (and this machine)")
-        self.console.print("Ctrl+C stops it")
+        say("Ctrl+C stops it")
 
-    def serve(self, debug: bool = False) -> None:
-        """textual-serve's ``serve``, on our sockets (it takes one host and
-        port; the Tailscale port is a second socket of the same app)."""
-        self.debug = debug
-        self.initialize_logging()
+    @staticmethod
+    def request_exit() -> None:
+        raise GracefulExit()
+
+    def serve(self) -> None:
+        """Serve until Ctrl+C, on our sockets (the local port, and the
+        Tailscale port as a second socket of the same app)."""
         socks = self._sockets()
         try:
             loop = asyncio.get_event_loop()
@@ -757,18 +674,11 @@ def make_server(ws, port: int = DEFAULT_PORT, *, ts_name: Optional[str] = None,
                 ts_port: Optional[int] = None,
                 allow_users: Iterable[str] = (),
                 auth_cfg: Optional[auth.Config] = None) -> PanelServer:
-    # each tab's app process inherits this environment: the same workspace
-    # whatever its working folder, colour on (NO_COLOR would draw it grey),
-    # and the relative URL a session reloads its page at
-    os.environ.pop("NO_COLOR", None)
     os.environ.setdefault("PYTHONUTF8", "1")
-    # NOT pinned to one workspace: a session opens the current one of the
+    # NOT pinned to one workspace: the page opens the current one of the
     # Settings tab's list (a switch there reloads the page into the new one)
     os.environ.pop("ATJTE_HOME", None)
     workspaces.remember(ws)
-    os.environ[URL_ENV] = "/"
-    command = f'"{sys.executable}" -m atjte.panel.app'
-    return PanelServer(command, host=HOST, port=port, title=APP_NAME,
-                       templates_path=TEMPLATES, ws=ws, ts_name=ts_name,
+    return PanelServer(ws=ws, host=HOST, port=port, ts_name=ts_name,
                        ts_port=(ts_port or port + 1) if ts_name else None,
                        allow_users=allow_users, auth_cfg=auth_cfg)

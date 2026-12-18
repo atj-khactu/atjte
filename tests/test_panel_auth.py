@@ -6,18 +6,18 @@ import base64
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_backtester import Workspace                       # noqa: E402
 
 from aiohttp import web                                     # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer       # noqa: E402
 
+from atjte import workspace                                 # noqa: E402
 from atjte.panel import auth                                # noqa: E402
 
 ME = "me@example.com"
@@ -407,6 +407,27 @@ class PinFlow(Flow):
             await self.sign_in_with_google(c)
             self.assertEqual((await c.get("/")).status, 200)
         self.run_client(g, script)
+
+
+class Workspace(unittest.TestCase):
+    """A temporary workspace, and a workspace list of its own."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="atjte_auth_"))
+        self.ws = workspace.ensure(self.tmp / "ws")
+        self._env = {k: os.environ.get(k) for k in ("ATJTE_WORKSPACES_FILE", "ATJTE_HOME",
+                                                    "ATJTE_WORKSPACES_ROOT")}
+        os.environ["ATJTE_WORKSPACES_FILE"] = str(self.tmp / "workspaces.json")
+        os.environ["ATJTE_WORKSPACES_ROOT"] = str(self.tmp / "ws_root")
+
+    def tearDown(self) -> None:
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        workspace.set_current(None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
 
 class ServerTest(Workspace):

@@ -1,15 +1,13 @@
-"""The Strategy Panel as a web page (``/web``, and ``/m`` on a phone): the
-panel in the browser without the terminal (textual-serve streams the whole
-Textual screen, so every scroll and keypress makes a round trip to a Python
-process of its own).
+"""The Strategy Panel's page (``/``; ``/web`` and ``/m`` are the same page),
+on a desktop and on a phone.
 
 This module is what the page READS. :func:`Snapshots.snapshot` is the
 Overview (``/api/overview``): the strategies by gateway, their state and
 PnL, the accounts, their balances and margin, and the Reporting tab's days.
 :func:`strategy_detail` is one strategy (``/api/strategy``): its state, its
 settings, with secrets masked, and its log. The Gateways, Strategies,
-System and Settings tabs have theirs below. All read through the Textual
-panel's own readers (:mod:`.data` and the rest) and pick FIELDS, never a raw
+System and Settings tabs have theirs below. All read through the
+panel's readers (:mod:`.data` and the rest) and pick FIELDS, never a raw
 heartbeat or settings file, and the readers write nothing. Month and year to
 date replay every fill (:func:`data.period_pnl`), and the 30-day daily PnL
 reads every report, so both are kept for :data:`SLOW_REFRESH_S`.
@@ -25,7 +23,7 @@ import time
 from typing import Optional
 
 from .. import clock as _clock
-from . import data
+from . import brand, data
 
 #: month / year to date and the daily PnL are read again after this (seconds)
 SLOW_REFRESH_S = 60.0
@@ -107,7 +105,7 @@ class Snapshots:
                                  (slow.get("daily_by_ccy") or {}).items()},
                 "by_strategy": slow.get("by_strategy") or {},
                 "slow_age_s": now - slow["t"],
-                # the top bar's clock, in the workspace's timezone (the Textual panel's)
+                # the top bar's clock, in the workspace's timezone
                 "tz_offset_s": _tz_offset(tz), "tz_label": _clock.label(tz),
                 "took_s": time.monotonic() - t0}
 
@@ -237,9 +235,8 @@ NAV_DAYS = 60
 
 
 def account_page(ws, key: str) -> Optional[dict]:
-    """One account on Main's right pane, as the Textual panel's account view
-    (``app.account_view``): its figures, positions, open orders and the
-    daily NAV the panel recorded. None when no running gateway publishes it
+    """One account on Main's right pane: its figures, positions, open orders
+    and the daily NAV the panel recorded. None when no running gateway publishes it
     (the key is looked up, never used as a path)."""
     strats = data.strategies(ws)
     status = {k: data.status(s) for k, s in strats.items()}
@@ -430,7 +427,7 @@ def gateways_page(ws, gid: str = "") -> dict:
 
 
 # ── start and stop (POST /api/action) ────────────────────────────────────────
-# The Textual panel's own paths: a bot is started as its Start button does
+# A bot is started as the Start button does
 # (procs.spawn of ``atjte bot <folder>``, detached, so it outlives the panel),
 # a gateway through gateway_ctl.start; a stop is always the process's own
 # clean way out (its stop.signal: a bot cancels its orders, a gateway every
@@ -448,8 +445,8 @@ class ActionError(RuntimeError):
 
 
 def strategy_state(s: data.Strategy, st: dict) -> str:
-    """running | stopping | starting | stopped, as the Textual panel's
-    bot_state, without its write (a start it did not make is not "starting")."""
+    """running | stopping | starting | stopped (:mod:`.procs`), without a
+    write (a start it did not make is not "starting")."""
     from . import procs
     if st.get("running"):
         return "stopping" if procs.stopping(s.dir) else "running"
@@ -490,7 +487,7 @@ def strategy_action(ws, key: str, action: str, mode: str = "") -> str:
 
 def gateway_action(ws, gid: str, action: str) -> str:
     """Start or stop gateway *gid* (:func:`gateway_id`) through gateway_ctl,
-    as the Textual panel's Gateways page does (a remote one: refused there)."""
+    (a remote one: refused)."""
     from . import gateway_ctl
     if action not in ACTIONS:
         raise ActionError(f"unknown action {action!r}")
@@ -602,17 +599,17 @@ def strategies_page(ws, path: str = "", template: str = "", name: str = "") -> d
     strategy's settings."""
     from .. import custom_types as ct
     from .. import presets
-    from . import import_screen, importer, prefs
-    entries = import_screen.entries(ws, import_screen.packages_root(ws))
+    from . import importer, packages, prefs
+    entries = packages.entries(ws)
     favs = set(prefs.favorites(ws))
     rows = [{"path": str(e.path), "label": e.label, "name": e.package.name if e.package else "",
              "single": e.package is not None and e.package.base == importer.SINGLE,
              "state": e.state, "users": e.users, "broken": e.broken,
-             "fav": import_screen.is_fav(e, favs)}
-            for e in import_screen.favorites_first(entries, favs)]
+             "fav": packages.is_fav(e, favs)}
+            for e in packages.favorites_first(entries, favs)]
     saved = [{"template": p.template, "name": p.name, "market": p.market_text,
               "created": p.created} for p in presets.list_presets(ws)]
-    out = {"root": str(import_screen.packages_root(ws)), "templates": rows, "presets": saved,
+    out = {"root": str(packages.packages_root(ws)), "templates": rows, "presets": saved,
            "detail": None}
     if path:
         e = next((e for e in entries if str(e.path) == path), None)
@@ -668,8 +665,8 @@ def strategies_page(ws, path: str = "", template: str = "", name: str = "") -> d
     return out
 
 
-#: the About tab (as the Textual panel's app.APP_NAME, CREDIT and ATJTE_URL)
-APP_NAME, CREDIT, ATJTE_URL = "Strategy Panel", "ATJ Research", "https://github.com/atj-khactu/atjte"
+#: the About tab
+APP_NAME, CREDIT, ATJTE_URL = brand.APP_NAME, "ATJ Research", "https://github.com/atj-khactu/atjte"
 
 
 def about() -> dict:

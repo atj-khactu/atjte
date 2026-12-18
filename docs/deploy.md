@@ -28,7 +28,7 @@ from that `ssh_config`, for example `atj-london`.
 
 | systemd unit | what |
 |---|---|
-| `atjte-panel.service` | the Strategy Panel, `atjte panel --web --port 8069` |
+| `atjte-panel.service` | the Strategy Panel, `atjte panel --port 8069` |
 | `atjte-resume.service` | after a reboot, starts the gateways and the bots that were running before it |
 | `atjte-snapshot.timer` | every 15 s, records which gateways and bots are running (`workspace/resume.json`) |
 
@@ -119,7 +119,7 @@ tailnet can reach, and the panel admits only the Tailscale logins you allow.
 4. **Start the panel for the tailnet.** In `/etc/systemd/system/atjte-panel.service`:
 
    ```
-   ExecStart=/opt/atjte/venv/bin/atjte panel --web --port 8069 --tailscale --allow-user you@example.com
+   ExecStart=/opt/atjte/venv/bin/atjte panel --port 8069 --tailscale --allow-user you@example.com
    ```
 
    | option | what |

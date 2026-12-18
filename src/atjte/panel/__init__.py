@@ -1,13 +1,12 @@
-"""The Strategy Panel: a terminal / browser view of the workspace's
+"""The Strategy Panel: a browser view of the workspace's
 SINGLE-EXCHANGE strategies (the ``single`` engine,
 :class:`atjte.engines.single.SingleExchangeEngine`), and the way to add one
 from a strategy package.
 
-    atjte panel                      # in the terminal
-    atjte panel --web [--open]       # in the browser, http://127.0.0.1:8069
-    atjte panel --web --tailscale --allow-user you@example.com
+    atjte panel [--open]             # http://127.0.0.1:8069
+    atjte panel --tailscale --allow-user you@example.com
 
-``pip install atjte[panel]`` (Textual; textual-serve for ``--web``).
+``pip install atjte[panel]`` (aiohttp and aiohttp-jinja2).
 
 It reads only what atjte itself writes in the workspace — each bot's
 ``bot_state.json`` heartbeat and ``report/`` (:mod:`atjte.reporting`),
@@ -22,6 +21,7 @@ any supervisor).
 - :mod:`.data` — the workspace as the screens show it (pure reads)
 - :mod:`.importer` — strategy packages: list, check, import
 - :mod:`.prefs` — the panel's own preferences (font size, packages folder)
-- :mod:`.app` — the Textual app
-- :mod:`.web` — the browser version (textual-serve, loopback only)
+- :mod:`.packages` — the workspace's strategy packages: listed, copied in
+- :mod:`.web` — the server (loopback only): the page and its API
+- :mod:`.webapp` / :mod:`.webactions` — what the page reads / changes
 """

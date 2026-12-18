@@ -37,32 +37,6 @@ class VwapTests(unittest.TestCase):
                          (0, None, None, None))
 
 
-class UsdNoteTests(unittest.TestCase):
-    def test_notes_by_setting_name(self):
-        from atjte.panel.settings_form import usd_note
-        px = 48_000.0
-        self.assertEqual(usd_note("HALF_SPREAD_BPS", "5", px, "BTC", 0.001),
-                         "≈ $24.00 per BTC · $0.024 per 0.001 BTC order")
-        self.assertEqual(usd_note("MAX_FAIR_GAP_BPS", 25, px, "BTC", 0.001), "≈ $120.00 per BTC")
-        self.assertEqual(usd_note("ORDER_SIZE_UNITS", "0.001", px, "BTC"), "≈ $48.00")
-        self.assertEqual(usd_note("MAX_POSITION_UNITS", 0.005, px, "BTC"), "≈ $240.00")
-        self.assertEqual(usd_note("SKEW_BPS_PER_UNIT", 2, px, "BTC"),
-                         "≈ $9.60 off the fair value per BTC held")
-        self.assertEqual(usd_note("ORDER_SIZE_UNITS", "abc", px, "BTC"), "≈ —")
-        self.assertIsNone(usd_note("MAX_DAILY_LOSS_USD", 25, px, "BTC"))
-        self.assertIsNone(usd_note("HALF_SPREAD_BPS", 5, None, "BTC"))
-
-    def test_rough_price_order(self):
-        d = Path(tempfile.mkdtemp())
-        s = NS(dir=d, exchange="kraken", symbol="BTC/USDC")
-        ws = NS(data_dir=d)
-        self.assertEqual(bars.rough_price(ws, s, lambda: 48_000.0), (48_000.0, "ATJ Feed"))
-        self.assertIsNone(bars.rough_price(ws, s, lambda: None))
-        import json, os
-        (d / "bot_state.json").write_text(json.dumps({"venue": {"bid": 99.0, "ask": 101.0}}))
-        self.assertEqual(bars.rough_price(ws, s, lambda: 48_000.0), (100.0, "kraken mid"))
-
-
 class EngineSectionTests(unittest.TestCase):
     def test_a_type_places_and_hides_engine_settings(self):
         from atjte.panel import data

@@ -69,9 +69,7 @@ class RouteTests(unittest.TestCase):
             ws = _workspace.from_root(Path(tmp), source="test")
             for d in (ws.strategies_dir, ws.gateways_dir):
                 d.mkdir(parents=True, exist_ok=True)
-            server = pweb.PanelServer('"python" -m atjte.panel.app', host="127.0.0.1", port=0,
-                                      title="Strategy Panel", templates_path=pweb.TEMPLATES,
-                                      ws=ws)
+            server = pweb.PanelServer(ws=ws, host="127.0.0.1", port=0)
             server._workspace_named = lambda raw: ws         # never the registry's
             current = pweb.workspaces.current
             pweb.workspaces.current = lambda: ws
@@ -81,12 +79,12 @@ class RouteTests(unittest.TestCase):
                 ts = TestServer(app, host="127.0.0.1")
                 async with TestClient(ts) as c:
                     server.port = ts.port                    # the "local port" is this one
-                    for path in ("/web", "/m"):
+                    for path in ("/", "/web", "/m"):
                         page = await c.get(path)
                         self.assertEqual(page.status, 200)
                         text = await page.text()
                         self.assertIn("panel_web.js", text)
-                        # the strategy chart, the same markup as the Textual page's
+                        # the strategy chart, from its own markup (_chart.html)
                         self.assertIn('id="ch-pos-table"', text)
                         self.assertIn("panel_chart.js", text)
                     r = await c.get("/api/overview")
@@ -205,7 +203,7 @@ class GatewayPageTests(unittest.TestCase):
 
 
 class ActionTests(unittest.TestCase):
-    """Start and stop: the Textual panel's own paths, refused when the state or
+    """Start and stop: the panel's own paths, refused when the state or
     the mode is not what the page showed. No process is ever started here."""
 
     def setUp(self):
@@ -282,22 +280,23 @@ class ActionTests(unittest.TestCase):
 
 
 class ChartMarkupTests(unittest.TestCase):
-    def test_both_pages_draw_the_chart_from_one_markup(self):
-        """The chart's markup and CSS are shared files: the Textual page and the
-        web panel include them, so the chart scripts find the same elements."""
+    def test_the_page_draws_the_chart_from_its_markup(self):
+        """The chart's markup is a file of its own (_chart.html), included by
+        the page, so the chart scripts find their elements."""
         tpl = ROOT / "src" / "atjte" / "panel" / "web_templates"
-        for page in ("app_index.html", "web.html"):
-            text = (tpl / page).read_text(encoding="utf-8")
-            self.assertIn('{% include "_chart.html" %}', text, page)
-            self.assertIn("panel_chart.css", text, page)
-            self.assertNotIn('<div id="ch"', text, page)
+        text = (tpl / "web.html").read_text(encoding="utf-8")
+        self.assertIn('{% include "_chart.html" %}', text)
+        self.assertIn("panel_chart.css", text)
+        self.assertNotIn('<div id="ch"', text)
         self.assertIn('<div id="ch" hidden>', (tpl / "_chart.html").read_text(encoding="utf-8"))
+        self.assertFalse((tpl / "app_index.html").exists())           # the Textual page is gone
 
-    def test_the_chart_script_has_an_embedded_mode(self):
+    def test_the_chart_is_the_pages_own(self):
         js = (ROOT / "src" / "atjte" / "panel" / "web_static" / "panel_chart.js").read_text(
             encoding="utf-8")
         self.assertIn("window.atjChart", js)
-        self.assertIn('const EMBED = !document.getElementById("terminal")', js)
+        for gone in ("terminal", "window.open"):                     # no Textual bridge
+            self.assertNotIn(gone, js)
 
 
 class StyleTests(unittest.TestCase):

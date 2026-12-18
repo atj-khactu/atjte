@@ -1,7 +1,5 @@
-/* The strategy chart (panel_chart.js, panel_feed.js, panel_book.js): on the Textual page
-   (app_index.html) an overlay over the Overview's right half, on the web panel (web.html)
-   inside the strategy's pane (panel_web.css sets it in the page's flow there). */
-/* the strategy chart, over the Overview's right half (panel_chart.js) */
+/* The strategy chart (panel_chart.js, panel_feed.js, panel_book.js), inside the strategy's
+   pane (panel_web.css sets it in the page's flow). */
 #ch {
   position: absolute; z-index: 5; display: flex; flex-direction: column;
   background: #1a1a1a; color: #b3b3b3; overflow: hidden;
@@ -65,7 +63,7 @@
 #ch-pos { flex: 0 1 auto; max-height: 40%; min-height: 0; overflow: auto;
           border-top: 1px solid #333333; margin-top: 4px; padding: 4px 6px 2px; }
 #ch.-view-pnl #ch-pos { display: none; }
-/* the overlay's scrollbars: the TUI's look (thin, green on dark) */
+/* the chart's scrollbars: thin, green on dark */
 #ch, #ch * { scrollbar-width: thin; scrollbar-color: #00a37c #262626; }
 #ch ::-webkit-scrollbar { width: 8px; height: 8px; background: #262626; }
 #ch ::-webkit-scrollbar-track { background: #262626; }

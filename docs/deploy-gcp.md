@@ -28,7 +28,7 @@ In the console: **Compute Engine → VM instances → Create instance**.
 |---|---|---|
 | Region / zone | near the venues you trade (`asia-northeast1`, Tokyo, for Binance, OKX and Bybit) | latency to the exchanges |
 | Machine type | **e2-medium** (2 shared vCPU, 4 GB) | the panel, each gateway and each bot are separate Python processes of about 80–150 MB each; 2 GB (e2-small) leaves no headroom, and running out of memory kills a process, possibly a live bot |
-| | e2-standard-2 (2 full vCPU, 8 GB) | many latency-sensitive bots, or backtests on the server |
+| | e2-standard-2 (2 full vCPU, 8 GB) | many latency-sensitive bots |
 | Boot disk | Ubuntu 24.04 LTS, balanced persistent disk, **30 GB** | the ledger, bar sets and logs grow; 10 GB fills up |
 | Firewall | leave **Allow HTTP / HTTPS traffic unticked** | the panel listens only on `127.0.0.1` and is reached over Tailscale |
 
@@ -105,7 +105,7 @@ takes effect, as [deploy.md](deploy.md#updating-the-code) assumes:
 ```
 sudo python3 -m venv /opt/atjte/venv
 sudo /opt/atjte/venv/bin/pip install --upgrade pip
-sudo /opt/atjte/venv/bin/pip install "/opt/atjte/app[panel,backtester,atjfeed,ctrader,ibkr,databento]"
+sudo /opt/atjte/venv/bin/pip install "/opt/atjte/app[panel,atjfeed,ctrader,ibkr,databento]"
 sudo /opt/atjte/venv/bin/pip install --no-deps -e /opt/atjte/app
 /opt/atjte/venv/bin/atjte version
 ```

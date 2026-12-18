@@ -1,15 +1,7 @@
-// The Strategy Panel's chart (atjte panel --web): a TradingView Lightweight
-// Chart laid OVER the Overview's right half, which the TUI leaves for it.
-//
-// EMBEDDED (a page with no terminal: the web panel, web.html): #ch sits in the
-// page's own flow, the page says what to show through window.atjChart
-// (show(key, ws, view) / hide()), and no click or focus goes to a terminal.
-//
-// The TUI (atjte.panel.app) says where that half is and which strategy is
-// highlighted through Textual's open_url — textual-serve hands it to this
-// page as window.open("atjte-panel:<json>"), caught here and never opened:
-//   {v: 1, show, key, view, x, y, w, h, cols, rows}   (cells of the terminal grid;
-//   view "chart": the price chart, "pnl": the PnL by day)
+// The Strategy Panel's chart (atjte panel, web.html): a TradingView
+// Lightweight Chart in the strategy's pane. #ch sits in the page's own flow;
+// the page says what to show through window.atjChart: show(key, ws, view)
+// (view "chart": the price chart, "pnl": the PnL by day) / hide().
 // The data is the panel server's /api/chart (same origin): the strategy's
 // candles (through its gateway, cached), its fills as arrows, its PnL by day.
 // The PnL tab: three charts, the daily PnL, the cumulative PnL and the NAV
@@ -17,7 +9,6 @@
 // gateway keeps one (else the realized PnL of the fills), in USD or EUR.
 (function () {
   "use strict";
-  const PREFIX = "atjte-panel:";
   const TIMEFRAMES = ["15m", "1h", "4h", "1d"];
   const DAYS = [7, 30, 90];
   const C = {
@@ -26,9 +17,7 @@
     up: "#4f8a7c", down: "#8a4f4f",
   };
 
-  //: no terminal on the page: the chart is the page's own (window.atjChart)
-  const EMBED = !document.getElementById("terminal");
-  let msg = null;                       // the TUI's last word
+  let msg = null;                       // the page's last word
   const cur = { tf: "1h", days: 30, ccy: "USD" };   // the chart's own choice
   let shownKey = null, shownTf = null, shownDays = null;
   let timer = null, seq = 0, loading = false;
@@ -37,18 +26,7 @@
   let byTime = new Map(), daily = new Map(), bars = new Map(), tz = "";
   let plines = [], plinesOn = null;      // the strategy's price lines, on that series
 
-  // ── the TUI's messages ────────────────────────────────────────────────────
-  const realOpen = window.open.bind(window);
-  window.open = function (url, target, features) {
-    if (typeof url === "string" && url.startsWith(PREFIX)) {
-      try { onMessage(JSON.parse(decodeURIComponent(url.slice(PREFIX.length)))); }
-      catch (e) { console.warn("atjte-panel message", e); }
-      return null;
-    }
-    return realOpen(url, target, features);
-  };
-
-  // the embedding page's word: the same message the TUI sends, without a place
+  // ── the page's word ──────────────────────────────────────────────────────
   window.atjChart = {
     show(key, ws, view) {
       onMessage({ v: 1, show: !!key, key: key || "", ws: ws || "", view: view === "pnl" ? "pnl" : "chart" });
@@ -90,32 +68,12 @@
   }
 
   function place() {
-    const box = el("ch");
-    if (EMBED) {                          // in the page's flow: shown or not, that is all
-      box.hidden = !(msg && msg.show);
-      if (box.hidden) return;
-      build();
-      box.classList.toggle("-view-chart", msg.view !== "pnl");
-      box.classList.toggle("-view-pnl", msg.view === "pnl");
-      return;
-    }
-    const screen = document.querySelector("#terminal .xterm-screen");
-    const closed = document.body.classList.contains("-closed");
-    if (!msg || !msg.show || !screen || closed || !msg.cols || !msg.rows) {
-      box.hidden = true;
-      return;
-    }
-    const r = screen.getBoundingClientRect();
-    const cw = r.width / msg.cols, chh = r.height / msg.rows;
-    box.style.left = (r.left + msg.x * cw) + "px";
-    box.style.top = (r.top + msg.y * chh) + "px";
-    box.style.width = Math.max(0, msg.w * cw) + "px";
-    box.style.height = Math.max(0, msg.h * chh) + "px";
-    box.hidden = false;
+    const box = el("ch");                 // in the page's flow: shown or not, that is all
+    box.hidden = !(msg && msg.show);
+    if (box.hidden) return;
     build();
-    const view = msg.view === "pnl" ? "pnl" : "chart";
-    box.classList.toggle("-view-chart", view === "chart");
-    box.classList.toggle("-view-pnl", view === "pnl");
+    box.classList.toggle("-view-chart", msg.view !== "pnl");
+    box.classList.toggle("-view-pnl", msg.view === "pnl");
   }
 
   // the plot just shown had no size while hidden: fit it to its data again
@@ -127,15 +85,6 @@
     }, 0);
   }
   window.addEventListener("resize", place);
-  new MutationObserver(place).observe(document.body, { attributes: true,
-                                                        attributeFilter: ["class"] });
-
-  // the chart takes the mouse; the keys go back to the TUI after each click
-  function refocus() {
-    if (EMBED) return;
-    const ta = document.querySelector("#terminal .xterm-helper-textarea");
-    if (ta) setTimeout(() => ta.focus(), 0);
-  }
 
   // ── the charts ────────────────────────────────────────────────────────────
   function formatter(zone, opts) {
@@ -229,29 +178,6 @@
     ccys.classList.add("-ccy");          // the PnL tab's only
     ["USD", "EUR"].forEach((c) => ccys.appendChild(tool(c, () => cur.ccy === c,
                                                         () => { cur.ccy = c; })));
-    // a form control (the fair value charts' window select, a checkbox) keeps
-    // the focus: taking it away on mouseup shut a select's list as it opened.
-    // Its change hands the keys back instead
-    const control = (e) => e.target instanceof Element &&
-      e.target.closest("select, option, input, textarea, label");
-    el("ch").addEventListener("mouseup", (e) => { if (!control(e)) refocus(); });
-    el("ch").addEventListener("change", refocus);
-    // the chart sits over the terminal: hand a click to the terminal too, so
-    // the panel focuses the pane underneath (its border lights up). Only once
-    // the button is RELEASED, as a whole click at the press: a press handed
-    // over while the chart's drag starts broke the drag (dragging an axis or
-    // the plot did nothing)
-    el("ch").addEventListener("mousedown", (e) => {
-      if (EMBED || e.button !== 0 || control(e)) return;
-      const at = { bubbles: true, cancelable: true, clientX: e.clientX, clientY: e.clientY,
-                   screenX: e.screenX, screenY: e.screenY, button: 0 };
-      window.addEventListener("mouseup", () => setTimeout(() => {
-        const screen = document.querySelector("#terminal .xterm-screen");
-        if (!screen) return;
-        screen.dispatchEvent(new MouseEvent("mousedown", Object.assign({ buttons: 1 }, at)));
-        screen.dispatchEvent(new MouseEvent("mouseup", Object.assign({ buttons: 0 }, at)));
-      }, 0), { once: true, capture: true });
-    });
   }
 
   // Align the plots: the price chart has no left axis, so it is inset by

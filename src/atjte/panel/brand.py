@@ -24,4 +24,7 @@ FAVICON_PNG_32_B64 = (
     "AXslk22btGOvAAAAAElFTkSuQmCC"
 )
 
+#: the app's name: the page's title and the server's first line
+APP_NAME = "Strategy Panel"
+
 FAVICON_DATA_URI = "data:image/png;base64," + FAVICON_PNG_32_B64
