@@ -222,6 +222,7 @@ def strategy_detail(ws, key: str) -> Optional[dict]:
             "hb_age_s": st.get("hb_age_s"), "pid": st.get("pid"),
             "position": st.get("position"), "unit": s.unit_label,
             "day_pnl": data._num(st.get("day_pnl")), "assigned": bool(s.assigned),
+            "cross": bool(getattr(s, "cross", False)),
             "bid": data._num(venue.get("bid")), "ask": data._num(venue.get("ask")),
             "risk": {k: v for k, v in risk.items()
                      if isinstance(v, (int, float, bool, str)) and len(str(v)) < 80},
@@ -493,7 +494,9 @@ def strategy_action(ws, key: str, action: str, mode: str = "") -> str:
         raise ActionError(f"{s.label} is {state}")
     if not s.assigned:
         raise ActionError(f"{s.label} has no gateway and symbol yet: pick them in its "
-                          f"Settings first")
+                          f"Settings first" if not getattr(s, "cross", False) else
+                          f"{s.label} needs its gateway, symbol, hedge gateway and hedge "
+                          f"symbol: pick them in its Settings first")
     live = "LIVE" if s.live_setting else "DRY"
     if mode != live:
         raise ActionError(f"{s.label} is set to {live} now, not {mode or '—'}: reload and "
@@ -688,6 +691,7 @@ def strategies_page(ws, path: str = "", template: str = "", name: str = "") -> d
     favs = set(prefs.favorites(ws))
     rows = [{"path": str(e.path), "label": e.label, "name": e.package.name if e.package else "",
              "single": e.package is not None and e.package.base == importer.SINGLE,
+             "cross": e.package is not None and e.package.base == importer.CROSS,
              "state": e.state, "users": e.users, "broken": e.broken,
              "fav": packages.is_fav(e, favs)}
             for e in packages.favorites_first(entries, favs)]
@@ -707,7 +711,11 @@ def strategies_page(ws, path: str = "", template: str = "", name: str = "") -> d
         m = chk.manifest
         meta = m.metadata
         leg = m.legs.get("venue") or {}
-        market, gateway = ct.supported_text(leg) if chk.single else ("", "")
+        market, gateway = ct.supported_text(leg) if chk.importable else ("", "")
+        hl = m.legs.get("hedge") or {}
+        hedge = (f"{hl.get('symbol') or 'a hedge symbol'} on "
+                 f"{({'ibkr': 'an IBKR gateway (its hedge side)', 'ctrader': 'a cTrader gateway'}).get(str(hl.get('platform') or 'mt5'), 'an MT5 gateway')}"
+                 if chk.cross else "")
         active = []
         for s in importer.active_strategies(ws, m.name):
             st = data.status(s)
@@ -718,7 +726,8 @@ def strategies_page(ws, path: str = "", template: str = "", name: str = "") -> d
             "kind": "template", "path": path, "label": m.label, "name": m.name,
             "version": meta.version, "author": meta.author, "created": meta.created,
             "tags": list(meta.tags or []), "description": m.description or "",
-            "single": chk.single, "update": chk.is_update, "digest": chk.code_hash,
+            "single": chk.single, "cross": chk.cross, "hedge": hedge,
+            "update": chk.is_update, "digest": chk.code_hash,
             "market": market, "gateway": gateway, "want": chk.want, "required": req,
             "optional_n": max(0, len(m.exposed) - len([i for i in m.inputs
                                                        if i.required and i in m.exposed])),
@@ -737,7 +746,8 @@ def strategies_page(ws, path: str = "", template: str = "", name: str = "") -> d
                 m, h = ct.load_manifest(e.path), ct.code_hash(e.path)
             except Exception:                                # noqa: BLE001
                 m, h = None, ""
-        specs = presets.specs_of(m, data.ENGINE_SPECS) if m else {}
+        specs = (presets.specs_of(m, data.engine_specs("arb" if m.base == "cross_exchange"
+                                                       else "single")) if m else {})
         out["detail"] = {
             "kind": "preset", "template": p.template, "name": p.name,
             "template_label": m.label if m else p.template, "has_template": m is not None,

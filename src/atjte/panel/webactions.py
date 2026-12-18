@@ -73,6 +73,7 @@ def strategy_form(ws, key: str) -> Optional[dict]:
         return None
     sections = []
     symbols: dict = {}
+    hedge_symbols: dict = {}
     for cat, items in data.settings_sections(s, ws):
         rows = []
         for st in items:
@@ -89,11 +90,12 @@ def strategy_form(ws, key: str) -> Optional[dict]:
             opts = edit.choices(st)
             if opts is not None:
                 row["choices"] = [[lbl, _jsonable(v)] for lbl, v in opts]
-            if st.kind == "symbol":
+            if st.kind in ("symbol", "hedge_symbol"):
+                into = symbols if st.kind == "symbol" else hedge_symbols
                 for gw, m in (st.options or {}).items():
-                    symbols[gw] = {"symbols": None if m.symbols is None else list(m.symbols),
-                                   "taken": {sym: o.text() for sym, o in
-                                             (getattr(m, "taken", None) or {}).items()}}
+                    into[gw] = {"symbols": None if m.symbols is None else list(m.symbols),
+                                "taken": {sym: o.text() for sym, o in
+                                          (getattr(m, "taken", None) or {}).items()}}
             markets = (st.options or {}).get("markets") if st.kind == "input" else None
             if markets is not None:
                 row["markets"] = list(markets)
@@ -103,7 +105,24 @@ def strategy_form(ws, key: str) -> Optional[dict]:
     st = data.status(s)
     return {"key": s.key, "label": s.label, "digest": edit.digest(s),
             "running": bool(st.get("running")), "live_setting": bool(s.live_setting),
-            "sections": sections, "symbols": symbols}
+            "sections": sections, "symbols": symbols, "hedge_symbols": hedge_symbols,
+            "cross": s.cross}
+
+
+def _hedge_symbol_problem(ws, s: data.Strategy, gw: Optional[str], value) -> Optional[str]:
+    """HEDGE SYMBOL's check: one of the hedge gateway's symbols, not one
+    another project hedges there."""
+    from . import importer
+    if not value:
+        return None
+    if not gw:
+        return "pick a HEDGE GATEWAY first"
+    m = importer.hedge_symbol_choices(ws, s.project_dir).get(gw)
+    if m is not None and m.symbols is not None and value not in m.symbols:
+        who = (getattr(m, "taken", None) or {}).get(value)
+        return (f"already hedged there by {who.text()}" if who
+                else f"not a hedge symbol of {gw}")
+    return None
 
 
 def _symbol_problem(ws, s: data.Strategy, gw: Optional[str], value) -> Optional[str]:
@@ -142,6 +161,7 @@ def strategy_save(ws, body: dict) -> str:
                 for x in items}
     staged = []
     gw_now = next((x.value for x in settings.values() if x.kind == "gateway"), None)
+    hgw_now = next((x.value for x in settings.values() if x.kind == "hedge_gateway"), None)
     for rk, ch in changes.items():
         st = settings.get(str(rk))
         if st is None or not isinstance(ch, dict):
@@ -158,15 +178,21 @@ def strategy_save(ws, body: dict) -> str:
                 raise ActionError(f"{st.name}: {why}")
         if st.kind == "gateway":
             gw_now = value
+        if st.kind == "hedge_gateway":
+            hgw_now = value
         staged.append((st, value))
     for st, value in staged:
         if st.kind == "symbol":
             why = _symbol_problem(ws, s, gw_now, value)
             if why:
                 raise ActionError(f"{st.name}: {why}")
+        if st.kind == "hedge_symbol":
+            why = _hedge_symbol_problem(ws, s, hgw_now, value)
+            if why:
+                raise ActionError(f"{st.name}: {why}")
         if st.kind == "live" and value is True and not body.get("live_confirmed"):
             raise ActionError("going LIVE is confirmed on the page first")
-    order = {"gateway": 0, "symbol": 1, "live": 3}
+    order = {"gateway": 0, "symbol": 1, "hedge_gateway": 1.2, "hedge_symbol": 1.4, "live": 3}
     saved = []
     for st, value in sorted(staged, key=lambda sv: order.get(sv[0].kind, 2)):
         try:
@@ -304,8 +330,10 @@ def template_add(ws, body: dict) -> str:
         dest = importer.add(ws, e.path)
     except Exception as x:                                   # noqa: BLE001
         raise ActionError(str(x)) from None
+    picks = ("GATEWAY, SYMBOL, HEDGE GATEWAY and HEDGE SYMBOL"
+             if (e.package.base == importer.CROSS) else "GATEWAY and SYMBOL")
     return (f"Added as {dest.parent.parent.name}/{dest.name}, in DRY RUN, under Unassigned: "
-            f"pick its GATEWAY and SYMBOL in its Settings.")
+            f"pick its {picks} in its Settings.")
 
 
 def package_import(ws, body: dict) -> str:
@@ -360,14 +388,17 @@ def template_import(ws, body: dict) -> str:
     if chk.code_hash != digest:
         raise ActionError("the template's code changed since the page checked it: check it "
                           "again")
-    if not chk.single:
-        raise ActionError("a Cross-Exchange strategy: this panel imports Single-Exchange ones")
+    if not chk.importable:
+        raise ActionError(f"a {chk.manifest.base} strategy: this panel imports Single- and "
+                          f"Cross-Exchange ones")
     try:
         dest = importer.run(ws, e.path, digest, name)
     except Exception as x:                                   # noqa: BLE001
         raise ActionError(str(x)) from None
+    picks = ("GATEWAY, SYMBOL, HEDGE GATEWAY and HEDGE SYMBOL" if chk.cross
+             else "GATEWAY and SYMBOL")
     return (f"Imported as {dest.parent.parent.name}/{dest.name}, in DRY RUN, under "
-            f"Unassigned: pick its GATEWAY and SYMBOL in its Settings.")
+            f"Unassigned: pick its {picks} in its Settings.")
 
 
 def template_favorite(ws, body: dict) -> str:

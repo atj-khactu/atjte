@@ -270,14 +270,33 @@
       + since.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) + "</span>" : "";
     head.innerHTML = "POSITIONS · " + (p.live ? '<span class="live">live</span>'
       : '<span class="stale">bot stopped: sizes from the fills on file, no mark</span>') + sinceTxt;
+    // a rate a year, signed: the perp's current funding (Hyperliquid's hourly
+    // rate × 8760; longs pay when +) and the reference future's implied rate
+    // over the index, its cost of carry (2026-12-18)
+    const rate = (v, tip) => (v === null || v === undefined) ? '<span class="dim">—</span>'
+      : '<span class="' + (v >= 0 ? "long" : "short") + '" title="' + esc(tip) + '">'
+        + (v >= 0 ? "+" : "−") + n(Math.abs(v) * 100, 2) + "%</span>";
+    const sgn = (v, d) => (v >= 0 ? "+" : "−") + n(Math.abs(v), d);
+    const fundTip = (f) => "Funding now: " + sgn(f.h * 100, 4) + "% an hour, "
+      + sgn(f.yr * 100, 2) + "% a year (longs pay when +)";
+    const carryTip = (c) => c.symbol + " " + n(c.future, 2) + " vs " + (c.spot_source || "the index") + " " + n(c.spot, 2)
+      + ": basis " + sgn(c.basis, 2) + ", " + n(c.days, 1) + " days to " + c.expiry
+      + " = " + sgn(c.rate * 100, 2) + "% a year";
+    const anyRate = p.rows.some((r) => r.funding_rate || r.implied);
     let h = "<tr><th>Market</th><th>Symbol</th><th>Size " + esc(unit) + "</th><th>Avg entry</th>"
-      + "<th>Mark</th><th>Value</th><th>uPnL</th><th>Realized</th><th>Fees</th><th>Funding</th></tr>";
+      + "<th>Mark</th><th>Value</th><th>uPnL</th><th>Realized</th><th>Fees</th><th>Funding</th>"
+      + (anyRate ? '<th title="the perp\'s current funding rate, a year">Funding rate</th>'
+        + '<th title="the reference future\'s annual implied rate over the index: its cost of carry">Implied rate</th>' : "")
+      + "</tr>";
     for (const r of p.rows) {
       const pr = precision(r.mark || r.avg || 1);
       h += "<tr><td>" + esc(r.leg) + "</td><td>" + esc(r.symbol) + "</td><td>" + size(r.size)
         + "</td><td>" + num(r.avg, pr) + "</td><td>" + num(r.mark, pr) + "</td><td>"
         + num(r.value, 2) + "</td><td>" + money(r.upnl) + "</td><td>" + money(r.realized)
-        + "</td><td>" + fee(r.fees) + "</td><td>" + money(r.funding) + "</td></tr>";
+        + "</td><td>" + fee(r.fees) + "</td><td>" + money(r.funding) + "</td>"
+        + (anyRate ? "<td>" + (r.funding_rate ? rate(r.funding_rate.yr, fundTip(r.funding_rate)) : rate(null))
+          + "</td><td>" + (r.implied ? rate(r.implied.rate, carryTip(r.implied)) : rate(null)) + "</td>" : "")
+        + "</tr>";
     }
     const t = p.totals || {};
     h += '<tr class="total"><td>Total</td><td></td><td>'
@@ -286,7 +305,8 @@
       + (t.gross !== null && t.gross !== undefined && p.rows.length > 1
          ? ' <span class="dim">(gross ' + n(t.gross, 2) + ")</span>" : "")
       + "</td><td>" + money(t.upnl) + "</td><td>" + money(t.realized) + "</td><td>"
-      + fee(t.fees) + "</td><td>" + money(t.funding) + "</td></tr>";
+      + fee(t.fees) + "</td><td>" + money(t.funding) + "</td>"
+      + (anyRate ? "<td></td><td></td>" : "") + "</tr>";
     table.innerHTML = h;
     alignSoon();
   }

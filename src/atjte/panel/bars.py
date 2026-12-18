@@ -34,6 +34,7 @@ from .. import reporting
 from .. import spread_history as sh
 from .. import workspace as _workspace
 from . import data
+from . import hl_ctx
 
 #: the chart's timeframes and history windows (days)
 TIMEFRAMES = ("15m", "1h", "4h", "1d")
@@ -248,6 +249,91 @@ def _num(v) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+#: CME month codes (F = January … Z = December)
+MONTH_CODES = "FGHJKMNQUVXZ"
+#: equity index futures: they settle to the opening print of the third
+#: Friday of the contract month, 09:30 New York (MES, ES, NQ …)
+THIRD_FRIDAY_ROOTS = {"ES", "MES", "NQ", "MNQ", "RTY", "M2K", "YM", "MYM", "EMD", "NKD", "MNK"}
+#: closer than this to expiry the implied rate is noise: not shown
+IMPLIED_MIN_DAYS = 0.5
+
+
+def future_expiry(symbol: str, today=None):
+    """An equity index future's settlement moment (UTC) from its symbol:
+    the CME code (``ESH7``, ``MESH27``) or IBKR's hedge name (``MES202703``);
+    None for any other contract (its expiry rule is not known here)."""
+    import datetime as dt
+    import re
+    from zoneinfo import ZoneInfo
+    sym = str(symbol or "").strip().upper()
+    m = re.fullmatch(r"([A-Z0-9]*?[A-Z])(\d{4})(\d{2})", sym)
+    if m:
+        root, year, month = m.group(1), int(m.group(2)), int(m.group(3))
+    else:
+        m = re.fullmatch(r"([A-Z0-9]*?[A-Z])([FGHJKMNQUVXZ])(\d{1,2})", sym)
+        if not m:
+            return None
+        root, month = m.group(1), MONTH_CODES.index(m.group(2)) + 1
+        today = today or dt.datetime.now(dt.timezone.utc).date()
+        d = int(m.group(3))
+        year = 2000 + d if len(m.group(3)) == 2 else today.year // 10 * 10 + d
+        if year < today.year - 1:
+            year += 10
+    if root not in THIRD_FRIDAY_ROOTS or not 1 <= month <= 12:
+        return None
+    first = dt.date(year, month, 1)
+    friday = first + dt.timedelta(days=(4 - first.weekday()) % 7 + 14)
+    t = dt.datetime(friday.year, friday.month, friday.day, 9, 30,
+                    tzinfo=ZoneInfo("America/New_York"))
+    return t.astimezone(dt.timezone.utc)
+
+
+def implied_rate(future: float, spot: float, expiry, now: Optional[float] = None
+                 ) -> Optional[dict]:
+    """The future's ANNUAL implied rate over the index, its cost of carry:
+    ``(future / spot − 1) × 365 / days to expiry`` (a fraction; interest
+    less dividends for an equity index). None without prices, or in the
+    last :data:`IMPLIED_MIN_DAYS`."""
+    if not future or not spot or future <= 0 or spot <= 0 or expiry is None:
+        return None
+    now = time.time() if now is None else now
+    days = (expiry.timestamp() - now) / 86400.0
+    if days < IMPLIED_MIN_DAYS:
+        return None
+    return {"rate": (future / spot - 1.0) * 365.0 / days, "days": days,
+            "basis": future - spot}
+
+
+def carry_of(s: data.Strategy, hb: dict, hl: Optional[dict]) -> Optional[dict]:
+    """The implied rate of the future a strategy prices off (its state's
+    ``future_symbol`` / ``future_mid``, else a Cross-Exchange strategy's
+    hedge), over the index: the Hyperliquid perp's oracle, else the bot's
+    own ``oracle``, else the perp's own mid."""
+    c = hb.get("custom") if isinstance(hb.get("custom"), dict) else {}
+    sym, fut = c.get("future_symbol"), _num(c.get("future_mid"))
+    h = hb.get("mt5")
+    if (not sym or fut is None) and isinstance(h, dict):
+        # a Cross-Exchange strategy hedged on a future (MES on IBKR): its hedge
+        sym, fut = h.get("symbol"), _num(h.get("mid"))
+    if not sym or fut is None:
+        return None
+    v = hb.get("venue") if isinstance(hb.get("venue"), dict) else {}
+    bid, ask = _num(v.get("bid")), _num(v.get("ask"))
+    spot, src = (hl or {}).get("oracle"), "the index (Hyperliquid's oracle)"
+    if not spot and _num(c.get("oracle")):
+        spot, src = _num(c.get("oracle")), "the index (the bot's oracle)"
+    if not spot and bid and ask:
+        # Hyperliquid unread: the perp's own mid, a few bp off the index
+        spot, src = (bid + ask) / 2.0, "the perp's mid"
+    exp = future_expiry(str(sym))
+    r = implied_rate(fut, spot, exp)
+    if r is None:
+        return None
+    r.update(symbol=str(sym), future=fut, spot=spot, spot_source=src,
+             expiry=exp.date().isoformat())
+    return r
+
+
 def positions(s: data.Strategy) -> dict:
     """The strategy's position in each of its markets (its own, then every
     extra leg the bot reports) and the totals: ``{"rows", "totals", "live",
@@ -264,17 +350,32 @@ def positions(s: data.Strategy) -> dict:
         if isinstance(lg, dict):
             markets.append((str(name), str(lg.get("symbol") or ""), s.dir / "legs" / str(name),
                             lg.get("pos_units"), lg.get("bid"), lg.get("ask")))
+    h = hb.get("mt5")
+    hedge_leg = None
+    if s.cross and isinstance(h, dict) and h.get("symbol"):
+        # the hedge (2026-12-18): its position in the strategy's own units
+        # (mt5_net_units: the arb engine's), so the total is the net exposure
+        hedge_leg = ("hedge", str(h["symbol"]), None, hb.get("mt5_net_units"),
+                     h.get("bid"), h.get("ask"))
+        markets.append(hedge_leg)
     known = {m[0] for m in markets}
     legs_dir = s.dir / "legs"
     if legs_dir.is_dir():                     # a leg of an earlier run (the bot is stopped)
         for d in sorted(legs_dir.iterdir()):
             if d.is_dir() and d.name not in known:
                 markets.append((d.name, "", d, None, None, None))
+    # the perp's current funding rate and its oracle (Hyperliquid's public
+    # figures, 2026-12-18), and the reference future's implied rate
+    hl = (hl_ctx.get(s.symbol) if s.exchange == "hyperliquid" and ":" in (s.symbol or "")
+          else None)
+    carry = carry_of(s, hb, hl) if live else None
     rows = []
     for leg, sym, folder, hb_pos, bid, ask in markets:
         bid, ask = _num(bid), _num(ask)
         mark = (bid + ask) / 2.0 if live and bid and ask else None
         try:
+            if folder is None:
+                raise LookupError("no fills of its own on file")
             report = _report(folder)
             rep = report.position(mark)
             # the venue's funding payments the bot booked (the engine's
@@ -300,8 +401,13 @@ def positions(s: data.Strategy) -> dict:
                      "value": size * mark if mark is not None else None, "upnl": upnl,
                      "realized": _num(rep.get("realized")), "fees": _num(rep.get("fees")),
                      "funding": funding, "since": since,
-                     "fills": int(rep.get("fills") or 0)})
-    bases = {r["symbol"].split("/")[0] for r in rows if r["symbol"]}
+                     "fills": int(rep.get("fills") or 0),
+                     "funding_rate": None, "implied": None})
+    if rows and hl is not None:
+        rows[0]["funding_rate"] = {"yr": hl["funding_yr"], "h": hl["funding_h"]}
+    if rows and carry is not None:
+        rows[0]["implied"] = carry
+    bases = {r["symbol"].split("/")[0] for r in rows if r["symbol"] and r["leg"] != "hedge"}
     tot = {"net_size": sum(r["size"] for r in rows) if len(bases) == 1 else None,
            "value": None, "gross": None, "upnl": None,
            "realized": sum(r["realized"] or 0.0 for r in rows),

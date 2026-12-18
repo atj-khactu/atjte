@@ -4,7 +4,13 @@ strategy screen, on atjte alone.
 A strategy PACKAGE is one folder per strategy (or a ``.zip`` of it): its
 ``strategy.json`` manifest and its code (:mod:`atjte.custom_types`). The
 panel imports SINGLE-EXCHANGE packages (``"base": "single_exchange"``,
-:class:`atjte.sdk.single_exchange.SingleExchangeBot`):
+:class:`atjte.sdk.single_exchange.SingleExchangeBot`) and, since
+2026-12-18, CROSS-EXCHANGE ones (``"cross_exchange"``,
+:class:`atjte.sdk.cross_exchange.CrossExchangeBot`: the arb engine, every
+venue fill hedged on a HEDGE gateway — MT5, cTrader or an IBKR gateway's
+hedge side). A Cross-Exchange project picks its hedge gateway and hedge
+symbol on its Settings tab beside its gateway and symbol
+(:func:`switch_hedge`, :func:`set_hedge_symbol`):
 
 1. :func:`find_packages` lists a folder's packages;
 2. :func:`check` reads one (nothing written): its manifest and code hash,
@@ -36,6 +42,10 @@ from .. import literals, presets, settings_io, templates, venues
 from . import data
 
 SINGLE = "single_exchange"
+CROSS = "cross_exchange"
+#: the gateway kinds that serve a hedge leg (the MT5 wire), by the manifest's
+#: hedge ``platform``
+HEDGE_KINDS = ("mt5", "ctrader", "ibkr")
 #: the first magic the panel gives an MT5 project (one per project)
 MT5_MAGIC_BASE = 78001
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,39}$")
@@ -160,8 +170,17 @@ class Check:
         return self.manifest.base == SINGLE
 
     @property
+    def cross(self) -> bool:
+        return self.manifest.base == CROSS
+
+    @property
+    def importable(self) -> bool:
+        """A base this panel imports: Single- or Cross-Exchange."""
+        return self.single or self.cross
+
+    @property
     def ok(self) -> bool:
-        return self.single and not self.problems and any(c.usable for c in self.candidates)
+        return self.importable and not self.problems and any(c.usable for c in self.candidates)
 
     @property
     def is_update(self) -> bool:
@@ -190,7 +209,7 @@ def check(ws, src: Path) -> Check:
     m, digest = inspect(src)
     have = ct.installed(ws).get(m.name)
     out = Check(m, digest, src, installed_hash=have.code_hash if have else None)
-    if not out.single:
+    if not out.importable:
         return out
     leg = m.legs["venue"]
     if leg.get("exchange") and leg.get("symbol"):
@@ -435,8 +454,9 @@ def run(ws, src: Path, code_hash: str, name: str, gateway: Optional[str] = None)
     chk = check(ws, src)
     if chk.code_hash != code_hash:
         raise ValueError("the package changed since it was checked — check it again")
-    if not chk.single:
-        raise ValueError("a Cross-Exchange strategy: this panel imports Single-Exchange ones")
+    if not chk.importable:
+        raise ValueError(f"a {chk.manifest.base} strategy: this panel imports Single- and "
+                         f"Cross-Exchange ones")
     m = chk.manifest
     leg = m.legs["venue"]
     cand = None
@@ -466,7 +486,8 @@ def run(ws, src: Path, code_hash: str, name: str, gateway: Optional[str] = None)
     path.mkdir(parents=True)
     try:
         proj = path / "project_settings.py"
-        shutil.copyfile(templates.project_settings_template("single"), proj)
+        shutil.copyfile(templates.project_settings_template("arb" if chk.cross else "single"),
+                        proj)
         # unassigned: no venue, no symbol, no gateway — only what the type
         # says of its market
         settings_io.write_settings(proj, {
@@ -474,6 +495,17 @@ def run(ws, src: Path, code_hash: str, name: str, gateway: Optional[str] = None)
             "MARKET_KIND": repr(leg["market_kind"]),
             "UNIT_LABEL": repr(leg.get("unit_label") or "units"),
             "ACCOUNT": repr(""), "VENUE_CLIENT": repr(""), "VENUE_CLIENT_OPTIONS": "{}"})
+        if chk.cross:
+            # the hedge leg unassigned too (its Settings tab picks the hedge
+            # gateway and symbol); sizes in base units; a magic of its own
+            hedge = m.legs.get("hedge") or {}
+            settings_io.write_settings(proj, {
+                "SYMBOL_MT5": repr(""), "MT5_CLIENT_OPTIONS": "{}",
+                "SIZE_UNIT": repr("units"),
+                "HEDGE_RATIO": repr(float(hedge.get("hedge_ratio") or 1.0)),
+                "MT5_MAGIC": repr(next_magic(ws))})
+            settings_io.append_settings(proj, {"MT5_CLIENT": (repr(""), "the hedge gateway's "
+                                                                       "client (Settings)")})
         sdir = path / "strategies"
         sdir.mkdir()
         (sdir / "__init__.py").write_text("", encoding="utf-8")
@@ -509,8 +541,9 @@ def add(ws, src: Path) -> Path:
     (the type's), DRY RUN with every input at its default. Raises
     ValueError, written for the user, writing nothing."""
     chk = check(ws, src)
-    if not chk.single:
-        raise ValueError("a Cross-Exchange strategy: this panel adds Single-Exchange ones")
+    if not chk.importable:
+        raise ValueError(f"a {chk.manifest.base} strategy: this panel adds Single- and "
+                         f"Cross-Exchange ones")
     return run(ws, src, chk.code_hash, unique_name(ws, chk.manifest.name))
 
 
@@ -821,13 +854,187 @@ def set_symbol(ws, project_dir: Path, symbol: Optional[str]) -> Path:
     return proj
 
 
+# ── a Cross-Exchange project's hedge gateway and symbol ─────────────────────
+def type_hedge(ws, project_dir: Path) -> dict:
+    """The hedge leg the project's imported type declares (``platform``,
+    ``symbol``, ``hedge_ratio``), or ``{}`` (a Single-Exchange type)."""
+    sdir = Path(project_dir) / "strategies"
+    try:
+        folders = sorted(d for d in sdir.iterdir() if d.is_dir())
+    except OSError:
+        return {}
+    for d in folders:
+        for f in (d / "strategy_settings.py", d / "strategy_settings_template.py"):
+            if not f.is_file():
+                continue
+            ref = str(literals.read_literals(f, names={"STRATEGY_TYPE"}).get("STRATEGY_TYPE")
+                      or "")
+            inst = ct.installed(ws).get(ct.name_of(ref)) if ct.is_custom(ref) else None
+            if inst is not None and inst.manifest.base == CROSS:
+                return dict(inst.manifest.legs.get("hedge") or {})
+            return {}
+    return {}
+
+
+@dataclass
+class HedgeEnd:
+    """A gateway's hedge side: where a bot's hedge client connects, and the
+    symbols it hedges (None: it publishes no list — typed)."""
+    gateway: data.Gateway
+    port: int
+    symbols: Optional[list[str]]
+
+    @property
+    def kind(self) -> str:
+        return self.gateway.kind
+
+
+def hedge_end(g: data.Gateway) -> Optional[HedgeEnd]:
+    """*g*'s hedge side, or None when it has none: an MT5 or cTrader
+    gateway (its own port and symbols), or an IBKR gateway with a ``hedge``
+    block (its listener and the hedge symbols' names, ``MES202703``)."""
+    if g.error or g.kind not in HEDGE_KINDS:
+        return None
+    if g.kind == "ibkr":
+        from ..gateways.ibkr import config as ibcfg
+        h = g.config.get("hedge")
+        if not isinstance(h, dict):
+            return None
+        names = []
+        for raw in h.get("symbols") or ():
+            try:
+                names.append(ibcfg.parse_hedge_symbol(raw).name)
+            except Exception:                                # noqa: BLE001
+                continue
+        if not names:
+            return None
+        try:
+            port = int(h.get("listen_port") or ibcfg.HEDGE_LISTEN_PORTS[g.network or "live"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return HedgeEnd(g, port, names)
+    markets = g.markets()
+    if g.port is None:
+        return None
+    return HedgeEnd(g, int(g.port),
+                    None if markets is None else [str(r["symbol"]) for r in markets])
+
+
+def hedge_ends(ws, hedge: dict) -> list[HedgeEnd]:
+    """Every gateway that can carry the type's hedge leg: of its platform."""
+    plat = str(hedge.get("platform") or "mt5").lower()
+    return [e for e in (hedge_end(g) for g in data.gateways(ws)
+                        if g.kind == plat) if e is not None]
+
+
+def project_hedge(ws, project_dir: Path) -> Optional[HedgeEnd]:
+    """The hedge gateway a project hedges on (its client and port), or None."""
+    lit = literals.read_literals(Path(project_dir) / "project_settings.py")
+    client = str(lit.get("MT5_CLIENT") or "")
+    opts = lit.get("MT5_CLIENT_OPTIONS")
+    port = _port(opts)
+    host = str(opts.get("gateway_host") or "127.0.0.1") if isinstance(opts, dict) else ""
+    if not client or port is None:
+        return None
+    kind = next((k for k, c in venues.HEDGE_CONNECTORS.items() if c == client), None)
+    for g in data.gateways(ws):
+        if g.kind != kind:
+            continue
+        e = hedge_end(g)
+        if e is not None and e.port == port and data.same_host(g.host, host):
+            return e
+    return None
+
+
+def hedge_choices(ws, project_dir: Path) -> tuple[Optional[str], list[str]]:
+    """``(current, choices)``: the project's hedge gateway (None: none yet)
+    and every gateway that can carry its type's hedge leg."""
+    cur = project_hedge(ws, project_dir)
+    names = [e.gateway.name for e in hedge_ends(ws, type_hedge(ws, project_dir))]
+    if cur is not None and cur.gateway.name not in names:
+        names.insert(0, cur.gateway.name)
+    return (cur.gateway.name if cur else None), names
+
+
+def hedge_symbol_choices(ws, project_dir: Path) -> dict[str, GatewayMarkets]:
+    """Per hedge gateway: the symbols the project may hedge there (one
+    project per hedge symbol and gateway: another's is not offered)."""
+    project_dir = Path(project_dir)
+    owned = _owned(ws, project_dir.name)
+    ends = hedge_ends(ws, type_hedge(ws, project_dir))
+    cur = project_hedge(ws, project_dir)
+    if cur is not None and all(e.gateway.name != cur.gateway.name for e in ends):
+        ends.insert(0, cur)
+    out = {}
+    for e in ends:
+        lst, taken = e.symbols, {}
+        if lst is not None:
+            for sym in lst:
+                who = _owner_of(owned, {("port", e.port, sym)})
+                if who:
+                    taken[sym] = who
+            lst = [x for x in lst if x not in taken]
+        out[e.gateway.name] = GatewayMarkets(e.kind, lst, taken)
+    return out
+
+
+def switch_hedge(ws, project_dir: Path, gateway: Optional[str]) -> Path:
+    """Hedge the project on *gateway* (its client, host and port); None
+    leaves it with no hedge gateway. The hedge symbol is kept where the new
+    gateway carries it, else cleared. Returns ``project_settings.py``;
+    raises ValueError, writing nothing."""
+    project_dir = Path(project_dir)
+    proj = project_dir / "project_settings.py"
+    lit = literals.read_literals(proj)
+    if not gateway:
+        settings_io.write_settings(proj, {"MT5_CLIENT": repr(""), "MT5_CLIENT_OPTIONS": "{}",
+                                          "SYMBOL_MT5": repr("")})
+        return proj
+    hedge = type_hedge(ws, project_dir)
+    e = next((e for e in hedge_ends(ws, hedge) if e.gateway.name == gateway), None)
+    if e is None:
+        raise ValueError(f"no {hedge.get('platform') or 'mt5'} gateway named {gateway!r} "
+                         f"can carry the hedge here")
+    sym = str(lit.get("SYMBOL_MT5") or "")
+    keep = bool(sym) and (e.symbols is None or sym in e.symbols)
+    settings_io.write_settings(proj, {
+        "MT5_CLIENT": repr(venues.HEDGE_CONNECTORS[e.kind]),
+        "MT5_CLIENT_OPTIONS": f"{{'gateway_host': {e.gateway.host!r}, "
+                              f"'gateway_port': {int(e.port)}}}",
+        **({} if keep else {"SYMBOL_MT5": repr("")})})
+    return proj
+
+
+def set_hedge_symbol(ws, project_dir: Path, symbol: Optional[str]) -> Path:
+    """The project's hedge symbol on its hedge gateway (empty: none).
+    Checked against that gateway's list and one project per hedge symbol."""
+    project_dir = Path(project_dir)
+    proj = project_dir / "project_settings.py"
+    symbol = str(symbol or "").strip()
+    if not symbol:
+        settings_io.write_settings(proj, {"SYMBOL_MT5": repr("")})
+        return proj
+    e = project_hedge(ws, project_dir)
+    if e is None:
+        raise ValueError("pick its HEDGE GATEWAY first: the hedge symbol is one of its symbols")
+    if e.symbols is not None and symbol not in e.symbols:
+        raise ValueError(f"{symbol} is not a hedge symbol of {e.gateway.name}"
+                         + (f" ({', '.join(e.symbols)})" if e.symbols else ""))
+    who = _owner_of(_owned(ws, project_dir.name), {("port", e.port, symbol)})
+    if who:
+        raise ValueError(f"{symbol} on {e.gateway.name} is already hedged by {who.text()}: "
+                         f"one project per hedge book")
+    settings_io.write_settings(proj, {"SYMBOL_MT5": repr(symbol)})
+    return proj
+
+
 # ── presets: a strategy from one, one from a strategy ───────────────────────
 def _strategy_at(ws, project_dir: Path) -> data.Strategy:
     project_dir = Path(project_dir)
     s = next((s for s in data.strategies(ws).values()
               if Path(s.project_dir) == project_dir), None)
     if s is None:
-        raise ValueError(f"{project_dir.name} is not a Single-Exchange strategy here")
+        raise ValueError(f"{project_dir.name} is not a strategy of this panel here")
     return s
 
 
@@ -841,12 +1048,13 @@ def preset_values(s: data.Strategy) -> dict:
     own = literals.read_literals(s.settings_file)
     proj = literals.read_literals(Path(s.project_dir) / "project_settings.py")
     out = {i.name: run_with[i.name] for i in s.manifest.inputs if i.name in run_with}
-    for spec in data.ENGINE_SPECS:
+    engine_specs = data.engine_specs(s.engine)
+    for spec in engine_specs:
         if spec.name not in out and (spec.name in own or spec.name in proj):
             out[spec.name] = own.get(spec.name, proj.get(spec.name))
     # a value still unset (None where None is not a value) is left out:
     # the strategy made from the preset asks for it as this one does
-    specs = presets.specs_of(s.manifest, data.ENGINE_SPECS)
+    specs = presets.specs_of(s.manifest, engine_specs)
     return {k: v for k, v in out.items()
             if v is not None or (k in specs and specs[k].optional)}
 
@@ -867,7 +1075,7 @@ def save_preset(ws, project_dir: Path, name: str, *, notes: str = "",
                   "market_kind": str(kind or "")}
     p = presets.build(name, s.manifest, inst.code_hash if inst else "", values,
                       market=market, notes=notes, source=s.project,
-                      extra=data.ENGINE_SPECS)
+                      extra=data.engine_specs(s.engine))
     presets.save(ws, p, replace=replace)
     return p
 
@@ -927,9 +1135,11 @@ def add_preset(ws, src: Path, p: presets.Preset) -> tuple[Path, list[str]]:
     user)``. Raises ValueError, writing nothing, when the preset does not
     fit the template."""
     chk = check(ws, src)
-    if not chk.single:
-        raise ValueError("a Cross-Exchange strategy: this panel adds Single-Exchange ones")
-    values, notes = presets.check_inputs(p, chk.manifest, data.ENGINE_SPECS)
+    if not chk.importable:
+        raise ValueError(f"a {chk.manifest.base} strategy: this panel adds Single- and "
+                         f"Cross-Exchange ones")
+    values, notes = presets.check_inputs(p, chk.manifest,
+                                         data.engine_specs("arb" if chk.cross else "single"))
     note = presets.code_note(p, chk.code_hash)
     if note:
         notes.insert(0, note)
@@ -980,6 +1190,12 @@ def duplicate_project(ws, project_dir: Path) -> Path:
         settings_io.write_settings(path / "project_settings.py", {
             "EXCHANGE_ID": repr(""), "SYMBOL_VENUE": repr(""), "ACCOUNT": repr(""),
             "VENUE_CLIENT": repr(""), "VENUE_CLIENT_OPTIONS": "{}"})
+        if "MT5_CLIENT" in literals.read_literals(path / "project_settings.py"):
+            # a Cross-Exchange project: no hedge gateway or symbol either, and
+            # a hedge book (magic) of its own, never the original's
+            settings_io.write_settings(path / "project_settings.py", {
+                "SYMBOL_MT5": repr(""), "MT5_CLIENT": repr(""), "MT5_CLIENT_OPTIONS": "{}",
+                "MT5_MAGIC": repr(next_magic(ws))})
         sdir = path / "strategies"
         sdir.mkdir()
         (sdir / "__init__.py").write_text("", encoding="utf-8")

@@ -1,9 +1,10 @@
 """The workspace as the Strategy Panel shows it — pure reads of what atjte
 writes, nothing else: no venue, no gateway socket, no database.
 
-- the SINGLE-EXCHANGE strategies (:func:`strategies`): every project under
-  ``<workspace>/strategies/`` whose engine is ``single``, one entry per
-  strategy folder (``<project>/strategies/<name>/``);
+- the strategies (:func:`strategies`): every project under
+  ``<workspace>/strategies/`` on the ``single`` engine, and (2026-12-18)
+  every ``arb`` project running an imported CROSS-EXCHANGE type, one entry
+  per strategy folder (``<project>/strategies/<name>/``);
 - each one's heartbeat (``bot_state.json``, :func:`status`), report
   (``report/``, :class:`atjte.reporting.Report`), log and settings
   (:func:`settings_sections`, grouped by the imported type's manifest);
@@ -90,12 +91,25 @@ class Strategy:
     #: the name the user gave it on Main (:func:`set_display_name`); "" = its
     #: template's label
     display_name: str = ""
+    #: its project's engine: "single", or "arb" (a Cross-Exchange type)
+    engine: str = "single"
+    #: a Cross-Exchange strategy's hedge: its symbol and the hedge client's port
+    hedge_symbol: str = ""
+    hedge_port: Optional[int] = None
+
+    @property
+    def cross(self) -> bool:
+        return self.engine == "arb"
 
     @property
     def assigned(self) -> bool:
-        """Its gateway AND its symbol are set: a new strategy is added
-        without either (Main lists it under Unassigned until both are)."""
-        return bool(self.symbol and self.exchange and self.gateway_port is not None)
+        """Its gateway AND its symbol are set (a Cross-Exchange one: its
+        hedge gateway and hedge symbol too): a new strategy is added
+        without either (Main lists it under Unassigned until all are)."""
+        venue = bool(self.symbol and self.exchange and self.gateway_port is not None)
+        if not self.cross:
+            return venue
+        return venue and bool(self.hedge_symbol) and self.hedge_port is not None
 
     @property
     def label(self) -> str:
@@ -119,7 +133,8 @@ class Strategy:
         if not self.symbol:
             return "—"
         syms = " + ".join((self.symbol,) + tuple(self.extra_symbols))
-        return f"{syms} · {venue_label(self.exchange)}"
+        hedge = f" vs {self.hedge_symbol}" if self.cross and self.hedge_symbol else ""
+        return f"{syms} · {venue_label(self.exchange)}{hedge}"
 
 
 def venue_label(exchange_id: str) -> str:
@@ -157,7 +172,9 @@ def same_host(a: str, b: str) -> bool:
 
 
 def strategies(ws) -> dict[str, Strategy]:
-    """Every Single-Exchange strategy in the workspace, by key, sorted."""
+    """Every Single-Exchange strategy in the workspace, and every
+    Cross-Exchange one (an arb project running an imported
+    ``cross_exchange`` type), by key, sorted."""
     out: dict[str, Strategy] = {}
     installed = None
     root = ws.strategies_dir
@@ -169,9 +186,10 @@ def strategies(ws) -> dict[str, Strategy]:
         if not (proj / "project_settings.py").is_file():
             continue
         try:
-            if runtime.project_engine(proj) != "single":
-                continue
+            engine = runtime.project_engine(proj)
         except Exception:                                    # noqa: BLE001
+            continue
+        if engine not in ("single", "arb"):
             continue
         lit = _project_literals(proj)
         sdir = proj / "strategies"
@@ -194,6 +212,10 @@ def strategies(ws) -> dict[str, Strategy]:
                     installed = ct.installed(ws)
                 inst = installed.get(ct.name_of(ref))
                 manifest = inst.manifest if inst else None
+            # an arb project: only one running an imported Cross-Exchange
+            # type (the library's own arb types have no manifest to edit by)
+            if engine == "arb" and (manifest is None or manifest.base != "cross_exchange"):
+                continue
             key = f"{proj.name}/{d.name}"
             extra: list[str] = []
             for name in market_inputs(manifest):
@@ -213,8 +235,20 @@ def strategies(ws) -> dict[str, Strategy]:
                 live_setting=bool(vals.get("LIVE_TRADING")),
                 gateway_port=_gateway_port(lit), gateway_host=_gateway_host(lit),
                 extra_symbols=tuple(extra),
-                display_name=display_name(proj))
+                display_name=display_name(proj),
+                engine=engine,
+                hedge_symbol=str(lit.get("SYMBOL_MT5") or "") if engine == "arb" else "",
+                hedge_port=_hedge_port(lit) if engine == "arb" else None)
     return out
+
+
+def _hedge_port(lit: dict) -> Optional[int]:
+    """A Cross-Exchange project's hedge client port (None: no hedge gateway)."""
+    opts = lit.get("MT5_CLIENT_OPTIONS")
+    p = opts.get("gateway_port") if isinstance(opts, dict) else None
+    if not lit.get("MT5_CLIENT") or not isinstance(p, int) or isinstance(p, bool):
+        return None
+    return p
 
 
 #: the panel's own notes on a project (its display name): in the project
@@ -281,13 +315,52 @@ def period_pnl(s: Strategy, now: Optional[float] = None) -> dict:
 
 
 def heartbeat(s: Strategy) -> tuple[Optional[float], dict]:
-    """``(age_s, state)`` of the strategy's ``bot_state.json``."""
+    """``(age_s, state)`` of the strategy's ``bot_state.json`` (the arb
+    engine's in the single engine's terms, :func:`arb_heartbeat`)."""
     f = s.dir / STATE_NAME
     try:
         age = time.time() - f.stat().st_mtime
     except OSError:
         return None, {}
-    return age, _read_json(f) or {}
+    hb = _read_json(f) or {}
+    if isinstance(hb, dict) and "quoting" not in hb and isinstance(hb.get("mt5"), dict):
+        hb = arb_heartbeat(hb)
+    return age, hb
+
+
+def arb_heartbeat(hb: dict) -> dict:
+    """The arb engine's heartbeat with the single engine's keys the panel
+    reads added: ``quoting`` / ``message`` (its gates: the session, the
+    hedge's quote and health, a halt, a position fault), ``orders`` (its
+    resting ``quotes``) and ``intended`` (what it wants to rest: the
+    quotes, or a dry run's ``intents_dry_run``). Nothing it has is changed."""
+    out = dict(hb)
+    why = []
+    if hb.get("session_open") is False:
+        why.append("session closed")
+    if hb.get("mt5_quote_stale"):
+        why.append("hedge quote stale")
+    if hb.get("hedge_halt"):
+        why.append(f"hedge halted: {hb['hedge_halt']}")
+    elif hb.get("hedge_ok") is False and hb.get("hedge_enabled", True):
+        why.append("hedge not OK")
+    un = hb.get("unhedged")
+    if isinstance(un, dict) and un.get("alarm"):
+        why.append(f"unhedged {un.get('drift_units')} for {un.get('seconds')} s")
+    if hb.get("position_fault"):
+        why.append("position fault: the venue read contradicts the fills")
+    out["quoting"] = not why
+    out["message"] = "; ".join(why)
+    rows = [{"key": k, "side": q.get("side"), "price": q.get("price"),
+             "size": q.get("amount"), "id": q.get("order_id"), "purpose": q.get("purpose")}
+            for k, q in (hb.get("quotes") or {}).items() if isinstance(q, dict)]
+    out["orders"] = rows
+    dry = hb.get("intents_dry_run")
+    out["intended"] = ([{"key": k, "side": q.get("side"), "price": q.get("price"),
+                         "size": q.get("amount"), "purpose": q.get("purpose")}
+                        for k, q in dry.items() if isinstance(q, dict)]
+                       if isinstance(dry, dict) else rows)
+    return out
 
 
 def status(s: Strategy) -> dict:
@@ -396,7 +469,8 @@ class Setting:
 
     @property
     def editable(self) -> bool:
-        return self.kind in ("live", "input", "engine", "other", "gateway", "symbol", "name")
+        return self.kind in ("live", "input", "engine", "other", "gateway", "symbol", "name",
+                             "hedge_gateway", "hedge_symbol")
 
     @property
     def missing(self) -> bool:
@@ -480,6 +554,7 @@ SECTION_ALIASES = {"Maximum Loss Settings": "Risk Limits"}
 #: engine settings shown in the Strategy section (beside LIVE_TRADING)
 STRATEGY_SECTION_ENGINE = ("CLOSE_ONLY",)
 _BASE_SETTINGS = Path(ct.__file__).resolve().parent / "engines" / "single" / "base_settings.py"
+_ARB_BASE_SETTINGS = Path(ct.__file__).resolve().parent / "engines" / "arb" / "base_settings.py"
 
 
 def hidden_engine_settings(m) -> frozenset:
@@ -505,16 +580,26 @@ def engine_setting_sections(m) -> dict:
             if str(k) in names and isinstance(v, str) and v.strip()}
 
 
-def engine_defaults() -> dict:
-    """The single engine's defaults (its ``base_settings.py``, read as literals)."""
-    return literals.read_literals(_BASE_SETTINGS)
+def engine_defaults(engine: str = "single") -> dict:
+    """An engine's defaults (its ``base_settings.py``, read as literals)."""
+    return literals.read_literals(_ARB_BASE_SETTINGS if engine == "arb" else _BASE_SETTINGS)
+
+
+def engine_specs(engine: str = "single") -> tuple:
+    """The engine settings the form offers: :data:`ENGINE_SPECS`, for the
+    arb engine only those it has (its daily limits, close-only …: not the
+    single engine's caps or order pacing, which it does not read)."""
+    if engine != "arb":
+        return ENGINE_SPECS
+    have = engine_defaults("arb")
+    return tuple(sp for sp in ENGINE_SPECS if sp.name in have)
 
 
 def resolved(s: Strategy) -> dict:
     """The values the bot would run: the engine's defaults, the project's
     file, the strategy's file (the later winning), and the type's input
     defaults where nothing sets one."""
-    out = dict(engine_defaults())
+    out = dict(engine_defaults(s.engine))
     out.update(_project_literals(s.project_dir))
     own = literals.read_literals(s.settings_file)
     if s.manifest is not None:
@@ -643,6 +728,25 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
                                             help="the market the bot trades"),
                               source="project", options=symbol_choices(ws, s.project_dir)))
         shown_identity = tuple(n for n in IDENTITY if n != "SYMBOL_VENUE")
+        if s.cross:
+            # the hedge: a gateway of the type's platform (MT5, cTrader or an
+            # IBKR gateway's hedge side), then one of its hedge symbols
+            from .importer import hedge_choices, hedge_symbol_choices
+            hcur, hnames = hedge_choices(ws, s.project_dir)
+            market.append(Setting("HEDGE_GATEWAY", hcur, False, "Hedge gateway",
+                                  kind="hedge_gateway",
+                                  spec=ct.Input("HEDGE_GATEWAY", "choice", label="Hedge gateway",
+                                                choices=tuple(hnames), optional=True,
+                                                help="the gateway every fill is hedged on"),
+                                  source="project"))
+            # (the project's SYMBOL_MT5: the engine's name for its hedge symbol)
+            market.append(Setting("HEDGE_SYMBOL", str(proj.get("SYMBOL_MT5") or "") or None,
+                                  False, "Hedge symbol", kind="hedge_symbol",
+                                  spec=ct.Input("HEDGE_SYMBOL", "text", label="Hedge symbol",
+                                                optional=True,
+                                                help="what the hedge trades (MES202703)"),
+                                  source="project",
+                                  options=hedge_symbol_choices(ws, s.project_dir)))
     moved = market_inputs(s.manifest)
     for name in moved:                    # the type's other markets, under the symbol
         st = _input_setting(s.manifest.input(name), own)
@@ -662,7 +766,12 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
         if opts.get("network"):
             market.append(Setting("network", opts.get("network"), False,
                                   kind="identity", source="project"))
-    seen = set(IDENTITY) | {"STRATEGY_TYPE"}
+    if s.cross and ws is not None:
+        hopts = proj.get("MT5_CLIENT_OPTIONS")
+        if isinstance(hopts, dict) and hopts.get("gateway_port"):
+            market.append(Setting("hedge port", hopts.get("gateway_port"), False,
+                                  kind="identity", source="project"))
+    seen = set(IDENTITY) | {"STRATEGY_TYPE", "SYMBOL_MT5"}
     head = []
     # the name Main shows (the panel's, not the bot's: panel.json)
     head.append(Setting("NAME", s.label, not s.display_name, "Name", kind="name",
@@ -700,11 +809,11 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
     # the engine's own limits the type does not already declare as inputs,
     # less those it hides (manifest "hide_engine_settings": they keep the
     # engine's default; one the file sets shows under the file's other settings)
-    base = engine_defaults()
+    base = engine_defaults(s.engine)
     hidden = hidden_engine_settings(s.manifest)
     placed = engine_setting_sections(s.manifest)
     engine = []
-    for spec in ENGINE_SPECS:
+    for spec in engine_specs(s.engine):
         if spec.name in seen or spec.name in hidden:
             continue
         if spec.name in own:

@@ -374,7 +374,7 @@
       else if (s.message) t += `<span class="warn">   ${esc(s.message)}</span>`;
     }
     for (const w of s.warnings) t += `<span class="warn b">   ⚠ ${esc(w)}</span>`;
-    if (!s.assigned) t += '<span class="warn b">   UNASSIGNED: pick its GATEWAY and SYMBOL on Settings</span>';
+    if (!s.assigned) t += `<span class="warn b">   UNASSIGNED: pick its ${s.cross ? "GATEWAY, SYMBOL, HEDGE_GATEWAY and HEDGE_SYMBOL" : "GATEWAY and SYMBOL"} on Settings</span>`;
     const pending = forms.has(s.key) ? "unsaved settings: save or discard them first" : "";
     return `<span class="state" title="${esc(s.label)}">${t}</span>`
       + btn("strategy", s.key, "start", "Start", "", state === "stopped" && s.assigned && !pending,
@@ -542,8 +542,8 @@
     if (p) return "value" in p ? p.value : p.raw;
     return x.choices ? x.value : x.text;
   }
-  function gatewayShown(f, d) {
-    for (const sec of d.sections) for (const x of sec.settings) if (x.kind === "gateway") {
+  function gatewayShown(f, d, kind = "gateway") {
+    for (const sec of d.sections) for (const x of sec.settings) if (x.kind === kind) {
       const p = f && f.pending[x.rk];
       return p ? p.value : x.value;
     }
@@ -570,14 +570,19 @@
     const pend = f && f.pending[x.rk];
     const cls = pend ? "pending" : x.source !== "file" ? "dflt" : "";
     if (!x.editable) return `<span class="fixed" title="${esc(x.why || "")}">${esc(x.shown)}</span>`;
-    if (x.kind === "symbol") {
-      const gw = gatewayShown(f, d);
+    if (x.kind === "symbol" || x.kind === "hedge_symbol") {
+      // the symbol follows its gateway: the venue's markets, or the hedge
+      // gateway's hedge symbols (a Cross-Exchange strategy)
+      const hedge = x.kind === "hedge_symbol";
+      const gw = gatewayShown(f, d, hedge ? "hedge_gateway" : "gateway");
       if (!gw) return null;
-      const m = d.symbols[gw];
+      const m = (hedge ? d.hedge_symbols : d.symbols)[gw];
       const list = m && m.symbols;
+      const dl = hedge ? "dl-hsym" : "dl-sym";
       return `<input class="${cls}" data-rk="${esc(x.rk)}" value="${esc(v == null ? "" : v)}" autocomplete="off" spellcheck="false"`
-        + (list ? ` list="dl-sym" placeholder="type to filter ${list.length} markets"` : ' placeholder="the venue\'s symbol"') + ">"
-        + (list ? `<datalist id="dl-sym">${list.slice(0, 5000).map((s) => `<option value="${esc(s)}">`).join("")}</datalist>` : "");
+        + (list ? ` list="${dl}" placeholder="type to filter ${list.length} ${hedge ? "hedge symbols" : "markets"}"`
+          : ` placeholder="${hedge ? "the hedge symbol" : "the venue\'s symbol"}"`) + ">"
+        + (list ? `<datalist id="${dl}">${list.slice(0, 5000).map((s) => `<option value="${esc(s)}">`).join("")}</datalist>` : "");
     }
     if (x.markets) {
       const dl = "dl-" + x.rk.replace(/[^\w-]/g, "_");
@@ -651,7 +656,7 @@
     if (isSame) delete f.pending[x.rk]; else f.pending[x.rk] = entry;
     if (!Object.keys(f.pending).length) forms.delete(key);
     // GATEWAY moved: SYMBOL's list follows (the form redrawn); else only the marks
-    if (x.kind === "gateway") { formVersion++; syncStrategyForm(); }
+    if (x.kind === "gateway" || x.kind === "hedge_gateway") { formVersion++; syncStrategyForm(); }
     else {
       const on = !!(forms.get(key) && forms.get(key).pending[x.rk]);
       el.classList.toggle("pending", on);
@@ -1177,10 +1182,12 @@
   function templateLabel(t) {
     if (t.broken) return `<span class="err">✗ ${esc(t.label)}  (strategy.json unreadable)</span>`;
     if (!t.name) return `${esc(t.label)}  (zip)`;
-    let h = t.fav ? '<span class="warn b">★ </span>' : `<span class="${t.single ? "pos" : "dim"}">◆ </span>`;
-    h += `<span class="${t.single ? "b" : "dim"}">${esc(t.label)}</span>`;
-    if (!t.single) h += D("  Cross-Exchange");
-    else if (t.users) h += `<span class="pos">  ${t.users} on Main</span>`;
+    const ok = t.single || t.cross;
+    let h = t.fav ? '<span class="warn b">★ </span>' : `<span class="${ok ? "pos" : "dim"}">◆ </span>`;
+    h += `<span class="${ok ? "b" : "dim"}">${esc(t.label)}</span>`;
+    if (!ok) h += D("  not importable here");
+    else if (t.users) h += `<span class="pos">  ${t.users} on Main</span>` + (t.cross ? D("  Cross-Exchange") : "");
+    else if (t.cross) h += D("  Cross-Exchange");
     else if (t.state) h += D("  " + esc(t.state.split(" · ")[0]));
     if ((t.state || "").includes("other code")) h += '<span class="warn">  new code</span>';
     return h;
@@ -1253,13 +1260,15 @@
         + `<span class="${a.running ? "pos" : "dim"}">  ${a.running ? "running" : "stopped"}</span><span class="${a.live ? "pos" : "warn"}">  ${a.live ? "LIVE" : "DRY"}</span>\n`).join("");
     }
     if (d.update) t += '\n<span class="warn">Different code from the installed type: every project running it gets this code at its next start.</span>\n';
-    if (!d.single) {
-      right.innerHTML = `<div class="t">${t}\n<span class="warn">Cross-Exchange: this panel imports Single-Exchange strategies only.</span>\n</div>`;
+    if (!d.single && !d.cross) {
+      right.innerHTML = `<div class="t">${t}\n<span class="warn">This panel imports Single- and Cross-Exchange strategies only.</span>\n</div>`;
       return;
     }
     t += '\n<span class="hd">REQUIREMENTS</span>\n';
     t += D("Market   ") + esc(d.market) + (d.want ? D(`  (written on ${esc(d.want)})`) : "") + "\n";
-    t += D("Gateway  ") + esc(d.gateway) + "\n" + D("         both picked on Main → Settings once added") + "\n";
+    t += D("Gateway  ") + esc(d.gateway) + "\n";
+    if (d.cross) t += D("Hedge    ") + esc(d.hedge) + D("  every fill hedged there (Cross-Exchange)") + "\n";
+    t += D(d.cross ? "         all picked on Main → Settings once added" : "         both picked on Main → Settings once added") + "\n";
     if (d.required.length) t += D("You set  ") + d.required.map(esc).join("\n         ") + "\n";
     if (d.optional_n > 0) t += D(`         + ${d.optional_n} more with defaults`) + "\n";
     d.requirements.forEach((x, i) => { t += D(i ? "         " : "Also     ") + esc(x) + "\n"; });
@@ -1470,7 +1479,7 @@
     const link = (u) => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(String(u).replace(/^https?:\/\//, ""))}</a>`;
     let t = `<span class="h">${esc(a ? a.name : "Strategy Panel")}</span>` + D(`  ·  atjte ${esc(a ? a.version : "")}  ·  MIT`) + "\n"
       + `by <span class="h">${esc(a ? a.credit : "ATJ Research")}</span>\n\n`
-      + "The workspace's Single-Exchange strategies — one venue market, quoted by an imported strategy type's own code (atjte.sdk.single_exchange) — and the way to add one: \"New Strategy\" on Main imports a strategy package (a folder holding strategy.json and its code).\n\n"
+      + "The workspace's strategies — Single-Exchange (one venue market, quoted by an imported strategy type's own code: atjte.sdk.single_exchange) and Cross-Exchange (a venue market quoted off a hedge, every fill hedged on an MT5, cTrader or IBKR gateway: atjte.sdk.cross_exchange) — and the way to add one: \"New Strategy\" on Main imports a strategy package (a folder holding strategy.json and its code).\n\n"
       + hd("WHAT IT READS")
       + bullet("Bots", "each strategy's heartbeat (bot_state.json), report/ and log")
       + bullet("Gateways", "gateway.json, the heartbeat and the accounts each one publishes")

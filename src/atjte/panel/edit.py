@@ -182,10 +182,13 @@ def problem(s: data.Strategy, st: data.Setting, value: Any) -> Optional[str]:
 def live_problem(s: data.Strategy) -> Optional[str]:
     """Why the strategy cannot go LIVE as its files stand (None: it can)."""
     if not s.assigned:
-        return "pick its GATEWAY and SYMBOL first"
+        return ("pick its GATEWAY, SYMBOL, HEDGE GATEWAY and HEDGE SYMBOL first" if s.cross
+                else "pick its GATEWAY and SYMBOL first")
     values = data.resolved(s)
     errs = ct.check_values(s.manifest, values) if s.manifest is not None else []
-    needs = [n for n in LIVE_NEEDS
+    # the arb engine caps the position by the type's own inputs (no engine cap)
+    live_needs = ("MAX_DAILY_LOSS_USD",) if s.cross else LIVE_NEEDS
+    needs = [n for n in live_needs
              if not (n == "MAX_DAILY_LOSS_USD" and values.get("REQUIRE_DAILY_LOSS_LIMIT") is False)
              and not (n == "MAX_POSITION_UNITS" and values.get("REQUIRE_POSITION_CAP") is False)]
     errs += [f"{n}: a LIVE start needs it set" for n in needs
@@ -213,13 +216,17 @@ def save(s: data.Strategy, st: data.Setting, value: Any, read_digest: str) -> Pa
     if st.kind == "name":                  # the panel's own file: a running bot keeps on
         data.set_display_name(s.project_dir, value or "")
         return s.project_dir / data.PANEL_FILE
-    if st.kind in ("gateway", "symbol"):
+    if st.kind in ("gateway", "symbol", "hedge_gateway", "hedge_symbol"):
         # the project's file, not the strategy's: its gateway routing / market
         from . import importer
         from .. import workspace
         ws = workspace.from_root(s.project_dir.parent.parent)
         if st.kind == "gateway":
             return importer.switch_gateway(ws, s.project_dir, value or None)
+        if st.kind == "hedge_gateway":
+            return importer.switch_hedge(ws, s.project_dir, value or None)
+        if st.kind == "hedge_symbol":
+            return importer.set_hedge_symbol(ws, s.project_dir, value or None)
         return importer.set_symbol(ws, s.project_dir, value or None)
     if digest(s) != read_digest:
         raise ValueError("the settings file changed since this dialog read it: "

@@ -17,13 +17,14 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from atjte import custom_types as ct
 from atjte import workspace
 from atjte import reporting
 from atjte.literals import read_literals
-from atjte.panel import bars, data, edit, feed, importer, packages, prefs
+from atjte.panel import bars, data, edit, feed, hl_ctx, importer, packages, prefs
 
 SAMPLES = Path(ct.__file__).resolve().parent / "samples" / "strategy_types"
 SYMBOL = "BTC/USDC:USDC"                     # the mid_maker sample's venue leg
@@ -59,6 +60,11 @@ class PanelBase(unittest.TestCase):
         os.environ["ATJTE_WORKSPACES_FILE"] = str(self.tmp / "workspaces.json")
         self.ws_root = self.tmp / "ws_root"
         os.environ["ATJTE_WORKSPACES_ROOT"] = str(self.ws_root)
+        # Hyperliquid's public figures (the POSITIONS table): never the network
+        hl_ctx.reset()
+        off = mock.patch.object(hl_ctx, "fetch", side_effect=OSError("offline in tests"))
+        off.start()
+        self.addCleanup(off.stop)
 
     def tearDown(self) -> None:
         for k, v in self._env.items():
