@@ -828,7 +828,8 @@ def set_symbol(ws, project_dir: Path, symbol: Optional[str]) -> Path:
         return proj
     g = project_gateway(ws, project_dir)
     if g is None:
-        raise ValueError("pick its GATEWAY first: the symbol is one of that gateway's markets")
+        raise ValueError(f"pick its {data.gateway_name(bool(type_hedge(ws, project_dir)))} "
+                         f"first: the symbol is one of that gateway's markets")
     leg = _project_leg(ws, project_dir)
     if not ct.symbol_supported(leg, symbol):
         raise ValueError("the strategy runs only on "
@@ -1016,7 +1017,7 @@ def set_hedge_symbol(ws, project_dir: Path, symbol: Optional[str]) -> Path:
         return proj
     e = project_hedge(ws, project_dir)
     if e is None:
-        raise ValueError("pick its HEDGE GATEWAY first: the hedge symbol is one of its symbols")
+        raise ValueError("pick its HEDGE_GATEWAY first: the hedge symbol is one of its symbols")
     if e.symbols is not None and symbol not in e.symbols:
         raise ValueError(f"{symbol} is not a hedge symbol of {e.gateway.name}"
                          + (f" ({', '.join(e.symbols)})" if e.symbols else ""))
@@ -1095,7 +1096,8 @@ def preset_market(ws, project_dir: Path, p: presets.Preset) -> str:
     strategy unassigned. Returns what happened, for the user."""
     sym = p.symbol
     if not sym:
-        return "under Unassigned: pick its GATEWAY and SYMBOL on its Settings tab"
+        return (f"under Unassigned: pick its {data.picks(bool(type_hedge(ws, project_dir)))} "
+                f"on its Settings tab")
     project_dir = Path(project_dir)
     leg = _project_leg(ws, project_dir)
     if not ct.symbol_supported(leg, sym):
@@ -1125,7 +1127,8 @@ def preset_market(ws, project_dir: Path, p: presets.Preset) -> str:
                                {"EXCHANGE_ID": repr(ex), "SYMBOL_VENUE": repr(sym)})
     why = (f"{len(fits)} gateways can trade {sym}" if fits
            else f"no gateway here can take {sym}")
-    return f"under Unassigned ({why}): pick its GATEWAY on its Settings tab"
+    return (f"under Unassigned ({why}): pick its "
+            f"{data.gateway_name(bool(type_hedge(ws, project_dir)))} on its Settings tab")
 
 
 def add_preset(ws, src: Path, p: presets.Preset) -> tuple[Path, list[str]]:

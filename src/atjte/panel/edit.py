@@ -182,8 +182,7 @@ def problem(s: data.Strategy, st: data.Setting, value: Any) -> Optional[str]:
 def live_problem(s: data.Strategy) -> Optional[str]:
     """Why the strategy cannot go LIVE as its files stand (None: it can)."""
     if not s.assigned:
-        return ("pick its GATEWAY, SYMBOL, HEDGE GATEWAY and HEDGE SYMBOL first" if s.cross
-                else "pick its GATEWAY and SYMBOL first")
+        return f"pick its {data.picks(s.cross)} first"
     values = data.resolved(s)
     errs = ct.check_values(s.manifest, values) if s.manifest is not None else []
     # the arb engine caps the position by the type's own inputs (no engine cap)

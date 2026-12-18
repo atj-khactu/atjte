@@ -639,6 +639,23 @@ def market_input_choices(ws, s: Strategy, name: str) -> Optional[list[str]]:
                    if not kinds or _kind_of(r) in kinds or not _kind_of(r)})
 
 
+#: a Cross-Exchange strategy's two legs on Settings: the QUOTE leg (the
+#: venue it quotes on) and the HEDGE leg (where every fill is hedged)
+QUOTE_GATEWAY, QUOTE_SYMBOL = "QUOTE_GATEWAY", "QUOTE_SYMBOL"
+
+
+def picks(cross: bool) -> str:
+    """The Settings picks a strategy needs before it can start, for the
+    user: its gateway and symbol, and a Cross-Exchange one's hedge."""
+    return (f"{QUOTE_GATEWAY}, {QUOTE_SYMBOL}, HEDGE_GATEWAY and HEDGE_SYMBOL" if cross
+            else "GATEWAY and SYMBOL")
+
+
+def gateway_name(cross: bool) -> str:
+    """What Settings calls the venue's gateway."""
+    return QUOTE_GATEWAY if cross else "GATEWAY"
+
+
 def symbol_name(m) -> str:
     """What the Market section calls the strategy's symbol (manifest
     ``symbol_name``, e.g. SPOT_SYMBOL beside a PERP_SYMBOL): SYMBOL."""
@@ -716,16 +733,23 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
         # of that gateway's markets; the venue, account and market kind follow
         from .importer import gateway_choices, symbol_choices
         cur, names = gateway_choices(ws, s.project_dir)
-        market.append(Setting("GATEWAY", cur, False, "Gateway", kind="gateway",
-                              spec=ct.Input("GATEWAY", "choice", label="Gateway",
+        # a Cross-Exchange strategy's venue is its QUOTE leg (beside its hedge leg)
+        gname = gateway_name(s.cross)
+        glabel = "Quote gateway" if s.cross else "Gateway"
+        market.append(Setting(gname, cur, False, glabel, kind="gateway",
+                              spec=ct.Input(gname, "choice", label=glabel,
                                             choices=tuple(names), optional=True,
-                                            help="the gateway the bot trades through"),
+                                            help=("the gateway of the venue the bot quotes on"
+                                                  if s.cross else
+                                                  "the gateway the bot trades through")),
                               source="project"))
         sym = str(proj.get("SYMBOL_VENUE") or "") or None
-        sname = symbol_name(s.manifest)
-        market.append(Setting(sname, sym, False, "Symbol", kind="symbol",
-                              spec=ct.Input(sname, "text", label="Symbol", optional=True,
-                                            help="the market the bot trades"),
+        sname = QUOTE_SYMBOL if s.cross else symbol_name(s.manifest)
+        slabel = "Quote symbol" if s.cross else "Symbol"
+        market.append(Setting(sname, sym, False, slabel, kind="symbol",
+                              spec=ct.Input(sname, "text", label=slabel, optional=True,
+                                            help=("the market the bot quotes" if s.cross
+                                                  else "the market the bot trades")),
                               source="project", options=symbol_choices(ws, s.project_dir)))
         shown_identity = tuple(n for n in IDENTITY if n != "SYMBOL_VENUE")
         if s.cross:

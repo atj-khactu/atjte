@@ -68,7 +68,26 @@ class CrossExchangeTests(PanelBase):
         self.assertEqual(lit["ENGINE"], "arb")
         self.assertEqual((lit["SYMBOL_MT5"], lit["MT5_CLIENT"], lit["SIZE_UNIT"]), ("", "", "units"))
         self.assertGreaterEqual(lit["MT5_MAGIC"], importer.MT5_MAGIC_BASE)
-        self.assertIn("pick its GATEWAY, SYMBOL, HEDGE GATEWAY", edit.live_problem(s))
+        self.assertIn("pick its QUOTE_GATEWAY, QUOTE_SYMBOL, HEDGE_GATEWAY and HEDGE_SYMBOL",
+                      edit.live_problem(s))
+
+    def test_the_two_legs_are_the_quote_and_the_hedge(self):
+        """A pair trade's Settings name its legs: QUOTE_GATEWAY / QUOTE_SYMBOL
+        (the venue it quotes on) and HEDGE_GATEWAY / HEDGE_SYMBOL."""
+        s = self.imported()
+        legs = {x.kind: x.name for x in self.form_rows(s).values()
+                if x.kind in ("gateway", "symbol", "hedge_gateway", "hedge_symbol")}
+        self.assertEqual(legs, {"gateway": "QUOTE_GATEWAY", "symbol": "QUOTE_SYMBOL",
+                                "hedge_gateway": "HEDGE_GATEWAY", "hedge_symbol": "HEDGE_SYMBOL"})
+        with self.assertRaises(ActionError) as e:      # a symbol before its gateway
+            webactions.strategy_save(self.ws, {"id": s.key, "digest": edit.digest(s),
+                                               "changes": {"Strategy:QUOTE_SYMBOL": {"raw": PERP}}})
+        self.assertIn("pick a QUOTE_GATEWAY first", str(e.exception))
+        s = self.assign(s)
+        self.assertTrue(s.assigned)
+        self.assertEqual({x.name: x.value for x in self.form_rows(s).values()
+                          if x.name in ("QUOTE_GATEWAY", "QUOTE_SYMBOL")},
+                         {"QUOTE_GATEWAY": "hl_main", "QUOTE_SYMBOL": PERP})
 
     def test_settings_pick_the_hedge_gateway_and_symbol(self):
         s = self.imported()

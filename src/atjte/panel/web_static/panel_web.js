@@ -374,7 +374,7 @@
       else if (s.message) t += `<span class="warn">   ${esc(s.message)}</span>`;
     }
     for (const w of s.warnings) t += `<span class="warn b">   ⚠ ${esc(w)}</span>`;
-    if (!s.assigned) t += `<span class="warn b">   UNASSIGNED: pick its ${s.cross ? "GATEWAY, SYMBOL, HEDGE_GATEWAY and HEDGE_SYMBOL" : "GATEWAY and SYMBOL"} on Settings</span>`;
+    if (!s.assigned) t += `<span class="warn b">   UNASSIGNED: pick its ${s.cross ? "QUOTE_GATEWAY, QUOTE_SYMBOL, HEDGE_GATEWAY and HEDGE_SYMBOL" : "GATEWAY and SYMBOL"} on Settings</span>`;
     const pending = forms.has(s.key) ? "unsaved settings: save or discard them first" : "";
     return `<span class="state" title="${esc(s.label)}">${t}</span>`
       + btn("strategy", s.key, "start", "Start", "", state === "stopped" && s.assigned && !pending,
@@ -616,7 +616,7 @@
           + (x.source !== "file" ? `\n(${x.source})` : "");
         const ed = editor(f, d, x);
         h += `<tr><td class="nm${pend ? " pending" : ""}${x.missing ? " missing" : ""}" title="${esc(help.trim())}">${esc(x.name)}</td>`
-          + (ed == null ? '<td class="ed"></td><td class="hint warn">pick a GATEWAY first</td>' : `<td class="ed">${ed}</td><td class="hint"></td>`) + "</tr>";
+          + (ed == null ? `<td class="ed"></td><td class="hint warn">pick a ${x.kind === "hedge_symbol" ? "HEDGE_GATEWAY" : d.cross ? "QUOTE_GATEWAY" : "GATEWAY"} first</td>` : `<td class="ed">${ed}</td><td class="hint"></td>`) + "</tr>";
       }
     }
     h += "</table>";
@@ -1694,7 +1694,7 @@
       case "form-save": if (key) saveForm(key); break;
       case "form-discard": if (key) { forms.delete(key); formVersion++; syncStrategyForm(); drawRight(); } break;
       case "duplicate":
-        if (s) openDlg({ title: `Duplicate ${esc(s.label)}?`, html: "<p>A new project with the same settings, in DRY RUN, under Unassigned (pick its GATEWAY and SYMBOL on its Settings tab).</p>",
+        if (s) openDlg({ title: `Duplicate ${esc(s.label)}?`, html: `<p>A new project with the same settings, in DRY RUN, under Unassigned (pick its ${s.cross ? "QUOTE_GATEWAY, QUOTE_SYMBOL, HEDGE_GATEWAY and HEDGE_SYMBOL" : "GATEWAY and SYMBOL"} on its Settings tab).</p>`,
           go: "Duplicate", run: () => send({ what: "strategy", action: "duplicate", id: key }) });
         break;
       case "save-preset":

@@ -116,7 +116,7 @@ def _hedge_symbol_problem(ws, s: data.Strategy, gw: Optional[str], value) -> Opt
     if not value:
         return None
     if not gw:
-        return "pick a HEDGE GATEWAY first"
+        return "pick a HEDGE_GATEWAY first"
     m = importer.hedge_symbol_choices(ws, s.project_dir).get(gw)
     if m is not None and m.symbols is not None and value not in m.symbols:
         who = (getattr(m, "taken", None) or {}).get(value)
@@ -132,7 +132,7 @@ def _symbol_problem(ws, s: data.Strategy, gw: Optional[str], value) -> Optional[
     if not value:
         return None
     if not gw:
-        return "pick a GATEWAY first"
+        return f"pick a {data.gateway_name(s.cross)} first"
     m = importer.symbol_choices(ws, s.project_dir).get(gw)
     if m is not None and m.symbols is not None and value not in m.symbols:
         who = (getattr(m, "taken", None) or {}).get(value)
@@ -264,7 +264,7 @@ def strategy_duplicate(ws, body: dict) -> str:
     except ValueError as e:
         raise ActionError(str(e)) from None
     return (f"{s.project} duplicated as {dest.parent.parent.name}: the same settings, in DRY "
-            f"RUN, under Unassigned (pick its GATEWAY and SYMBOL in its Settings).")
+            f"RUN, under Unassigned (pick its {data.picks(s.cross)} in its Settings).")
 
 
 def strategy_remove(ws, body: dict) -> str:
@@ -330,8 +330,7 @@ def template_add(ws, body: dict) -> str:
         dest = importer.add(ws, e.path)
     except Exception as x:                                   # noqa: BLE001
         raise ActionError(str(x)) from None
-    picks = ("GATEWAY, SYMBOL, HEDGE GATEWAY and HEDGE SYMBOL"
-             if (e.package.base == importer.CROSS) else "GATEWAY and SYMBOL")
+    picks = data.picks(e.package.base == importer.CROSS)
     return (f"Added as {dest.parent.parent.name}/{dest.name}, in DRY RUN, under Unassigned: "
             f"pick its {picks} in its Settings.")
 
@@ -395,8 +394,7 @@ def template_import(ws, body: dict) -> str:
         dest = importer.run(ws, e.path, digest, name)
     except Exception as x:                                   # noqa: BLE001
         raise ActionError(str(x)) from None
-    picks = ("GATEWAY, SYMBOL, HEDGE GATEWAY and HEDGE SYMBOL" if chk.cross
-             else "GATEWAY and SYMBOL")
+    picks = data.picks(chk.cross)
     return (f"Imported as {dest.parent.parent.name}/{dest.name}, in DRY RUN, under "
             f"Unassigned: pick its {picks} in its Settings.")
 

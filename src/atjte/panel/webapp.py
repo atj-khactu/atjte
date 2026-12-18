@@ -126,7 +126,8 @@ def _strategy(s: data.Strategy, st: dict, gateway: Optional[str], period: dict,
         ccy, day_src = quote_ccy(s.symbol), "bot"
     return {"key": s.key, "label": s.label, "type": s.type_label,
             "market": s.market, "gateway": gateway or "",
-            "assigned": s.assigned, "running": bool(st.get("running")),
+            "assigned": s.assigned, "cross": bool(getattr(s, "cross", False)),
+            "running": bool(st.get("running")),
             "state": strategy_state(s, st),
             "live": bool(st.get("live")), "quoting": st.get("quoting"),
             "message": str(st.get("message") or "")[:200],
@@ -493,10 +494,8 @@ def strategy_action(ws, key: str, action: str, mode: str = "") -> str:
     if state != "stopped":
         raise ActionError(f"{s.label} is {state}")
     if not s.assigned:
-        raise ActionError(f"{s.label} has no gateway and symbol yet: pick them in its "
-                          f"Settings first" if not getattr(s, "cross", False) else
-                          f"{s.label} needs its gateway, symbol, hedge gateway and hedge "
-                          f"symbol: pick them in its Settings first")
+        raise ActionError(f"{s.label} is unassigned: pick its "
+                          f"{data.picks(bool(getattr(s, 'cross', False)))} in its Settings first")
     live = "LIVE" if s.live_setting else "DRY"
     if mode != live:
         raise ActionError(f"{s.label} is set to {live} now, not {mode or '—'}: reload and "
