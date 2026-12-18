@@ -149,9 +149,10 @@
       el.innerHTML = failed ? `<span class="err">✕ ${esc(failed)}</span>` : D("reading the workspace…");
       return;
     }
-    const totals = doc.accounts.filter((a) => a.total);
-    let h = D("equity ") + (totals.length ? totals.map((t) => `<b>${fmt(t.equity)}</b>${D(" " + esc(t.ccy))}`).join(D("  +  ")) : "<b>—</b>");
-    h += D("   unrealized ") + (totals.length ? totals.map((t) => signed(t.upnl)).join(" ") : signed(null));
+    // the accounts' NAV and uPnL in the base currency (the Settings tab's)
+    const base = doc.base || { ccy: "USD", nav: null, upnl: null };
+    let h = D("equity ") + `<b>${fmt(base.nav)}</b>${D(" " + esc(base.ccy))}`;
+    h += D("   unrealized ") + signed(base.upnl);
     const st = doc.strategies, gws = doc.gateways;
     h += D("   │   bots ") + `${st.filter((s) => s.running).length}/${st.length}`;
     h += D("   gateways ") + `${gws.filter((g) => g.running).length}/${gws.length}`;
@@ -212,37 +213,28 @@
     $("ov-strat-body").innerHTML = h + "</tbody></table>";
   }
 
-  // an account's two lines (account_cells): "● name" and its equity, then free · margin ·
-  // uPnL · orders · positions, dim; a rule; the totals
+  // the accounts: one line each, "● name" and its NAV in the base currency (the
+  // Settings tab's); a rule; the total. An account's details are its own view (a click).
   function drawAccounts() {
-    const sel = route().sel;
-    // the equity's currency padded, so the figures line up on the right
-    const cw = Math.max(0, ...doc.accounts.map((a) => (a.ccy || "").length));
-    const eq = (a) => `<span class="eq"><b>${a.unpriced.length ? "≈ " : ""}${fmt(a.equity)}</b> <span class="muted">${esc(pad(a.ccy || "", cw))}</span></span>`;
-    let h = "", any = false, ruled = false;
+    const sel = route().sel, base = doc.base || { ccy: "USD", nav: null, missing: [], unpriced: [] };
+    const nav = (v, approx) => `<span class="eq"><b>${approx ? "≈ " : ""}${fmt(v)}</b> <span class="muted">${esc(base.ccy)}</span></span>`;
+    let h = "", any = false;
     for (const a of doc.accounts) {
-      if (a.total) {
-        if (any && !ruled) h += "<hr>";
-        ruled = true;
-        h += `<div class="acct tot"><div class="l1"><span class="nm">Total</span>${eq(a)}</div></div>`;
-        continue;
-      }
+      if (a.total) continue;
       any = true;
       const key = "a:" + a.key, warn = a.stale || a.errors.length;
-      const bits = [D("free ") + `<b>${fmt(a.free)}</b>`];
-      if (a.spot) { if (a.in_orders) bits.push(D("in orders ") + `<b>${fmt(a.in_orders)}</b>`); }
-      else if (a.used) bits.push(D("margin ") + `<b>${fmt(a.used)}</b>`);
-      let l2 = bits.join(D(" · "));
-      if (a.upnl != null) l2 += D(" · uPnL ") + signed(a.upnl);
-      if (a.orders_n) l2 += D(" · " + plural(a.orders_n, "order"));
-      if (a.positions_n) l2 += D(" · " + plural(a.positions_n, "position"));
-      else if (a.positions_n != null && !a.spot) l2 += D(" · flat");
-      if (a.errors.length) l2 += `<span class="warn"> · read errors: ${esc(a.errors.join(", "))}</span>`;
-      else if (a.stale) l2 += '<span class="warn"> · stale</span>';
-      h += `<div class="acct row${sel === key ? " cur" : ""}" data-key="${esc(key)}"><div class="l1"><span class="nm"><span class="${warn ? "warn" : "pos"}">●</span> <b>${esc(a.name)}</b></span>${eq(a)}</div>`
-        + `<div class="l2">${l2}</div></div>`;
+      const why = a.errors.length ? `read errors: ${a.errors.join(", ")}` : a.stale ? "stale" : "";
+      const tip = a.nav_base == null && a.equity != null ? `no ${a.ccy}→${base.ccy} rate` : why;
+      h += `<div class="acct row${sel === key ? " cur" : ""}" data-key="${esc(key)}"${tip ? ` title="${esc(tip)}"` : ""}>`
+        + `<div class="l1"><span class="nm"><span class="${warn ? "warn" : "pos"}">●</span> <b>${esc(a.name)}</b></span>`
+        + `${nav(a.nav_base, a.unpriced.length)}</div></div>`;
     }
     if (!any) h += `<div class="acct">${D("no running gateway publishes an account")}</div>`;
+    else {
+      const note = base.missing.length ? ` title="${esc("left out: no rate for " + base.missing.join(", "))}"` : "";
+      h += `<hr><div class="acct tot"${note}><div class="l1"><span class="nm">Total${base.missing.length ? D(" (partial)") : ""}</span>`
+        + `${nav(base.nav, base.unpriced.length)}</div></div>`;
+    }
     $("ov-acct-body").innerHTML = h;
   }
 
@@ -1368,7 +1360,10 @@
       + `<div class="note-p">Everything here is this workspace's: its strategies/, data/, gateways/, strategy_types/ and env/. Bots and gateways that run elsewhere are not stopped by a switch. A new workspace is made by name in ${esc(s.home)}.\n\nThis one: ${esc(s.workspace)}</div>`;
     h += '<div class="h gap">DISPLAY</div><div class="ln"><b>Font size</b>' + D("  (pixels, the browser version)") + "</div>"
       + `<div class="ln tight fsz">${(s.font_sizes || []).map((z) => `<span data-cmd="fs" data-size="${z}" class="${z === s.font_size ? "on" : ""}">${z}</span>`).join("")}</div>`
-      + '<div class="note-p">Click a size: it is saved for every browser tab and this page reloads at it.</div>';
+      + '<div class="note-p">Click a size: it is saved for every browser tab and this page reloads at it.</div>'
+      + '<div class="ln"><b>Base currency</b>' + D("  (the accounts' NAV and the totals on Main)") + "</div>"
+      + `<div class="ln tight fsz">${(s.base_ccys || []).map((c) => `<span data-cmd="base-ccy" data-ccy="${esc(c)}" class="${c === s.base_ccy ? "on" : ""}">${esc(c)}</span>`).join("")}</div>`
+      + '<div class="note-p">Each account\'s NAV is converted at the rate its gateway keeps with the day\'s NAV (OKX\'s own), or at a running bot\'s mid on a USD coin / that currency (e.g. USDC/EUR). The USD stable coins count as USD.</div>';
     h += '<div class="h gap">TIME</div>'
       + `<div class="ln"><span class="lbl">Timezone</span><input id="tz-in" list="dl-tz" value="${esc(s.timezone)}" placeholder="type a city to find it (empty: ${esc(s.tz_local)})" autocomplete="off" spellcheck="false">`
       + `<datalist id="dl-tz">${s.timezones.map((z) => `<option value="${esc(z)}">`).join("")}</datalist></div>`
@@ -1760,6 +1755,12 @@
         const size = Number(b.dataset.size);
         if (setDoc && size === setDoc.font_size) break;
         send({ what: "settings", action: "font_size", size }, () => setTimeout(() => location.reload(), 300));
+        break;
+      }
+      case "base-ccy": {
+        const ccy = b.dataset.ccy;
+        if (setDoc && ccy === setDoc.base_ccy) break;
+        send({ what: "settings", action: "base_ccy", ccy }, () => { loadSettings(); load(); });
         break;
       }
       case "nt-on": send({ what: "notify", action: "set", channel: b.dataset.ch, on: b.dataset.on === "true" }, () => loadSettings()); break;

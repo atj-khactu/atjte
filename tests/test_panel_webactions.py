@@ -276,6 +276,21 @@ class FontSizeTests(PanelBase):
         self.assertEqual(webapp.settings_page(self.ws)["font_size"], 18)
 
 
+class BaseCurrencyTests(PanelBase):
+    def test_the_base_currency(self):
+        from atjte.panel import prefs
+        page = webapp.settings_page(self.ws)
+        self.assertEqual((page["base_ccy"], page["base_ccys"]), ("USD", ["USD", "EUR"]))
+        webactions.run(self.ws, {"what": "settings", "action": "base_ccy", "ccy": "eur"})
+        self.assertEqual(prefs.base_currency(self.ws), "EUR")
+        for bad in ("JPY", "", None):
+            with self.assertRaises(ActionError):
+                webactions.run(self.ws, {"what": "settings", "action": "base_ccy", "ccy": bad})
+        self.assertEqual(webapp.settings_page(self.ws)["base_ccy"], "EUR")
+        doc = webapp.Snapshots().snapshot(self.ws)
+        self.assertEqual(doc["base"]["ccy"], "EUR")
+
+
 class AddressMaskTests(PanelBase):
     MAIN = "0x0d9ffA4dd9e79e8c33F73716A6BE333f6fF6584E"
     SUB = "0x6a3ded3667cecc80b6c961c77881d72fae13ebad"

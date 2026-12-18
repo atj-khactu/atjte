@@ -274,6 +274,43 @@ class DataTests(PanelBase):
         self.assertEqual(totals["EUR"]["upnl"], -1.0)
         self.assertEqual(data.for_venue(gws, "hyperliquid")[0].name, "hl_main")
 
+    def test_the_nav_in_one_base_currency(self):
+        """Every account's NAV in the Settings tab's base currency: OKX's own
+        rate (usd_per with its day's NAV), a bot's live mid wins; a margin
+        account with no equity (Hyperliquid) is valued at margin.total."""
+        from types import SimpleNamespace as NS
+        okx = NS(name="OKX", kind="ccxt", accounts_doc={"t": 0, "accounts": [
+            {"account": "main", "equity": 1072.3, "equity_ccy": "USD",
+             "balances": [{"currency": "EUR", "total": 500.0}, {"currency": "USDC", "total": 536.15}],
+             "margin": {"currency": "USDC", "total": 536.15}, "summary": {"upnl": -10.723},
+             "nav_day": {"usd_per": {"USDC": 1.0, "EUR": 1.0723}}}]})
+        hl = NS(name="HL", kind="hyperliquid", accounts_doc={"t": 0, "accounts": [
+            {"account": "sub", "balances": [{"currency": "USDC", "total": 6159.42}],
+             "margin": {"currency": "USDC", "used": 136.4, "free": 6023.0, "total": 6159.42},
+             "positions": [{"symbol": "x"}], "summary": {"upnl": 2.8, "positions": 1}}]})
+        jp = NS(name="JP", kind="ibkr", accounts_doc={"t": 0, "accounts": [
+            {"account": "main", "equity": 1000.0, "equity_ccy": "JPY"}]})
+        rows = data.account_rows([okx, hl])
+        self.assertEqual(rows[1]["equity"], 6159.42)                    # margin.total
+        rates = data.usd_rates([okx, hl])
+        self.assertEqual(rates["EUR"], 1.0723)
+        b = data.in_base(rows, "USD", rates)
+        self.assertAlmostEqual(b["nav"], 1072.3 + 6159.42)
+        b = data.in_base(rows, "EUR", rates)
+        self.assertAlmostEqual(rows[0]["nav_base"], 1000.0)
+        self.assertAlmostEqual(b["nav"], 1000.0 + 6159.42 / 1.0723)
+        self.assertAlmostEqual(b["upnl"], -10.0 + 2.8 / 1.0723)
+        self.assertEqual(b["missing"], [])
+        # a bot's live mid on USDC/EUR (EUR per USDC) wins over the day's rate
+        live = data.usd_rates([okx], {"OKX": {"USDC": (0.9, "EUR")}})
+        self.assertAlmostEqual(live["EUR"], 1 / 0.9)
+        # a currency with no rate: that account is left out, and named
+        rows = data.account_rows([okx, jp])
+        b = data.in_base(rows, "EUR", data.usd_rates([okx, jp]))
+        self.assertEqual(b["missing"], ["JPY"])
+        self.assertIsNone(rows[1]["nav_base"])
+        self.assertAlmostEqual(b["nav"], 1000.0)
+
     def test_a_spot_account_is_valued_from_its_balances(self):
         bal = [{"currency": "USDC", "total": 138.11, "used": 47.95},
                {"currency": "BTC", "total": 0.002, "used": 0.0005},

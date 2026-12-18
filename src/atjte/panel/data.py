@@ -1038,6 +1038,10 @@ def account_rows(gws: list[Gateway], marks: Optional[dict] = None) -> list[dict]
             spot = (equity is None and bool(bal) and not (a.get("positions") or [])
                     and not summ.get("positions"))
             sv = spot_value(bal, ccy, (marks or {}).get(g.name) or {}) if spot else None
+            # no equity from the venue: the margin account's value (Hyperliquid
+            # publishes its accountValue there, uPnL included)
+            if equity is None and not spot:
+                equity = _num(margin.get("total"))
             rows.append({"name": f"{g.name} · {a.get('account') or '—'}", "ccy": ccy,
                          "key": f"{g.name}/{a.get('account') or ''}", "gateway": g.name,
                          "kind": g.kind, "t": _num(doc.get("t")), "raw": a,
@@ -1061,6 +1065,66 @@ def account_rows(gws: list[Gateway], marks: Optional[dict] = None) -> list[dict]
                        "equity": sum(eq) if eq else None, "upnl": sum(up) if up else None,
                        "unpriced": sorted({c for r in rs for c in (r.get("unpriced") or [])})})
     return rows + totals
+
+
+def usd_rates(gws: list[Gateway], marks: Optional[dict] = None) -> dict:
+    """USD per unit of each currency the panel can price: the USD stable
+    coins 1:1, the rates a gateway keeps with its day's NAV (``usd_per``,
+    OKX's own), then a running bot's mid on a market between a USD coin and
+    that currency (live, so it wins), e.g. USDC/EUR."""
+    rates = {c: 1.0 for c in USD_LIKE}
+    for g in gws:
+        for a in (g.accounts_doc or {}).get("accounts") or []:
+            for c, v in ((a.get("nav_day") or {}).get("usd_per") or {}).items():
+                v = _num(v)
+                if v and v > 0 and str(c).upper() not in USD_LIKE:
+                    rates[str(c).upper()] = v
+    for m in (marks or {}).values():
+        for base, (mid, quote) in m.items():
+            if not mid or mid <= 0:
+                continue
+            if base in USD_LIKE and quote not in USD_LIKE:
+                rates[quote] = 1.0 / mid
+            elif quote in USD_LIKE and base not in USD_LIKE:
+                rates[base] = mid
+    return rates
+
+
+def to_base(value: Optional[float], ccy: str, base: str, rates: dict) -> Optional[float]:
+    """*value* in *ccy* as *base* (through USD); None when either has no rate."""
+    if value is None:
+        return None
+    if _same_money(ccy or "", base):
+        return value
+    frm, to = rates.get((ccy or "").upper()), rates.get(base.upper())
+    if not frm or not to:
+        return None
+    return value * frm / to
+
+
+def in_base(rows: list[dict], base: str, rates: dict) -> dict:
+    """The accounts of :func:`account_rows` in ONE currency: each account's
+    NAV and uPnL as *base* (``nav_base`` / ``upnl_base`` set on the row),
+    and their sums. ``missing``: the currencies with no rate (their accounts
+    are left out of the sums)."""
+    nav = upnl = 0.0
+    any_nav = any_upnl = False
+    missing = set()
+    for r in rows:
+        if r.get("total"):
+            continue
+        r["nav_base"] = to_base(r.get("equity"), r.get("ccy") or "", base, rates)
+        r["upnl_base"] = to_base(r.get("upnl"), r.get("ccy") or "", base, rates)
+        if r.get("equity") is not None and r["nav_base"] is None:
+            missing.add((r.get("ccy") or "?").upper())
+        if r["nav_base"] is not None:
+            nav, any_nav = nav + r["nav_base"], True
+        if r["upnl_base"] is not None:
+            upnl, any_upnl = upnl + r["upnl_base"], True
+    return {"ccy": base, "nav": nav if any_nav else None, "upnl": upnl if any_upnl else None,
+            "missing": sorted(missing),
+            "unpriced": sorted({c for r in rows if not r.get("total")
+                                for c in (r.get("unpriced") or [])})}
 
 
 # ── daily NAV snapshots ──────────────────────────────────────────────────────

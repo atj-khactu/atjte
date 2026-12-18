@@ -23,7 +23,7 @@ import time
 from typing import Optional
 
 from .. import clock as _clock
-from . import brand, data
+from . import brand, data, prefs
 
 #: month / year to date and the daily PnL are read again after this (seconds)
 SLOW_REFRESH_S = 60.0
@@ -92,7 +92,10 @@ class Snapshots:
         tz = _clock.zone(ws)
         today = _clock.day_key(tz=tz)
         slow = self._slow_figures(ws, strats)
-        accounts = data.account_rows(gws, data.spot_marks(strats, status, sgw))
+        marks = data.spot_marks(strats, status, sgw)
+        accounts = data.account_rows(gws, marks)
+        # every account's NAV in the Settings tab's base currency, and the total
+        base = data.in_base(accounts, prefs.base_currency(ws), data.usd_rates(gws, marks))
         rows = [_strategy(s, status[k], sgw.get(k), slow["period"].get(k) or {}, today)
                 for k, s in strats.items()]
         # ws_root: the chart's /api/chart names the same workspace (a known one)
@@ -100,6 +103,7 @@ class Snapshots:
                 "strategies": rows, "totals": pnl_totals(rows),
                 "gateways": [_gateway(g) for g in gws],
                 "accounts": [_account(r, now) for r in accounts],
+                "base": base,
                 "daily": slow["daily"][-PNL_DAYS:],
                 "daily_by_ccy": {c: rows[-PNL_DAYS:] for c, rows in
                                  (slow.get("daily_by_ccy") or {}).items()},
@@ -161,6 +165,7 @@ def _account(r: dict, now: float) -> dict:
             "key": str(r.get("key") or ""),
             "account": str(a.get("account") or ""), "kind": r.get("kind"),
             "ccy": r.get("ccy") or "", "equity": r.get("equity"), "spot": bool(r.get("spot")),
+            "nav_base": r.get("nav_base"), "upnl_base": r.get("upnl_base"),
             "free": r.get("free"), "used": r.get("used"), "in_orders": r.get("in_orders"),
             "upnl": r.get("upnl"), "level": data._num(margin.get("level")),
             "leverage": data._num(margin.get("leverage")),
@@ -568,6 +573,7 @@ def settings_page(ws) -> dict:
            "tz_local": clock.label(None),
            "timezones": list(settings_io.available_timezones()),
            "font_size": prefs.font_size(ws), "font_sizes": list(prefs.FONT_SIZES),
+           "base_ccy": prefs.base_currency(ws), "base_ccys": list(prefs.BASE_CURRENCIES),
            "notify": None}
     try:
         from .. import notify

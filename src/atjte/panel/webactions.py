@@ -662,6 +662,17 @@ def set_font_size(ws, body: dict) -> str:
     return f"Font size {size} px."
 
 
+def set_base_currency(ws, body: dict) -> str:
+    """The Settings tab's base currency: the accounts' NAV and the totals
+    are shown in it."""
+    from . import prefs
+    try:
+        prefs.set_base_currency(ws, str(body.get("ccy") or ""))
+    except (ValueError, OSError) as e:
+        raise ActionError(str(e)) from None
+    return f"Base currency {prefs.base_currency(ws)}: the accounts' NAV is shown in it."
+
+
 def workspace_switch(ws, body: dict) -> str:
     from . import workspaces
     from .. import workspace as _workspace
@@ -791,6 +802,7 @@ ACTIONS: dict[tuple[str, str], Callable[[Any, dict], str]] = {
     **{("ibgw", a): ibgw_do for a in IBGW_ACTIONS},
     ("settings", "timezone"): set_timezone,
     ("settings", "font_size"): set_font_size,
+    ("settings", "base_ccy"): set_base_currency,
     ("settings", "workspace"): workspace_switch,
     ("settings", "new_workspace"): workspace_create,
     ("notify", "set"): notify_set,

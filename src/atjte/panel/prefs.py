@@ -52,6 +52,25 @@ def set_font_size(ws, size: int) -> None:
 
 
 
+# ── the base currency: the accounts' NAV and the totals are shown in it ─────
+#: the choices on the Settings tab (a USD stable coin counts as USD)
+BASE_CURRENCIES = ("USD", "EUR")
+DEFAULT_BASE_CURRENCY = "USD"
+
+
+def base_currency(ws) -> str:
+    v = _read(ws).get("base_currency")
+    return v if isinstance(v, str) and v in BASE_CURRENCIES else DEFAULT_BASE_CURRENCY
+
+
+def set_base_currency(ws, ccy: str) -> None:
+    ccy = str(ccy or "").strip().upper()
+    if ccy not in BASE_CURRENCIES:
+        raise ValueError(f"base currency {ccy or '(none)'} is not one of "
+                         f"{', '.join(BASE_CURRENCIES)}")
+    _write(ws, base_currency=ccy)
+
+
 # ── favorite TEMPLATES (by template name): first in New Strategy's menu ──────
 def favorites(ws) -> list[str]:
     """The favorite templates' names, in the order they were starred."""
