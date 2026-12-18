@@ -223,6 +223,8 @@ def strategy_detail(ws, key: str) -> Optional[dict]:
             "hb_age_s": st.get("hb_age_s"), "pid": st.get("pid"),
             "position": st.get("position"), "unit": s.unit_label,
             "day_pnl": data._num(st.get("day_pnl")), "assigned": bool(s.assigned),
+            # the bot's day PnL is in its market's quote currency (EUR on USDC/EUR)
+            "day_ccy": str(risk.get("quote_ccy") or quote_ccy(s.symbol) or ""),
             "cross": bool(getattr(s, "cross", False)),
             "bid": data._num(venue.get("bid")), "ask": data._num(venue.get("ask")),
             "risk": {k: v for k, v in risk.items()

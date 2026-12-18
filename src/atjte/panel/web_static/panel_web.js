@@ -206,7 +206,7 @@
         const ccy = pad(s.ccy || "", CCY_W).slice(0, CCY_W);
         h += `<tr class="row${s.running ? "" : " off"}${sel === key ? " cur" : ""}" data-key="${esc(key)}">`
           + `<td class="nm fl" title="${esc(s.label)}">${esc(s.label)}</td><td>${statusText(s)}</td><td class="o1${s.live ? " b" : ""}">${mode}</td>`
-          + `<td class="r" title="${esc(s.ccy || "")}">${signed(s.today)}<span class="ccy"> ${D(esc(ccy))}</span></td></tr>`;
+          + `<td class="r" title="${s.today_src === "account" ? "the account's NAV change today, net of transfers" : "the bot's own PnL today"} (${esc(s.ccy || "—")})">${signed(s.today)}<span class="ccy"> ${D(esc(ccy))}</span></td></tr>`;
       }
     }
     if (!doc.strategies.length) h += `<tr><td colspan="4">${D("no strategies in this workspace: New Strategy adds one")}</td></tr>`;
@@ -369,7 +369,7 @@
     if (state === "running") {
       if (d && d.pid) t += D(`  pid ${d.pid}`);
       if (s.position != null) t += D(`  pos ${s.position >= 0 ? "+" : ""}${fmt(s.position, 4)}`);
-      if (d && d.day_pnl != null) t += D("  day ") + signed(d.day_pnl);
+      if (d && d.day_pnl != null) t += D("  day ") + signed(d.day_pnl) + (d.day_ccy ? D(" " + esc(d.day_ccy)) : "");
       if (s.quoting === false) t += `<span class="warn b">   not quoting${s.message ? ": " + esc(s.message) : ""}</span>`;
       else if (s.message) t += `<span class="warn">   ${esc(s.message)}</span>`;
     }
