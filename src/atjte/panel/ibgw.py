@@ -220,6 +220,43 @@ def status() -> dict:
 
 
 # ── the files it writes (pure: tested) ───────────────────────────────────────
+# ── an IBKR gateway on this IB Gateway: the panel shows the two as one ─────
+#: TWS addresses that are this machine
+_LOCAL = ("127.0.0.1", "localhost", "::1", "")
+
+
+def mode_of_port(port) -> Optional[str]:
+    """``paper`` / ``live``: the mode whose API port *port* is (None: neither)."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return None
+    return next((m for m, x in API_PORTS.items() if x == p), None)
+
+
+def serves(cfg: dict) -> bool:
+    """Does an IBKR gateway (its gateway.json, *cfg*) use the IB Gateway on
+    this machine: its TWS host this machine, its port an IB Gateway API port?"""
+    return (str(cfg.get("host") or "").strip().lower() in _LOCAL
+            and mode_of_port(cfg.get("port")) is not None)
+
+
+def pending() -> Optional[dict]:
+    """The IBKR gateway to start once IB Gateway is logged in, from a Start
+    pressed before the login: ``{"dir", "ws", "t"}`` (None: none)."""
+    p = read_state().get("start_after_login")
+    return p if isinstance(p, dict) and p.get("dir") else None
+
+
+def set_pending(gateway_dir, ws_root) -> None:
+    write_state(start_after_login={"dir": str(gateway_dir), "ws": str(ws_root),
+                                   "t": time.time()})
+
+
+def clear_pending() -> None:
+    write_state(start_after_login=None)
+
+
 def config_ini(trading_mode: str) -> str:
     """IBC's settings: NO credentials (IB Gateway waits for them on its own
     screen), the API for this machine only, read-write, the daily restart

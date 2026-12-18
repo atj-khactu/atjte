@@ -251,6 +251,10 @@ table.dt.sys th { border-bottom: 1px solid var(--line); }
 
 /* Gateways: the detail's text a third high at most, then the form, then the console */
 #gw-info { flex: 0 1 auto; max-height: 34%; margin-top: 0.6em; }
+/* an IBKR gateway's other half, IB Gateway: its state on a line, its buttons under it */
+#gw-info .ctl.ibctl { flex-wrap: wrap; gap: 0.3em 2ch; margin: 1.2em 0 0.4em; padding-top: 0.8em;
+                      border-top: 1px solid var(--line); }
+#gw-info .ctl.ibctl > .state { flex: 1 0 100%; }
 #gw-form { flex: none; max-height: 45%; overflow: auto; }
 #gw-form:empty { display: none; }
 #gw-msg { flex: none; white-space: pre-wrap; }

@@ -639,8 +639,30 @@ class PanelServer:
         app.on_startup.append(self.on_startup)
         return app
 
+    #: how often a Start that waits for IB Gateway's login looks for it
+    IB_WATCH_S = 5.0
+
+    async def _ibkr_after_login(self) -> None:
+        """An IBKR gateway whose Start waited for IB Gateway's login starts once
+        its API is up (:func:`webapp.ibkr_after_login`), even after a restart of
+        this panel (the wait is kept in IB Gateway's state file)."""
+        from . import webapp
+        while True:
+            await asyncio.sleep(self.IB_WATCH_S)
+            try:
+                msg = await self._loop.run_in_executor(
+                    None, webapp.ibkr_after_login, self._workspace_named)
+            except Exception as e:                           # noqa: BLE001
+                say(f"IBKR gateway after the login: {type(e).__name__}: {e}")
+                continue
+            if msg:
+                say(msg)
+
     async def on_startup(self, app: web.Application) -> None:
         self._loop = asyncio.get_running_loop()
+        from . import ibgw
+        if ibgw.shown():
+            self._ib_task = asyncio.create_task(self._ibkr_after_login())
         say(f"{APP_NAME} on http://{HOST}:{self.port}  (this machine, or an SSH tunnel to it)")
         say(f"workspace: {self.ws.root}")
         if self.ts_port is not None:

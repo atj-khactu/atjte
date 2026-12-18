@@ -498,6 +498,16 @@ def gateway_form(ws, gid: str = "", kind: str = "", exchange: str = "") -> Optio
         if kind not in ctl.KINDS:
             return None
         values, new = {"listen_port": ctl.suggest_port(ws, kind), "_set": {}}, True
+        if kind == "ibkr":
+            # on a server with IB Gateway: the IBKR gateway is set up on it (its mode, its port)
+            from . import ibgw
+            try:
+                st = ibgw.status() if ibgw.shown() else {}
+            except Exception:                                # noqa: BLE001
+                st = {}
+            if st.get("installed"):
+                values["_new"] = {"network": st["mode"], "host": "127.0.0.1",
+                                  "port": ibgw.API_PORTS[st["mode"]]}
         exchange = exchange or str(next((f.default for f in ctl.KINDS[kind].fields
                                          if f.key == "exchange"), "") or "")
     k = ctl.KINDS[kind]
@@ -516,7 +526,8 @@ def gateway_form(ws, gid: str = "", kind: str = "", exchange: str = "") -> Optio
             row["value"] = ""
         else:
             v = values.get(f.key, f.default) if not new else (
-                exchange if f.key == "exchange" else f.default)
+                exchange if f.key == "exchange"
+                else (values.get("_new") or {}).get(f.key, f.default))
             if isinstance(v, (list, tuple)):
                 v = ", ".join(map(str, v))
             row["value"] = "" if v is None else str(v)

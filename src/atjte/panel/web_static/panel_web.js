@@ -691,6 +691,17 @@
     : g.state === "unreachable" ? '<span class="warn">○ UNREACHABLE</span>'
     : g.running && g.halted && g.halted.length ? '<span class="err b">● RISK HALT</span>'
     : g.running ? '<span class="pos">● RUNNING</span>' : D("○ STOPPED");
+  // an IBKR gateway on this server's IB Gateway (g.ib): the two as ONE gateway. RUNNING
+  // only when it runs AND IB Gateway is logged in to its mode; a Start that waits for the
+  // login, or a gateway that lost it (IBKR's weekly login), WAITING FOR LOGIN
+  function ibkrStatus(g) {
+    const ib = (gwDoc && gwDoc.ibgw) || {}, x = g.ib;
+    if (g.error) return gwStatus(g);
+    const inMode = ib.api_mode === x.mode;
+    if (g.running) return inMode ? gwStatus(g) : '<span class="warn">● WAITING FOR LOGIN</span>';
+    if (x.pending) return '<span class="warn">○ WAITING FOR LOGIN</span>';
+    return gwStatus(g);
+  }
   // IB Gateway's state in a word or two (ibgw_word)
   function ibWord(ib) {
     if (!ib) return D("—");
@@ -723,9 +734,11 @@
       + `<td class="r">${esc(port)}</td><td class="o1">${esc(net)}</td><td>${status}</td>`;
     // two sections, Execution then Feed: a gateway that is both is in each (one highlight)
     const ib = gwDoc.ibgw;
+    // IB Gateway's own row: only while no IBKR gateway is set up on it (then that one is it)
+    const ibAlone = ib && !gwDoc.gateways.some((g) => g.ib);
     for (const [role, label] of [["execution", "Execution"], ["feed", "Feed"]]) {
       const gs = gwDoc.gateways.filter((g) => (g.roles || ["execution", "feed"]).includes(role));
-      const withIb = role === "execution" && ib;
+      const withIb = ibAlone;
       const n = gs.length + (withIb ? 1 : 0), shut = collapsed.has("gw:" + role);
       h += `<tr class="grp" data-grp="gw:${role}"><td colspan="6"><span class="pos">${shut ? "▸" : "▾"} ${label}</span>`
         + `<span class="n">  ${n} gateway${n === 1 ? "" : "s"}</span></td></tr>`;
@@ -733,7 +746,7 @@
       for (const g of gs) {
         h += `<tr class="row${sel === g.id ? " cur" : ""}" data-key="${esc(g.id)}">`
           + cells(g.name, g.remote_host ? `${g.kind} ↗ ${g.remote_host}` : g.kind, g.venue || "—", g.port || "—",
-                  g.network || "—", gwStatus(g)) + "</tr>";
+                  g.network || "—", g.ib ? ibkrStatus(g) : gwStatus(g)) + "</tr>";
       }
       if (withIb) {
         h += `<tr class="row${sel === "ibgw" ? " cur" : ""}" data-key="ibgw">`
@@ -754,7 +767,8 @@
   function drawGatewaySide() {
     const sel = route().sel || "";
     const info = $("gw-info");
-    if (sel !== "ibgw") ibScreen(false);
+    const selRow = gwDoc.gateways.find((g) => g.id === sel);
+    if (sel !== "ibgw" && !(selRow && selRow.ib)) ibScreen(false);
     if (sel === "ibgw") {
       const ib = gwDoc.ibgw || {};
       $("gw-ctl").innerHTML = ibCtl(ib);
@@ -780,6 +794,12 @@
     }
     $("gw-ctl").innerHTML = gwCtl(g, d);
     info.innerHTML = `<div class="t">${gwInfo(g, d)}</div>`;
+    if (row && row.ib) {
+      // the same gateway's other half: IB Gateway, where IBKR's login lives
+      const ib = gwDoc.ibgw || {};
+      info.innerHTML += `<div class="ctl ibctl">${ibCtl(ib)}</div><div class="t">${ibInfo(ib, row)}</div>`;
+      ibScreen(!!ib.installed, ib);
+    }
     gwLog(g.id, d ? d.log || "" : null, "no output yet: the gateway has not run");
   }
 
@@ -800,9 +820,12 @@
   function gwCtl(g, d) {
     const far = !!g.remote_host, st = g.state;
     const kp = d && d.keypair;
-    let h = `<span class="state"><span class="pos b">${esc(g.name)}</span>  <span class="${st === "running" ? "pos" : st === "starting" || st === "stopping" ? "warn" : "dim"}">${esc(st)}</span></span>`;
-    h += btn("gateway", g.id, "start", "Start", "", !far && st === "stopped", far ? "start it on its host's page" : "");
-    h += btn("gateway", g.id, "stop", "Stop", "", !far && (st === "running" || st === "starting"), far ? "stop it on its host's page" : "");
+    const waits = !!(g.ib && g.ib.pending);
+    const word = g.ib ? ibkrStatus(g) : `<span class="${st === "running" ? "pos" : st === "starting" || st === "stopping" ? "warn" : "dim"}">${esc(st)}</span>`;
+    let h = `<span class="state"><span class="pos b">${esc(g.name)}</span>  ${word}</span>`;
+    h += btn("gateway", g.id, "start", "Start", "", !far && st === "stopped" && !waits, far ? "start it on its host's page" : "");
+    h += btn("gateway", g.id, "stop", "Stop", "", !far && (st === "running" || st === "starting" || waits),
+      far ? "stop it on its host's page" : g.ib ? "this gateway only: IB Gateway stays logged in" : "");
     if (kp) h += '<button data-cmd="gw-keys">Generate keys</button>' + `<button data-cmd="gw-copy" ${kp.public ? "" : "disabled"}>Copy public key</button>`;
     if (g.running && g.halted && g.halted.length) h += '<button class="-danger" data-cmd="gw-risk-reset">Reset risk halt</button>';
     h += `<button data-cmd="gw-delete" ${far || st === "stopped" ? "" : 'disabled title="stop it first"'}>Delete</button>`;
@@ -902,9 +925,10 @@
       + `<button data-cmd="ib" data-ib="stop"${dis(!inst || !running)}>Stop</button>`
       + `<button data-cmd="ib" data-ib="restart"${dis(!inst || !running)}>Restart</button>`;
   }
-  function ibInfo(ib) {
+  function ibInfo(ib, g) {
     let t = '<span class="h">IB Gateway on this server</span>\n'
-      + D("Interactive Brokers' own app, for the atjte IBKR gateway: run here, logged in on its screen below") + "\n\n";
+      + D(g ? `Interactive Brokers' own app, where the login lives: ${esc(g.name)} trades and reads prices through it. Its Stop above stops ${esc(g.name)} only; Stop or Restart here logs you out of IBKR.`
+        : "Interactive Brokers' own app, for the atjte IBKR gateway: run here, logged in on its screen below") + "\n\n";
     if (!ib.supported && !ib.installed) return t + kvLine("not here", esc(ib.why || "—"), "warn");
     t += kvLine("status", ibWord(ib));
     const m = ib.mode || "paper";
@@ -918,7 +942,9 @@
     if (!ib.installed && !ib.installing) {
       t += "\n" + D("Install sets up IB Gateway with a virtual screen, shown here in the browser. You log in on that screen; no password is stored on the server. IBKR's two-factor approval comes to your phone.") + "\n";
     } else if (ib.installed) {
-      t += "\n" + D(`Point an IBKR gateway (New gateway, venue ibkr) at port ${esc(ib.api_port)}. IB Gateway restarts daily and stays logged in; IBKR asks for a full login about once a week.`) + "\n";
+      t += "\n" + D(g ? `IB Gateway restarts daily and stays logged in; IBKR asks for a full login about once a week (${esc(g.name)} reconnects by itself after it).`
+        : `Next: New gateway → venue ibkr, set up on this IB Gateway (its mode, port ${esc(ib.api_port)}): it and IB Gateway are then one gateway here. IB Gateway restarts daily and stays logged in; IBKR asks for a full login about once a week.`) + "\n";
+      if (g && g.ib && g.ib.mode !== ib.mode) t += kvLine("mismatch", `${esc(g.name)} uses the ${esc(g.ib.mode)} port, IB Gateway is set to ${esc(ib.mode)}`, "warn");
     }
     return t;
   }

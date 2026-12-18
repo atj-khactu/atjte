@@ -20,7 +20,8 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Optional
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 from .. import clock as _clock
 from . import brand, data, prefs
@@ -344,10 +345,24 @@ def gateway_roles(g: data.Gateway) -> list[str]:
     return ["feed"] if g.kind in FEED_ONLY_KINDS else list(GATEWAY_ROLES)
 
 
+def _ib_of(g: data.Gateway) -> Optional[dict]:
+    """An IBKR gateway on this machine's IB Gateway (shown as ONE gateway with
+    it): ``{"mode": the API port's mode, "pending": its Start waits for the
+    login}``; None for any other gateway."""
+    if g.kind != "ibkr" or g.remote is not None:
+        return None
+    from . import ibgw
+    if not ibgw.shown() or not ibgw.serves(g.config):
+        return None
+    p = ibgw.pending()
+    return {"mode": ibgw.mode_of_port(g.config.get("port")),
+            "pending": bool(p and Path(p["dir"]) == g.dir)}
+
+
 def _gateway_row(g: data.Gateway) -> dict:
     risk = _risk(g) if g.running else None
     halted = [a for a, st in ((risk or {}).get("accounts") or {}).items() if st.get("halted")]
-    return {"id": gateway_id(g), "name": g.name, "kind": g.kind,
+    return {"ib": _ib_of(g), "id": gateway_id(g), "name": g.name, "kind": g.kind,
             "remote_host": (g.remote or {}).get("host"),
             "venue": data.venue_label(g.exchange) if g.exchange else "",
             "port": g.port, "network": g.network, "state": gateway_state(g),
@@ -381,7 +396,8 @@ def gateways_page(ws, gid: str = "") -> dict:
             st = ibgw.status()
             out["ibgw"] = {k: st.get(k) for k in (
                 "supported", "why", "installed", "installing", "mode", "version", "ibc",
-                "service", "api_port", "mem_mb", "error", "api_up", "screen_up")}
+                "service", "api_port", "mem_mb", "error", "api_up", "api_mode",
+                "screen_up")}
             if gid == "ibgw":
                 out["ibgw"]["log"] = str(st.get("log") or "")[-32 * 1024:]
         except Exception as e:                               # noqa: BLE001
@@ -500,10 +516,72 @@ def gateway_action(ws, gid: str, action: str) -> str:
     if g is None:
         raise ActionError("no such gateway in this workspace")
     try:
-        msg = gateway_ctl.start(ws, g) if action == "start" else gateway_ctl.stop(g)
-    except (gateway_ctl.SetupError, OSError) as e:
+        ib = _ib_of(g)
+        if ib is not None:
+            msg = _ibkr_action(ws, g, ib, action)
+        else:
+            msg = gateway_ctl.start(ws, g) if action == "start" else gateway_ctl.stop(g)
+    except (gateway_ctl.SetupError, OSError, RuntimeError) as e:
         raise ActionError(str(e)) from e
     return msg[:1].upper() + msg[1:] + "."
+
+
+def _ibkr_action(ws, g: data.Gateway, ib: dict, action: str) -> str:
+    """An IBKR gateway on this machine's IB Gateway, the two as one. Start: at
+    once when IB Gateway is logged in to its mode; else IB Gateway is started
+    (if stopped) and this gateway waits for the login (:func:`ibkr_after_login`
+    starts it). Stop: this gateway only; IB Gateway stays logged in."""
+    from . import gateway_ctl, ibgw
+    if action == "stop":
+        waited = ib["pending"]
+        if waited:
+            ibgw.clear_pending()
+        if gateway_ctl.state(g) in ("running", "starting"):
+            return gateway_ctl.stop(g) + " (IB Gateway stays logged in)"
+        if waited:
+            return f"{g.name} will not start at the login"
+        return gateway_ctl.stop(g)
+    st = ibgw.status()
+    if not st.get("installed"):
+        raise gateway_ctl.SetupError("IB Gateway is not installed on this server: Install it below")
+    if ib["mode"] != st.get("mode"):
+        raise gateway_ctl.SetupError(
+            f"{g.name} uses IB Gateway's {ib['mode']} port, but IB Gateway is set to "
+            f"{st.get('mode')}: switch it to {ib['mode']} below first")
+    if st.get("api_up"):
+        return gateway_ctl.start(ws, g)
+    if gateway_ctl.state(g) != "stopped":
+        return gateway_ctl.start(ws, g)        # its own refusal: running, starting …
+    gaps = gateway_ctl.missing(g)
+    if gaps:
+        raise gateway_ctl.SetupError(f"{g.name} is not ready — missing {', '.join(gaps)} "
+                                     f"(Setup sets them)")
+    started = ""
+    if st.get("service") not in ("active", "activating"):
+        ibgw.control("start")
+        started = "IB Gateway started; "
+    ibgw.set_pending(g.dir, ws.root)
+    return (f"{started}log in on IB Gateway's screen below: {g.name} starts as soon as "
+            f"you are logged in")
+
+
+def ibkr_after_login(ws_of: Callable[[str], Any]) -> Optional[str]:
+    """The Start that waited for the login (:func:`_ibkr_action`): once IB
+    Gateway's API is up, its IBKR gateway is started and the wait cleared.
+    *ws_of*: a workspace by its root. Returns what was done (None: nothing)."""
+    from . import gateway_ctl, ibgw
+    p = ibgw.pending()
+    if p is None or not ibgw.status().get("api_up"):
+        return None
+    ibgw.clear_pending()
+    ws = ws_of(p.get("ws") or "")
+    g = next((g for g in data.gateways(ws) if g.dir == Path(p["dir"])), None) if ws else None
+    if g is None:
+        return f"IB Gateway logged in; the gateway to start ({p['dir']}) is gone"
+    try:
+        return f"IB Gateway logged in: {gateway_ctl.start(ws, g)}"
+    except (gateway_ctl.SetupError, OSError) as e:
+        return f"IB Gateway logged in; {g.name} did not start: {e}"
 
 
 def audit(ws, entry: dict) -> None:
