@@ -320,6 +320,22 @@ class ReaderTests(unittest.TestCase):
         self.assertAlmostEqual(r.fill_premium(s, f), x + 1.0, places=6)
         self.assertIsNone(r.fill_premium(s, f[:6] + [None]))     # no mid booked with it
 
+    def test_no_premium_samples_yet_is_strict_json(self):
+        """A bot just restarted: its samples file empty. The reply is valid
+        JSON (no Infinity: the browser's JSON.parse refused it, 2026-12-18)."""
+        import json
+        from atjte.panel import web as pweb
+        d = Path(tempfile.mkdtemp())
+        (d / feed.BAND_SAMPLES_NAME).write_text(json.dumps({"samples": []}))
+        p = feed.FeedReader(lambda *_: FakeLease()).premium(NS(key="k", dir=d), 0, 60_000)
+        self.assertIsNone(p["from_ms"])
+        json.loads(pweb.json_dumps(p))
+        # and any NaN / infinity in a reply is null, not NaN / Infinity
+        out = pweb.json_dumps({"a": float("inf"), "b": [1.0, float("nan"), (float("-inf"),)],
+                               "c": {"d": 2}})
+        self.assertEqual(json.loads(out), {"a": None, "b": [1.0, None, [None]], "c": {"d": 2}})
+        self.assertNotIn("Infinity", out)
+
     def test_premium_minutes_nobody_watched_from_the_bots_history(self):
         import json, time as _t
         d = Path(tempfile.mkdtemp())

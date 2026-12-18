@@ -70,6 +70,31 @@ from .. import workspace as _workspace
 from . import auth, bars, brand, data, prefs, workspaces
 from .brand import APP_NAME
 
+
+def _finite(o):
+    """*o* with every NaN / infinite float made None: JSON has no such
+    numbers, and the browser's JSON.parse refuses the whole reply over one
+    (Python's json writes them as NaN / Infinity)."""
+    if isinstance(o, float):
+        return o if o == o and o not in (float("inf"), float("-inf")) else None
+    if isinstance(o, dict):
+        return {k: _finite(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_finite(v) for v in o]
+    return o
+
+
+def json_dumps(o) -> str:
+    """The panel's JSON replies: strict JSON (a non-finite number is null)."""
+    try:
+        return json.dumps(o, allow_nan=False)
+    except ValueError:                       # a NaN / Infinity somewhere: rare
+        return json.dumps(_finite(o), allow_nan=False)
+
+
+def _json_response(data, **kw):
+    return web.json_response(data, dumps=json_dumps, **kw)
+
 HERE = Path(__file__).resolve().parent
 TEMPLATES = HERE / "web_templates"
 #: the panel's own page assets: the chart script and Lightweight Charts
@@ -236,12 +261,12 @@ class PanelServer:
         from . import webapp
         ws = self._web_workspace(request)
         if ws is None:
-            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+            return _json_response({"error": "not a workspace of this panel"}, status=404)
         if self._webapp is None:
             self._webapp = webapp.Snapshots()
         loop = asyncio.get_running_loop()
         doc = await loop.run_in_executor(None, self._webapp.snapshot, ws)
-        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+        return _json_response(doc, headers={"Cache-Control": "no-store"})
 
     async def handle_strategy(self, request: web.Request):
         """One strategy's page: its state, its settings (secrets masked), its log."""
@@ -250,13 +275,13 @@ class PanelServer:
         from . import webapp
         ws = self._web_workspace(request)
         if ws is None:
-            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+            return _json_response({"error": "not a workspace of this panel"}, status=404)
         key = request.query.get("key", "")
         loop = asyncio.get_running_loop()
         doc = await loop.run_in_executor(None, webapp.strategy_detail, ws, key)
         if doc is None:
-            return web.json_response({"error": "no such strategy"}, status=404)
-        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+            return _json_response({"error": "no such strategy"}, status=404)
+        return _json_response(doc, headers={"Cache-Control": "no-store"})
 
     async def handle_gateways(self, request: web.Request):
         """The Gateways page: the gateways, IB Gateway, and the chosen one's page
@@ -266,11 +291,11 @@ class PanelServer:
         from . import webapp
         ws = self._web_workspace(request)
         if ws is None:
-            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+            return _json_response({"error": "not a workspace of this panel"}, status=404)
         gid = request.query.get("id", "")
         loop = asyncio.get_running_loop()
         doc = await loop.run_in_executor(None, webapp.gateways_page, ws, gid)
-        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+        return _json_response(doc, headers={"Cache-Control": "no-store"})
 
     async def _web_read(self, request: web.Request, fn, *args):
         """A read of the web panel's: the page's own address only, its
@@ -279,12 +304,12 @@ class PanelServer:
             raise web.HTTPForbidden(text=REFUSED)
         ws = self._web_workspace(request)
         if ws is None:
-            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+            return _json_response({"error": "not a workspace of this panel"}, status=404)
         loop = asyncio.get_running_loop()
         doc = await loop.run_in_executor(None, fn, ws, *args)
         if doc is None:
-            return web.json_response({"error": "not found"}, status=404)
-        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+            return _json_response({"error": "not found"}, status=404)
+        return _json_response(doc, headers={"Cache-Control": "no-store"})
 
     async def handle_web_form(self, request: web.Request):
         """A strategy's settings form (:func:`webactions.strategy_form`)."""
@@ -366,13 +391,13 @@ class PanelServer:
         try:
             body = await request.json()
         except ValueError:
-            return web.json_response({"error": "not JSON"}, status=400)
+            return _json_response({"error": "not JSON"}, status=400)
         if not isinstance(body, dict):
-            return web.json_response({"error": "not an object"}, status=400)
+            return _json_response({"error": "not an object"}, status=400)
         ws = self._workspace_named(str(body.get("ws") or "")) if body.get("ws") \
             else (workspaces.current() or self.ws)
         if ws is None:
-            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+            return _json_response({"error": "not a workspace of this panel"}, status=404)
         who = self._who(request)
         loop = asyncio.get_running_loop()
         try:
@@ -387,7 +412,7 @@ class PanelServer:
         what = " ".join(str(entry.get(k)) for k in ("action", "what", "id") if entry.get(k))
         mode = f" ({entry['mode']})" if entry.get("mode") else ""
         say(f"web panel: {who}: {what}{mode}: {'ok' if ok else 'refused'}: {msg}")
-        return web.json_response({"ok": ok, "message": msg} if ok else {"error": msg},
+        return _json_response({"ok": ok, "message": msg} if ok else {"error": msg},
                                  status=status, headers={"Cache-Control": "no-store"})
 
     # ── the chart ────────────────────────────────────────────────────────────
@@ -397,23 +422,23 @@ class PanelServer:
         key = request.query.get("key", "")
         ws = self._workspace_named(request.query.get("ws", ""))
         if ws is None:
-            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+            return _json_response({"error": "not a workspace of this panel"}, status=404)
         tf = request.query.get("tf", bars.DEFAULT_TIMEFRAME)
         try:
             days = int(request.query.get("days", bars.DEFAULT_DAYS))
         except ValueError:
             days = -1
         if tf not in bars.TIMEFRAMES or days not in bars.DAYS:
-            return web.json_response({"error": "unknown timeframe or window"}, status=400)
+            return _json_response({"error": "unknown timeframe or window"}, status=400)
         loop = asyncio.get_running_loop()
         # only a strategy of this workspace: the key is never a path
         s = await loop.run_in_executor(None, lambda: data.strategies(ws).get(key))
         if s is None:
-            return web.json_response({"error": "no such strategy"}, status=404)
+            return _json_response({"error": "no such strategy"}, status=404)
         state = await loop.run_in_executor(None, self._fetch_if_stale, ws, s, tf, days)
         doc = await loop.run_in_executor(None, bars.payload, ws, s, tf, days)
         doc["fetch"] = state
-        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+        return _json_response(doc, headers={"Cache-Control": "no-store"})
 
     async def handle_feed(self, request: web.Request):
         """The Overview's fair value charts (a strategy priced off the ATJ
@@ -423,26 +448,26 @@ class PanelServer:
         from . import feed
         ws = self._workspace_named(request.query.get("ws", ""))
         if ws is None:
-            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+            return _json_response({"error": "not a workspace of this panel"}, status=404)
         try:
             window = int(request.query.get("window", "300"))
         except ValueError:
             window = -1
         if window not in feed.WINDOWS:
-            return web.json_response({"error": "unknown window"}, status=400)
+            return _json_response({"error": "unknown window"}, status=400)
         try:
             tf = int(request.query.get("tf", "0"))
         except ValueError:
             tf = -1
         if tf not in feed.TIMEFRAMES:
-            return web.json_response({"error": "unknown timeframe"}, status=400)
+            return _json_response({"error": "unknown timeframe"}, status=400)
         key = request.query.get("key", "")
         loop = asyncio.get_running_loop()
         s = await loop.run_in_executor(None, lambda: data.strategies(ws).get(key))
         if s is None:
-            return web.json_response({"error": "no such strategy"}, status=404)
+            return _json_response({"error": "no such strategy"}, status=404)
         doc = await loop.run_in_executor(None, feed.reader().history, ws, s, window, tf)
-        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+        return _json_response(doc, headers={"Cache-Control": "no-store"})
 
     async def handle_book(self, request: web.Request):
         """The Overview's order book (``what=book``) or time & sales
@@ -453,22 +478,22 @@ class PanelServer:
         from . import book
         what = request.query.get("what", "book")
         if what not in ("book", "trades"):
-            return web.json_response({"error": "unknown view"}, status=400)
+            return _json_response({"error": "unknown view"}, status=400)
         ws = self._workspace_named(request.query.get("ws", ""))
         if ws is None:
-            return web.json_response({"error": "not a workspace of this panel"}, status=404)
+            return _json_response({"error": "not a workspace of this panel"}, status=404)
         key = request.query.get("key", "")
         loop = asyncio.get_running_loop()
         s = await loop.run_in_executor(None, lambda: data.strategies(ws).get(key))
         if s is None:
-            return web.json_response({"error": "no such strategy"}, status=404)
+            return _json_response({"error": "no such strategy"}, status=404)
         try:
             r = book.reader()
             doc = await loop.run_in_executor(None, r.book if what == "book" else r.trades, s)
         except Exception as e:                               # noqa: BLE001
             doc = {"bids": [], "asks": [], "ours": [], "error": f"{type(e).__name__}: {e}"[:200]}
         doc["panel"] = bars.panel_options(s)            # the type's own book options
-        return web.json_response(doc, headers={"Cache-Control": "no-store"})
+        return _json_response(doc, headers={"Cache-Control": "no-store"})
 
     def _workspace_named(self, raw: str):
         """The workspace the page names, only if it is on the list (or the

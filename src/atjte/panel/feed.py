@@ -184,7 +184,7 @@ class FeedReader:
             with self._lock:
                 self._prem_cache[s.key] = hit
         _sig, samples, minutes = hit
-        first = samples[0][0] * 1000 if samples else float("inf")
+        first = samples[0][0] * 1000 if samples else None   # none yet (a restart)
         bars: dict[int, list] = {}
         if bar_ms >= 60_000:           # whole minutes: the kept means, then the samples'
             minutes = dict(minutes)
