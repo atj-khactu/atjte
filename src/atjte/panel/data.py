@@ -640,8 +640,10 @@ def market_input_choices(ws, s: Strategy, name: str) -> Optional[list[str]]:
 
 
 #: a Cross-Exchange strategy's two legs on Settings: the QUOTE leg (the
-#: venue it quotes on) and the HEDGE leg (where every fill is hedged)
+#: venue it quotes on) and the HEDGE leg (where every fill is hedged), each
+#: in its own section (its gateway, its symbol, the market's identity)
 QUOTE_GATEWAY, QUOTE_SYMBOL = "QUOTE_GATEWAY", "QUOTE_SYMBOL"
+QUOTE_SECTION, HEDGE_SECTION = "Quote Asset", "Hedge Asset"
 
 
 def picks(cross: bool) -> str:
@@ -815,8 +817,16 @@ def settings_sections(s: Strategy, ws=None) -> list[tuple[str, list[Setting]]]:
                                       has_default=True), source=live_src))
     seen.add("LIVE_TRADING")
     # ONE section on top: the strategy (name, type, live, close-only), then
-    # its market — appended last, below what the engine adds to it
+    # its market — appended last, below what the engine adds to it. A
+    # Cross-Exchange strategy's two legs get their own sections instead,
+    # right below: the QUOTE asset (the venue it quotes on) and the HEDGE asset
     out.append(("Strategy", head))
+    if s.cross:
+        hedge_rows = [x for x in market if x.kind in ("hedge_gateway", "hedge_symbol")
+                      or x.name == "hedge port"]
+        out.append((QUOTE_SECTION, [x for x in market if x not in hedge_rows]))
+        out.append((HEDGE_SECTION, hedge_rows))
+        market = []
     groups: dict[str, list[Setting]] = {}
     if s.manifest is not None:
         for inp in s.manifest.inputs:

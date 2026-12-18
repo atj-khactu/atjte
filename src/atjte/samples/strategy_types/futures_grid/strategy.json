@@ -7,6 +7,7 @@
   "base": "cross_exchange",
   "entry": "futures_grid.py",
   "class": "FuturesGridBot",
+  "engine_settings_sections": {"MAX_DAILY_VOLUME_USD": "Risk Settings"},
   "legs": {
     "venue": {"exchange": "hyperliquid", "symbol": "XYZ-SP500/USDC:USDC",
               "market_kind": "auto", "unit_label": "SP500"},

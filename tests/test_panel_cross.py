@@ -81,10 +81,19 @@ class CrossExchangeTests(PanelBase):
                                 "hedge_gateway": "HEDGE_GATEWAY", "hedge_symbol": "HEDGE_SYMBOL"})
         with self.assertRaises(ActionError) as e:      # a symbol before its gateway
             webactions.strategy_save(self.ws, {"id": s.key, "digest": edit.digest(s),
-                                               "changes": {"Strategy:QUOTE_SYMBOL": {"raw": PERP}}})
+                                               "changes": {"Quote Asset:QUOTE_SYMBOL": {"raw": PERP}}})
         self.assertIn("pick a QUOTE_GATEWAY first", str(e.exception))
         s = self.assign(s)
         self.assertTrue(s.assigned)
+        # each leg in its own section, right below the strategy's own
+        secs = [(cat, [x.name for x in items]) for cat, items in data.settings_sections(s, self.ws)]
+        self.assertEqual([c for c, _ in secs[:3]], ["Strategy", "Quote Asset", "Hedge Asset"])
+        self.assertEqual(secs[0][1], ["NAME", "STRATEGY_TYPE", "LIVE_TRADING", "CLOSE_ONLY"])
+        self.assertEqual(secs[1][1], ["QUOTE_GATEWAY", "QUOTE_SYMBOL", "EXCHANGE_ID", "MARKET_KIND",
+                                      "ACCOUNT", "UNIT_LABEL", "gateway port", "network"])
+        self.assertEqual(secs[2][1], ["HEDGE_GATEWAY", "HEDGE_SYMBOL", "hedge port"])
+        self.assertEqual(dict(secs)["Risk Settings"], ["MAX_DAILY_LOSS_USD", "MAX_DAILY_VOLUME_USD"])
+        self.assertNotIn("MAX_DAILY_VOLUME_USD", dict(secs).get(data.ENGINE_SECTION, []))
         self.assertEqual({x.name: x.value for x in self.form_rows(s).values()
                           if x.name in ("QUOTE_GATEWAY", "QUOTE_SYMBOL")},
                          {"QUOTE_GATEWAY": "hl_main", "QUOTE_SYMBOL": PERP})
